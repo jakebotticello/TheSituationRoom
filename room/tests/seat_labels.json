@@ -1,0 +1,19 @@
+[
+  {"chair": "eng_cc1", "label": "ENG_cc1", "why": "a numbered ENG"},
+  {"chair": "eng_cc12", "label": "ENG_cc12", "why": "a multi-digit number"},
+  {"chair": "desk_cc", "label": "DESK_cc", "why": "a numberless role"},
+  {"chair": "rev_cx", "label": "REV_cx", "why": "a Codex seat"},
+  {"chair": "qca_cx2", "label": "QCA_cx2", "why": "a number on a non-ENG role"},
+  {"chair": "val_cc", "label": "VAL_cc", "why": "the validator"},
+  {"chair": "oc", "label": "OC_cc", "why": "the one grandfathered id"},
+  {"chair": "oc_cc", "label": "OC_cc", "why": "an OC in the new form"},
+  {"chair": "cc1", "label": null, "why": "an old id: the page shows it raw"},
+  {"chair": "occ", "label": null, "why": "an old id: the page shows it raw"},
+  {"chair": "eng_cc0", "label": null, "why": "no zero"},
+  {"chair": "ENG_cc1", "label": null, "why": "an id is lowercase"},
+  {"chair": "eng_ow1", "label": null, "why": "an unknown vendor tag"},
+  {"chair": "engi", "label": "ENGI [CC]", "vendor": "claude", "stem": "engi", "format": "{NAME}{n} [{LAB}]", "why": "the first new engineer"},
+  {"chair": "engi2", "label": "ENGI2 [CX]", "vendor": "codex", "stem": "engi", "format": "{NAME}{n} [{LAB}]", "why": "a vendor-independent id"},
+  {"chair": "qc_a12", "label": "QC_A12 [CX]", "vendor": "codex", "stem": "qc_a", "format": "{NAME}{n} [{LAB}]", "why": "an underscore and multi-digit suffix"},
+  {"chair": "engi2", "label": null, "why": "without a vendor row the page shows the raw id"}
+]

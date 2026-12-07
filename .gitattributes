@@ -1,0 +1,25 @@
+room/rules.toml text eol=lf
+room/rules.py text eol=lf
+room/models.py text eol=lf
+room/config.py -text
+# The Code Map's built folders are stamped by blob id and installed as built: no line-ending conversion either way.
+web/codeboard/assets/** -text
+codeboard-runtime/semantic/** -text
+# P49-15 release scrub: `git archive` omits these; the branch keeps every file.
+/canon/changelog export-ignore
+/canon/build-specs export-ignore
+/canon/evidence export-ignore
+/canon/foundation export-ignore
+/canon/audits export-ignore
+/canon/handoffs export-ignore
+/canon/BOOT.md export-ignore
+/canon/phases.json export-ignore
+/canon/project/Anchor_Card.md export-ignore
+/.canon-manifest.json export-ignore
+/CLAUDE.md export-ignore
+/AGENTS.md export-ignore
+/tools/register_runner.ps1 export-ignore
+/tools/runner_bootstrap.ps1 export-ignore
+/tools/runner export-ignore
+/room/tests/test_runner.py export-ignore
+/web/vendor/LICENSE-mermaid.txt export-ignore

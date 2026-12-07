@@ -1,0 +1,5 @@
+{
+  "name": "room-receipts",
+  "version": "0.1.0",
+  "description": "Observes a chair's token usage (steps, turns, context, compaction) and posts best-effort receipts to the room. Observe-only: no model calls, no injection."
+}

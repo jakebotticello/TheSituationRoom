@@ -1,0 +1,1 @@
+var e=`/api/codeboard`,t=262144;export{e as n,t};

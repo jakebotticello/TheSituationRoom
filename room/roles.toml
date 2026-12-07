@@ -1,0 +1,103 @@
+fallback_role = "ENG"
+
+[display]
+format = "{NAME}{n} [{LAB}]"
+
+[roles.OC]
+role = "Orchestrator"
+name = "ORCH"
+aliases = ["OC", "Orchestrator"]
+skill = "orchestrator"
+permissions = ["use_disk"]
+limits = [300000, 400000, 500000]
+max_holders = 1
+scope = "arc"
+order = 1
+behaviors = ["receives_escalations", "reads_secrets_openly", "no_direct_config_edit", "owns_conversation", "warm_handoff", "ledger_handoff", "never_hard_stopped", "remote_control_default", "manages_seats", "owner_tools", "closes_jake_asks", "excluded_from_surplus", "held_when_away"]
+purpose = "Decides scope and authority, reviews plans, and authors canon."
+
+[roles.ENG]
+role = "Engineer"
+name = "ENGI"
+aliases = ["ENG", "Engineer"]
+skill = "engineer"
+permissions = []
+limits = [350000, 450000, 550000]
+scope = "arc"
+order = 3
+behaviors = ["builds", "routine_writes", "managed_by_manager"]
+purpose = "Builds authorized changes and verifies the working system."
+
+[roles.DESK]
+skill = "repodesk"
+role = "Desk"
+name = "DESK"
+aliases = ["DESK", "Desk"]
+permissions = ["use_disk", "git_push"]
+limits = [350000, 450000, 550000]
+max_holders = 1
+scope = "room"
+order = 2
+behaviors = ["stands_in_for_escalations", "commits", "remote_control_default", "managed_by_manager", "closes_jake_asks", "writes_memory", "excluded_from_surplus"]
+purpose = "Lands reviewed changes and coordinates the repo checkout."
+
+[roles.QCA]
+role = "QC Auditor"
+name = "QC_A"
+aliases = ["QCA", "QC", "QCAuditor"]
+skill = "qcauditor"
+permissions = []
+limits = [350000, 450000, 550000]
+scope = "arc"
+order = 5
+behaviors = ["confined_to_workspace", "routine_writes", "decides_review_queue", "managed_by_manager"]
+purpose = "Reviews finished code for structure, simplicity, and efficiency."
+
+[roles.REV]
+skill = "reviewer"
+role = "Reviewer"
+name = "REVW"
+aliases = ["REV", "Reviewer"]
+permissions = []
+limits = [350000, 450000, 550000]
+scope = "arc"
+order = 4
+behaviors = ["confined_to_workspace", "managed_by_manager"]
+purpose = "Reviews architecture, scope, phasing, and OC decisions."
+
+[roles.VAL]
+role = "Validator"
+name = "VALI"
+aliases = ["VAL", "Validator"]
+skill = "validator"
+permissions = []
+limits = [350000, 450000, 550000]
+scope = "arc"
+order = 6
+behaviors = ["validates", "warm_handoff", "managed_by_manager"]
+purpose = "Decides focused test gates and verifies frozen changes."
+
+[roles.STEW]
+role = "Steward"
+name = "STEW"
+aliases = ["STEW", "Steward"]
+skill = "steward"
+permissions = ["use_disk"]
+limits = [300000, 400000, 500000]
+max_holders = 1
+scope = "arc"
+order = 7
+behaviors = ["receives_escalations", "owns_conversation", "warm_handoff", "ledger_handoff", "never_hard_stopped", "remote_control_default", "manages_seats", "owner_tools", "closes_jake_asks", "excluded_from_surplus", "held_when_away"]
+purpose = "The Steward: the owner's administrative assistant across rooms; holds the owner seat in the Steward room."
+
+[roles.LEAD]
+role = "Team Lead"
+name = "LEAD"
+aliases = ["LEAD", "TeamLead"]
+skill = "lead"
+permissions = []
+limits = [300000, 400000, 500000]
+scope = "arc"
+order = 8
+behaviors = ["managed_by_manager", "manages_team"]
+purpose = "Delivers an assigned workstream through its team: staffs its own ENGs and returns reviewed work to the one Desk."

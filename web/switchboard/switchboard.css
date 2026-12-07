@@ -1,0 +1,71 @@
+:root { color-scheme: dark; --bg: #07101f; --card: #172c48; --line: #3a5578; --text: #f4f8ff; --dim: #b8c7da; --blue: #6aa9ff; --btn: #1f3a5c; --ok: #3fb950; --bad: #f85149; }   /* the cockpit's blues (room.css :root) */
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
+header { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 8px; }
+main { max-width: 1200px; margin: 0 auto; padding: 16px 20px; display: grid; gap: 14px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; vertical-align: top; padding: 8px; border-bottom: 1px solid var(--line); }
+input { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; margin: 2px 4px 2px 0; min-width: 220px; }
+button { background: var(--btn); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; cursor: pointer; margin: 2px 4px 2px 0; }
+button:hover { border-color: var(--blue); }
+a.button { display: inline-block; background: var(--btn); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; text-decoration: none; }
+a.button:hover { border-color: var(--blue); }
+input[type="number"] { min-width: 0; width: 80px; }
+input[type="checkbox"], input[type="radio"] { min-width: 0; width: auto; margin: 0 6px 0 0; vertical-align: middle; }   /* native size, beside its label (the 220px text-input floor pushed the box away) */
+.dim { color: var(--dim); font-size: 12px; }
+.tag { border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; font-size: 11px; color: var(--dim); }
+.up { color: var(--ok); font-weight: 600; }
+.down { color: var(--bad); font-weight: 600; }
+.msg { min-height: 1em; margin-top: 4px; font-size: 12px; }
+.msg.warn { color: var(--bad); }
+.msg.ok { color: var(--ok); }
+code { background: var(--bg); padding: 1px 4px; border-radius: 4px; }
+[hidden] { display: none !important; }
+/* The empty console (console.html, P21-67): a left menu and a stage; the Projects view shows on #projects:target, the empty pane otherwise. */
+body.console { display: grid; grid-template-columns: 180px 1fr; min-height: 100vh; }
+.rail { border-right: 1px solid var(--line); padding: 14px 10px; }
+.rail nav { display: grid; gap: 4px; }
+.rail-item { color: var(--text); text-decoration: none; padding: 8px 10px; border-radius: 6px; }
+.rail-item:hover { background: var(--card); }
+.stage { padding: 16px 20px; }
+.empty { max-width: 420px; }
+.view { display: none; }
+.view:target { display: block; }
+.stage:has(.view:target) .empty { display: none; }
+a { color: var(--blue); }
+/* The Steward page (steward.html, orch#66): cards in one column, key/value rows for the Steward's own report. */
+.steward-grid { display: grid; gap: 14px; max-width: 900px; }
+/* ?card=<id> (orch#217): the cockpit frames one card; the rail and every other card are off. */
+body.console[data-card] { grid-template-columns: 1fr; }
+body[data-card] .rail, body[data-card] .steward-grid > .card:not(.card-pick) { display: none; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+.kv dt { color: var(--dim); }
+.kv dd { margin: 0; }
+/* The Create Room progress card (P46-5): one line per step, coloured by the server's own state. */
+fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 4px 0; padding: 4px 8px; }
+fieldset label { margin-right: 10px; }
+/* The Create form (owner 1005578): four groups, each a labeled grid; seats and project type as rows with the box inline. */
+select { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; margin: 2px 4px 2px 0; }
+.grp { margin: 10px 0; padding: 8px 12px; background: var(--card); }
+.grp legend { font-weight: 600; padding: 0 6px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 12px; margin: 6px 0; }
+.field { display: grid; gap: 2px; margin: 0; }
+.field span { color: var(--dim); font-size: 12px; }
+.field input, .field select { width: 100%; min-width: 0; margin: 0; }
+.modes { display: flex; gap: 10px; flex-wrap: wrap; }
+.mode, .seat { display: flex; align-items: center; margin: 4px 0; padding: 6px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
+.mode:has(input:checked) { border-color: var(--blue); }
+.mode { font-weight: 600; }
+.subseats { margin-left: 28px; }
+.subseats:empty { display: none; }
+.seat:has(input:disabled) { opacity: .5; cursor: not-allowed; }   /* DESK unticked: its grants are off */
+button:disabled { opacity: .5; cursor: not-allowed; }
+.create { padding: 8px 0; border-top: 1px solid var(--line); }
+.steps { margin: 6px 0; padding-left: 22px; }
+.steps li.done, .steps li.kept { color: var(--ok); }
+.steps li.failed { color: var(--bad); }
+.steps li.pending, .steps li.skipped { color: var(--dim); }
+.steps li.waiting, .steps li.running { color: var(--blue); }

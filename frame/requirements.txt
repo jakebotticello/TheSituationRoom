@@ -1,0 +1,19 @@
+# The frame's packages, pinned to what the §14.2 probe proved on this box (Python 3.13.14, WebView2 153).
+# Coding_Harness_Canon §2.10 permits a venv with named packages. The toasts call winrt directly (frame/toasts.py says why
+# not Windows-Toasts).
+pywebview==6.2.1
+pythonnet==3.1.0
+clr_loader==0.3.1
+cffi==2.1.1
+pycparser==3.0
+proxy_tools==0.1.0
+bottle==0.13.4
+typing_extensions==4.16.0
+pystray==0.19.5
+six==1.17.0
+pillow==12.3.0
+winrt-runtime==3.2.1
+winrt-Windows.Data.Xml.Dom==3.2.1
+winrt-Windows.Foundation==3.2.1
+winrt-Windows.Foundation.Collections==3.2.1
+winrt-Windows.UI.Notifications==3.2.1

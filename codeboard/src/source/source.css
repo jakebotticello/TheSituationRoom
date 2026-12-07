@@ -1,0 +1,11 @@
+/* Scoped to the source inspector and painted with room.css's tokens. */
+.cb-source-pane { display: flex; flex-direction: column; gap: .4rem; height: 100%; min-height: 0; padding: .5rem; overflow: auto; }
+.cb-source-pane .cb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
+.cb-source-pane .cb-bar strong { overflow-wrap: anywhere; }
+.cb-source-pane button[aria-pressed="true"] { background: var(--panel2); color: var(--ink); font-weight: 600; }
+.cb-source-pane pre { margin: 0; padding: .4rem; overflow: auto; font: .86em/1.45 var(--mono); }
+.cb-code-view { flex: 1 0 22rem; min-height: 22rem; border: 1px solid var(--line); }
+.cb-cited { background: var(--ok-bg); }
+.cb-browse form { display: flex; gap: .3rem; }
+.cb-browse input { flex: 1; min-width: 0; }
+.cb-where { display: flex; align-items: center; gap: .6rem; margin: .4rem 0; }

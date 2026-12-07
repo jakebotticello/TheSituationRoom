@@ -1,0 +1,25 @@
+.cb-board { display: flex; flex-direction: column; gap: .4rem; padding: 0 .8rem .8rem; }
+.cb-board > .cb-bar { position: sticky; top: 0; z-index: 4; display: flex; align-items: center; gap: .8rem; padding: .35rem 0; background: var(--bg); border-bottom: 1px solid var(--line); }
+.cb-steps { display: flex; gap: .9rem; min-width: 0; overflow-x: auto; margin: 0; padding: 0; list-style: none; counter-reset: cb-step; }
+/* The steps shrink to fit one line, so each stays clickable and the bar keeps its height. */
+.cb-steps li { min-width: 6rem; }
+.cb-steps button { max-width: min(20rem, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: transparent; color: var(--ink); border: 0; padding: .1rem .2rem; font-weight: 400; }
+.cb-steps button::before { counter-increment: cb-step; content: counter(cb-step) "  "; color: var(--muted); white-space: pre; }
+.cb-history { display: flex; gap: .3rem; margin-left: auto; }
+.cb-board > h1 { margin: .2rem 0; font-size: 1.4em; }
+.cb-title { width: 100%; font-size: 1.4em; font-weight: 600; background: transparent; color: var(--ink); border: 0; border-bottom: 1px solid transparent; }
+.cb-title:focus { border-bottom-color: var(--accent); }
+.cb-board [data-block] { scroll-margin-top: 3rem; }
+.cb-block { position: relative; display: flex; flex-direction: column; gap: .3rem; padding: .3rem .4rem; border: 1px solid transparent; border-radius: 4px; min-width: 0; }
+.cb-block:hover, .cb-block:focus-within, .cb-block[data-selected="true"] { border-color: var(--line); }
+.cb-block[data-cut="true"] { opacity: .55; }
+/* Faded, not hidden, so Tab still reaches them, and focus shows them. */
+.cb-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .2rem; opacity: 0; font-size: .8em; }
+.cb-block:hover > .cb-controls, .cb-block:focus-within > .cb-controls { opacity: 1; }
+/* Reading: they sit over the block's top edge and take no room. */
+.cb-board[data-mode="read"] .cb-block > .cb-controls { position: absolute; top: -.7rem; right: .4rem; z-index: 2; }
+.cb-children { margin-left: .8rem; padding-left: .6rem; border-left: 2px solid var(--line); }
+.cb-end { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .4rem; }
+.cb-adder { display: flex; flex-direction: column; align-items: flex-start; gap: .4rem; }
+.cb-adder form { display: flex; flex-wrap: wrap; gap: .4rem; width: 100%; }
+@media (hover: none) { .cb-controls { opacity: 1; } }

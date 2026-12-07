@@ -1,0 +1,54 @@
+{
+  "schema": 2,
+  "project": {"arc": "demo", "label": "Demo project", "repoKey": "0123456789abcdef", "profile": "tsar"},
+  "snapshot": {"id": "5f2c9a1be7d04c33", "head": "ced8b2cd3f5a07ed2bf972f5467f8bd8e7738e6c", "dirty": true, "builtAt": "2026-10-28T14:00:00Z",
+               "extractorVersion": "1", "consistent": true, "complete": true, "state": "fresh"},
+  "coverage": {"candidates": 12, "included": 9, "parsed": 6, "fileOnly": 3, "missing": 1, "skipped": {"credential": 1, "binary": 1},
+               "parsedBytes": 4096, "symbols": 3, "endpoints": 2, "unresolvedImports": 1, "unresolvedCalls": 1, "extractors": ["python", "js"]},
+  "entities": [
+    {"id": "project:0123456789abcdef", "kind": "project", "label": "demo", "parent": null, "status": "present", "provenance": "maintained"},
+    {"id": "part:browser-panels", "kind": "subsystem", "label": "Cockpit panels", "parent": "project:0123456789abcdef", "status": "present", "provenance": "maintained", "summary": "The panels the owner works in."},
+    {"id": "part:http-server", "kind": "subsystem", "label": "HTTP server", "parent": "project:0123456789abcdef", "status": "present", "provenance": "maintained", "summary": "The cockpit's API and live stream."},
+    {"id": "part:router", "kind": "subsystem", "label": "Router and log", "parent": "project:0123456789abcdef", "status": "present", "provenance": "maintained", "summary": "Chair tools and the event log."},
+    {"id": "group:docs", "kind": "group", "label": "docs", "parent": "project:0123456789abcdef", "status": "present", "provenance": "observed", "location": {"path": "docs"}},
+    {"id": "file:web/panels/desk.js", "kind": "file", "label": "desk.js", "parent": "part:browser-panels", "status": "present", "provenance": "observed", "location": {"path": "web/panels/desk.js"}},
+    {"id": "file:web/panels/<img src=x onerror=alert(1)>.js", "kind": "file", "label": "<img src=x onerror=alert(1)>.js", "parent": "part:browser-panels", "status": "unparsed", "provenance": "observed", "location": {"path": "web/panels/<img src=x onerror=alert(1)>.js"}},
+    {"id": "file:room/server.py", "kind": "file", "label": "server.py", "parent": "part:http-server", "status": "present", "provenance": "observed", "location": {"path": "room/server.py"}, "git": {"status": "M"}},
+    {"id": "file:room/mcp.py", "kind": "file", "label": "mcp.py", "parent": "part:router", "status": "present", "provenance": "observed", "location": {"path": "room/mcp.py"}},
+    {"id": "file:room/old_router.py", "kind": "file", "label": "old_router.py", "parent": "part:router", "status": "missing", "provenance": "observed", "location": {"path": "room/old_router.py"}},
+    {"id": "file:docs/note.md", "kind": "file", "label": "note.md", "parent": "group:docs", "status": "unsupported", "provenance": "observed", "location": {"path": "docs/note.md"}},
+    {"id": "symbol:room/server.py:Handler.do_GET", "kind": "symbol", "label": "Handler.do_GET", "parent": "file:room/server.py", "status": "present", "provenance": "observed", "location": {"path": "room/server.py", "line": 367, "endLine": 520}},
+    {"id": "symbol:room/mcp.py:handle", "kind": "symbol", "label": "handle", "parent": "file:room/mcp.py", "status": "present", "provenance": "observed", "location": {"path": "room/mcp.py", "line": 40, "endLine": 90}},
+    {"id": "endpoint:GET:/api/state:room/server.py:Handler.do_GET", "kind": "endpoint", "label": "GET /api/state", "parent": "file:room/server.py", "status": "present", "provenance": "observed", "location": {"path": "room/server.py", "line": 416}},
+    {"id": "endpoint:POST:/api/say:room/server.py:Handler.do_POST", "kind": "endpoint", "label": "POST /api/say", "parent": "file:room/server.py", "status": "present", "provenance": "observed", "location": {"path": "room/server.py", "line": 2371}},
+    {"id": "external:requests", "kind": "external", "label": "requests", "parent": "project:0123456789abcdef", "status": "present", "provenance": "observed"}
+  ],
+  "edges": [
+    {"id": "edge:imports:file:room/server.py>file:room/mcp.py", "source": "file:room/server.py", "target": "file:room/mcp.py", "kind": "imports", "label": "imports", "provenance": "observed",
+     "evidence": [{"extractor": "py-imports/1", "location": {"path": "room/server.py", "line": 12}, "certainty": "exact"}]},
+    {"id": "edge:imports:file:room/mcp.py>external:requests", "source": "file:room/mcp.py", "target": "external:requests", "kind": "imports", "label": "imports", "provenance": "observed",
+     "evidence": [{"extractor": "py-imports/1", "location": {"path": "room/mcp.py", "line": 3}, "certainty": "exact"}]},
+    {"id": "edge:http:file:web/panels/desk.js>endpoint:POST:/api/say:room/server.py:Handler.do_POST", "source": "file:web/panels/desk.js", "target": "endpoint:POST:/api/say:room/server.py:Handler.do_POST", "kind": "http", "label": "calls", "provenance": "observed",
+     "evidence": [{"extractor": "js-calls/1", "location": {"path": "web/panels/desk.js", "line": 182}, "certainty": "exact"}]},
+    {"id": "edge:http:file:web/panels/desk.js>endpoint:GET:/api/state:room/server.py:Handler.do_GET", "source": "file:web/panels/desk.js", "target": "endpoint:GET:/api/state:room/server.py:Handler.do_GET", "kind": "http", "label": "calls", "provenance": "inferred",
+     "evidence": [{"extractor": "js-calls/1", "location": {"path": "web/panels/desk.js", "line": 138}, "certainty": "inferred"}]},
+    {"id": "edge:http:part:browser-panels>part:http-server", "source": "part:browser-panels", "target": "part:http-server", "kind": "http", "label": "panel reads and writes", "provenance": "maintained",
+     "evidence": [{"extractor": "maintained", "location": {"path": "web/panels/desk.js"}, "certainty": "maintained"}]},
+    {"id": "edge:event:part:http-server>part:router", "source": "part:http-server", "target": "part:router", "kind": "event", "label": "The owner's say", "provenance": "maintained",
+     "evidence": [{"extractor": "maintained", "location": {"path": "room/server.py"}, "certainty": "maintained"}]},
+    {"id": "edge:event:part:router>part:http-server", "source": "part:router", "target": "part:http-server", "kind": "event", "label": "answers", "provenance": "maintained",
+     "evidence": [{"extractor": "maintained", "location": {"path": "room/mcp.py"}, "certainty": "maintained"}]}
+  ],
+  "flows": [
+    {"id": "flow:message", "label": "Message", "summary": "A message goes in and an answer comes back.", "provenance": "maintained", "steps": [
+      {"source": "part:browser-panels", "target": "part:http-server", "edge": "edge:http:part:browser-panels>part:http-server", "note": "The owner sends it."},
+      {"source": "part:http-server", "target": "part:router", "edge": "edge:event:part:http-server>part:router", "note": "The server hands it to the router."},
+      {"source": "part:router", "target": "part:http-server", "edge": "edge:event:part:router>part:http-server", "note": "The answer comes back."},
+      {"source": "part:browser-panels", "target": "part:http-server", "edge": "edge:http:part:browser-panels>part:http-server", "note": "The panel reads it again (a repeated step)."},
+      {"source": "part:router", "target": "part:browser-panels", "unresolved": true, "note": "No relationship is recorded for this step."}
+    ]}
+  ],
+  "issues": [
+    {"code": "parse-error", "severity": "warning", "message": "js syntax the extractor could not read", "entity": "file:web/panels/<img src=x onerror=alert(1)>.js", "location": {"path": "web/panels/<img src=x onerror=alert(1)>.js"}}
+  ]
+}

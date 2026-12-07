@@ -1,0 +1,8 @@
+.cbi-stage { display: block; width: 100%; height: 20rem; resize: vertical; overflow: hidden; border: 1px solid var(--line); }
+.cbi-outside { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .6rem; min-height: 6rem; margin: 0; border: 1px dashed var(--line); }
+.cbi-controls {display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .4rem .6rem; }
+.cbi-controls input[type="range"] { flex: 1 1 10rem; }
+.cbi-items { display: flex; flex-wrap: wrap; gap: .3rem; margin: .4rem .6rem; padding: 0; list-style: none; }
+.cbi-items [aria-current] { outline: 2px solid currentColor; font-weight: 600; }
+.cbt-edit .cbi-code { flex-basis: 100%; }
+.cbi-code textarea { font-family: var(--mono); }

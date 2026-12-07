@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "id": "board-v1",
+  "project": {"arc": "HARNESS_demo", "repo": "demo"},
+  "title": "Loader rewrite",
+  "target": {"kind": "commits", "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "baseRef": "main", "headRef": "loader"},
+  "pins": {
+    "base": {"repo": "demo", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    "head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+  },
+  "blocks": [
+    {"id": "md1", "kind": "markdown", "text": "# Plan\n\n- [x] read the [loader](cb:a1)\n- [ ] move the store\n\n| step | owner |\n|---|---|\n| load | **orch** |\n", "anchors": [
+      {"id": "a1", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 24}}
+    ]},
+    {"id": "code1", "kind": "code", "language": "python", "text": "def load(path):\n    return path.read_text()\n", "title": "Sketch"},
+    {"id": "div1", "kind": "divider"},
+    {"id": "peek1", "kind": "code_peek", "ref": {"path": "src/loader.py", "side": "base", "startLine": 1, "endLine": 8}, "title": "Before"},
+    {"id": "sec1", "kind": "section", "title": "Store", "pins": {"head": {"repo": "demo", "snapshot": "snap1"}}, "children": [
+      {"id": "call1", "kind": "callout", "tone": "decision", "text": "One writer."},
+      {"id": "peek2", "kind": "code_peek", "ref": {"path": "src/store.py", "side": "head", "startLine": 3, "endLine": 3}},
+      {"id": "peek3", "kind": "code_peek", "ref": {"path": "src/store.py", "side": "base", "startLine": 3, "endLine": 5}}
+    ]},
+    {"id": "img1", "kind": "image", "assetId": "asset1", "alt": "Load path", "width": 640, "height": 360},
+    {"id": "tq1", "kind": "trace_quote", "event": "room:1200", "from": "orch", "quote": "One writer, no cache.", "explanation": "Why the store moved.", "refs": [
+      {"path": "src/store.py", "side": "head", "startLine": 1, "endLine": 2}
+    ]},
+    {"id": "map1", "kind": "software_map", "title": "Pieces", "elements": [
+      {"id": "e1", "label": "Jake", "level": "person", "provenance": "authored"},
+      {"id": "e2", "label": "Room", "level": "system", "provenance": "authored"},
+      {"id": "e3", "label": "Store", "level": "container", "provenance": "discovered", "parent": "e2", "coverage": "partial", "change": "added", "pins": {"head": {"repo": "demo", "commit": "cccccccccccccccccccccccccccccccccccccccc"}}, "refs": [
+        {"path": "src/store.py", "side": "head", "startLine": 1, "endLine": 40}
+      ]}
+    ], "relations": [
+      {"id": "r1", "from": "e1", "to": "e3", "label": "reads", "provenance": "authored", "refs": [
+        {"path": "src/store.py", "side": "head", "startLine": 12, "endLine": 12}
+      ]}
+    ]},
+    {"id": "seq1", "kind": "sequence", "participants": [
+      {"id": "p1", "label": "page"},
+      {"id": "p2", "label": "room"}
+    ], "steps": [
+      {"id": "st1", "from": "p1", "to": "p2", "type": "call", "label": "load", "refs": [
+        {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 12}
+      ]},
+      {"id": "st2", "from": "p2", "to": "p1", "type": "return", "label": "board", "refs": [
+        {"path": "src/loader.py", "side": "head", "startLine": 20, "endLine": 20, "pin": {"repo": "demo", "commit": "dddddddddddddddddddddddddddddddddddddddd"}}
+      ]},
+      {"id": "st3", "from": "p2", "to": "p2", "type": "async", "label": "index"}
+    ]},
+    {"id": "flow1", "kind": "flow", "nodes": [
+      {"id": "n1", "label": "open", "type": "start"},
+      {"id": "n2", "label": "saved?", "type": "decision", "refs": [
+        {"path": "src/loader.py", "side": "head", "startLine": 14, "endLine": 15}
+      ]},
+      {"id": "n3", "label": "show", "type": "end"}
+    ], "edges": [
+      {"id": "ed1", "from": "n1", "to": "n2"},
+      {"id": "ed2", "from": "n2", "to": "n3", "label": "yes"}
+    ]},
+    {"id": "csd1", "kind": "call_stack_diff", "base": [
+      {"id": "f1", "label": "main", "change": "unchanged", "children": [
+        {"id": "f2", "label": "read_all", "change": "removed", "ref": {"path": "src/loader.py", "side": "base", "startLine": 2, "endLine": 6}}
+      ]}
+    ], "head": [
+      {"id": "f3", "label": "main", "change": "unchanged", "children": [
+        {"id": "f4", "label": "load", "change": "added", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 24}}
+      ]}
+    ]},
+    {"id": "db1", "kind": "database_lens", "tables": [
+      {"id": "t1", "label": "boards", "fields": [{"id": "fd1", "name": "id", "type": "TEXT", "key": "primary"}], "schemaRefs": [
+        {"path": "src/schema.py", "side": "head", "startLine": 1, "endLine": 4}
+      ]},
+      {"id": "t2", "label": "versions", "fields": [
+        {"id": "fd2", "name": "version", "type": "INTEGER"},
+        {"id": "fd3", "name": "board_id", "key": "foreign", "references": "fd1"}
+      ]}
+    ], "useCases": [
+      {"id": "u1", "label": "Save", "operations": [
+        {"id": "o1", "mode": "read", "table": "t1", "fields": ["fd1"]},
+        {"id": "o2", "mode": "write", "table": "t2", "fields": ["fd2", "fd3"], "ref": {"path": "src/store.py", "side": "head", "startLine": 30, "endLine": 38}}
+      ]}
+    ]},
+    {"id": "dg1", "kind": "diagram", "drawing": {"markup": "<svg viewBox=\"0 0 10 10\"><circle id=\"dot\" cx=\"5\" cy=\"5\" r=\"2\"/></svg>"}, "anchors": [
+      {"id": "a2", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 10}}
+    ], "scenarios": [
+      {"id": "sc1", "label": "Cold open", "steps": [{"id": "ss1", "label": "read", "anchor": "a2"}, {"id": "ss2", "label": "draw", "note": "no source"}]}
+    ]},
+    {"id": "an1", "kind": "animation", "drawing": {"markup": "<div id=\"queue\"></div>", "script": "addEventListener('message', () => {});", "style": "#queue { height: 4em }"}, "anchors": [
+      {"id": "a3", "ref": {"path": "src/store.py", "side": "head", "startLine": 30, "endLine": 31}}
+    ], "states": [
+      {"id": "s1", "label": "empty", "anchor": "a3"},
+      {"id": "s2", "label": "full"}
+    ], "scenarios": [
+      {"id": "sc2", "label": "Fill", "states": ["s1", "s2"]}
+    ]},
+    {"id": "cl1", "kind": "clip", "drawing": {"markup": "<canvas></canvas>", "script": "requestAnimationFrame(() => {});"}, "anchors": [
+      {"id": "a4", "ref": {"path": "src/loader.py", "side": "head", "startLine": 22, "endLine": 24}}
+    ], "durationMs": 4000, "markers": [
+      {"id": "mk1", "label": "start", "atMs": 0, "anchor": "a4"},
+      {"id": "mk2", "label": "settled", "atMs": 2500}
+    ], "scenarios": [
+      {"id": "sc3", "label": "Slow disk"}
+    ]}
+  ],
+  "lenses": [
+    {"id": "ln1", "title": "Loader", "paths": ["src/loader.py"], "ranges": [{"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 24}]},
+    {"id": "ln2", "title": "Working store", "paths": [], "pins": {"head": {"repo": "demo", "snapshot": "snap2"}}, "ranges": [{"path": "src/store.py", "side": "head", "startLine": 1, "endLine": 9}]}
+  ]
+}

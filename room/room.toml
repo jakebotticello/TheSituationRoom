@@ -1,0 +1,88 @@
+# The room's configuration (room/roomconfig.py). [bridge] and [silence] are read at every boot. [chairs] only SEEDS the
+# seat registry (room/seatreg.py), once, when it is absent or empty: after that the registry is who the chairs are and
+# what roles they hold, changed live from the cockpit or OC's room tool, and an edit to [chairs] here is ignored (the
+# boot event names the difference). A config surface: no chair may write it (rules.py); rules.toml says what a role may do.
+#
+# [bridge] enabled   the relay bridge, both directions (scan, enqueue/settle, relay-file writes). false: the room
+#                    reads and writes no relay file; the relay's folders, doorbell and hooks are left as they are.
+# [chairs.<id>]      vendor = "claude" | "codex"
+#                    workspace = the chair's tree, an absolute path (default: <chairs root>\<id>\work, the chairs root
+#                                being beside the repo: config.CHAIRS_ROOT)
+#                    a chair's id is its first role's stem, numbered from 2 (orch, engi, desk, revw, qc_a, vali, engi2); the seed uses the stems (G106)
+#                    roles = any of "OC", "ENG", "DESK", "QCA", "REV", "VAL", "LEAD"; one chair holds DESK
+#                    walk = false: not in a Phase walk's denominator (default true). The walk's chairs are the
+#                           configured chairs whose walk is true, published with the config's hash.
+# [roles.<ROLE>]     new_seat = {vendor, model?}: what a NEW seat of the role starts on when its add names no vendor
+#                    (and no models), copied into that seat's own row. It never moves a seated chair (orch#89).
+# [walk.hosts]       <room id> = ["host", ...]: the exact host names that room's mobile walk (room/walk.py) may load as a
+#                    page, https only. Product-wide, keyed by room; a room with no entry walks nothing.
+
+[bridge]
+enabled = false
+
+# Mobile-walk hosts (room/walk.py): none ship. Add `<room id> = ["host.example"]` under [walk.hosts] for a room that walks a site.
+# G31 fold-checkpoint retention (room/checkpoints.py): off | shadow | on. `mode` is the default for any room reading this file; a
+# [retention.rooms] entry for a room id WINS over it. `on` is parsed and acts as shadow until the deleting slices ship.
+[retention]
+mode = "off"
+
+# The silence wake at 30 min for the overnight build: owner room:96474 (was 1440, room:89325).
+[silence]
+quiet_min = 30
+
+[roles.OC]
+color = "#ca7cfd"
+
+[roles.ENG]
+color = "#519bf5"
+models = {claude = "claude-sonnet-5-5"}
+
+[roles.DESK]
+color = "#3968a2"
+
+# New-seat defaults: owner room:552834.
+[roles.QCA]
+color = "#80e587"
+new_seat = {vendor = "claude", model = "claude-sonnet-5-5"}
+
+[roles.REV]
+color = "#f2ee78"
+new_seat = {vendor = "codex"}
+
+[roles.VAL]
+color = "#8fd770"
+new_seat = {vendor = "claude", model = "claude-sonnet-5-5"}
+
+# Team Lead (G145): no model pin, so a LEAD runs the Claude fallback, claude-opus-5-5[1m] (owner 1250851, orch 1251163).
+[roles.LEAD]
+color = "#f0a060"
+new_seat = {vendor = "claude"}
+
+# SEED ONLY (see the top): these tables fill state/seats.json only when it is empty. After that a chair's roles, models
+# and remote_control change in the cockpit or through the seat ops; an edit here changes no seat.
+[chairs.orch]
+vendor = "claude"
+roles = ["OC"]
+remote_control = true
+
+[chairs.desk]
+vendor = "claude"
+roles = ["DESK"]
+remote_control = true
+
+[chairs.revw]
+vendor = "codex"
+roles = ["REV"]
+
+[chairs.qc_a]
+vendor = "codex"
+roles = ["QCA"]
+
+[chairs.vali]
+vendor = "claude"
+roles = ["VAL"]
+
+[chairs.engi]
+vendor = "claude"
+roles = ["ENG"]
+remote_control = true

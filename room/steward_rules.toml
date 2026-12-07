@@ -1,0 +1,120 @@
+# The Steward's own rules (orch#144 S7b, owner room:656540): the judge for every `room_git` command a target room runs on the Steward's
+# order. The target room's rules.toml is NOT read for a Steward call; room/steward_judge.py builds an isolated Rules on THIS file, with no
+# roles, no permissions and no boot grants. The engine's builtin secret and config-surface verdicts run before any row here.
+#
+# Order matters: the first row that matches wins. (1) the deny floor, (2) one anchored allow row per op, (3) a final catch-all deny,
+# because the engine's default for an unmatched call is ALLOW (rules.py, oc#267) and this file must not inherit it.
+# Every allow row carries chair = ["steward"] and simple = true (one command, no chaining or substitution, every path it names inside
+# C:\projects). The actor name is the constant steward_judge.STEWARD_ACTOR; no request names it.
+# Landing is a reviewed Desk commit with room/tests/test_steward_rules.py as its pin module, like rules.toml.
+
+# --- (1) the deny floor: the same in every slice, whatever a later row allows ---
+[[rule]]
+class = "steward floor"
+tool = ["Bash", "PowerShell"]
+command = '''\bgit(?:\.exe)?(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--?[A-Za-z][\w-]*(?:=\S+)?))*\s+(?:(?:reset|clean|commit|add|push|config|restore|rm|gc|prune-packed|filter-branch|update-ref|reflog)\b|checkout\s+--(?=\s|$))'''
+disposition = "deny"
+why = "the Steward never runs reset, clean, commit, add, push, config, restore, rm, gc, update-ref, reflog or checkout --: the broker owns push, and these move or discard work"
+
+[[rule]]
+class = "steward floor"
+tool = ["Bash", "PowerShell"]
+command = '''\bgit(?:\.exe)?\s+(?:-[Cc]\s+\S+\s+)*-c\s+\S*(?:core\.hookspath|core\.fsmonitor|core\.sshcommand|core\.editor|alias\.)'''
+disposition = "deny"
+why = "a command-line git config override of hooks, fsmonitor, ssh, editor or an alias is refused: hooks are disabled by the route's environment, never by the command"
+
+[[rule]]
+class = "steward floor"
+tool = ["Bash", "PowerShell"]
+command = '''\bgit(?:\.exe)?\b[^;&|\r\n]*\s(?-i:-f|--force|--force-with-lease|-D)(?=\s|$)'''
+disposition = "deny"
+why = "force and -D are refused (git branch -D, any --force); a dirty worktree is stashed and pinned first, then removed plainly"
+
+# --- (2) the allow rows: one anchored shape per op the route renders ---
+[[rule]]
+class = "steward fetch"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+ fetch origin$'''
+disposition = "allow"
+why = "the Steward fetches origin into a room's repo: no prune, no tags change of a local ref"
+
+[[rule]]
+class = "steward read"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+ (?:worktree list --porcelain|status --porcelain=v1 --untracked-files=all)$'''
+disposition = "allow"
+why = "the Steward reads a room repo's worktree list and one worktree's status"
+
+[[rule]]
+class = "steward worktree add"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+ worktree add -b [A-Za-z0-9_][\w./-]* \S+/_scratch/wt/[A-Za-z0-9_][\w.-]* [A-Za-z0-9_][\w./-]*$'''
+disposition = "allow"
+why = "a new worktree under the repo's _scratch/wt on a new branch off a named ref; it is created unbound"
+
+[[rule]]
+class = "steward worktree remove"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+ worktree remove \S+/_scratch/wt/[A-Za-z0-9_][\w.-]*$'''
+disposition = "allow"
+why = "a plain worktree remove under _scratch/wt: git itself refuses a dirty tree"
+
+[[rule]]
+class = "steward backup stash"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+/_scratch/wt/[A-Za-z0-9_][\w.-]* stash push -u -m steward-backup-[0-9a-f]{32}$'''
+disposition = "allow"
+why = "the backup before a dirty worktree is removed: one stash of tracked and untracked changes, named for its receipt; ignored files are not taken and the route refuses them first"
+
+[[rule]]
+class = "steward backup pin"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+ tag steward-backup/[0-9a-f]{32} [0-9a-f]{40}$'''
+disposition = "allow"
+why = "pin the backup stash commit under a tag named for its receipt, so a stash drop cannot lose it"
+
+[[rule]]
+class = "steward worktree prune"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+ worktree prune$'''
+disposition = "allow"
+why = "prune the stale administrative entries of removed worktrees"
+
+[[rule]]
+class = "steward fast-forward"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+ merge --ff-only [A-Za-z0-9_][\w./-]*$'''
+disposition = "allow"
+why = "a fast-forward only: git refuses anything else"
+
+[[rule]]
+class = "steward branch delete"
+tool = ["Bash", "PowerShell"]
+chair = ["steward"]
+simple = true
+command = '''^git -C \S+ branch (?-i:-d) [A-Za-z0-9_][\w./-]*$'''
+disposition = "allow"
+why = "the safe branch delete (-d refuses unmerged work); -D stays in the floor"
+
+# --- (3) the catch-all: anything else is denied, for every tool and every actor ---
+[[rule]]
+class = "steward default"
+tool = ["*"]
+disposition = "deny"
+why = "not an op the Steward's rules allow; the engine's default for an unmatched call is allow, which this file never inherits"

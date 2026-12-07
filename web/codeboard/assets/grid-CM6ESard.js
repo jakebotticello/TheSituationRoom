@@ -1,0 +1,1 @@
+var e=new Set([`markdown`,`code`,`code_peek`,`callout`,`trace_quote`]);function t(t,n){let r=n=>n>=0&&n<t.length&&e.has(t[n].kind);return!r(n)||!r(n-1)&&!r(n+1)}var n=t=>t.filter(t=>t.kind===`markdown`?/^\s*#{1,6}\s/.test(t.text):!e.has(t.kind)&&`title`in t&&!!t.title);export{t as n,n as t};

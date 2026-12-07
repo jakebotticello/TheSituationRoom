@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>chair · The Situation Room</title>
+<link rel="stylesheet" href="/web/room.css">
+</head>
+<body>
+<script type="module">
+// /web/chair.html?chair=<instance> — shoulder-surf one chair. A read of files, never a second attach.
+import {boot} from "/web/panel.js";
+// The title names the chair AND the page, so a saved layout (room/layout.py) can reopen this window from its title.
+// ?split=1 (the cockpit's OC pane) also reads the owner's Conversation; split, label and fixtures survive the URL rewrite below.
+const q = new URLSearchParams(location.search);
+boot("chair", {split: q.get("split") === "1", onChair: (c) => {
+  document.title = `${c} · Shoulder-surf · The Situation Room`;
+  const keep = new URLSearchParams({chair: c});
+  if (q.get("split") === "1") keep.set("split", "1");
+  if (q.get("label")) keep.set("label", q.get("label"));
+  if (q.get("fixtures") === "1") keep.set("fixtures", "1");
+  history.replaceState(null, "", `?${keep}`);
+}});
+</script>
+</body>
+</html>

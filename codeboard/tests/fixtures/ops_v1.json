@@ -1,0 +1,100 @@
+{
+  "applied": [
+    {"name": "insert into a section and retitle", "ops": [
+      {"op": "insert", "parent": "sec1", "before": "call1", "block": {"id": "call2", "kind": "callout", "tone": "note", "text": "First."}},
+      {"op": "set_title", "title": "Loader, again"}
+    ], "changed": ["call2", "board-v1"],
+     "outline": ["md1", "code1", "div1", "peek1", ["sec1", "call2", "call1", "peek2", "peek3"], "img1", "tq1", "map1", "seq1", "flow1", "csd1", "db1", "dg1", "an1", "cl1"],
+     "probes": [[["title"], "Loader, again"]]},
+    {"name": "move keeps ids", "ops": [{"op": "move", "id": "peek1", "parent": "sec1"}], "changed": ["peek1"],
+     "outline": ["md1", "code1", "div1", ["sec1", "call1", "peek2", "peek3", "peek1"], "img1", "tq1", "map1", "seq1", "flow1", "csd1", "db1", "dg1", "an1", "cl1"],
+     "probes": [[["blocks", 3, "children", 3, "ref", "path"], "src/loader.py"]]},
+    {"name": "remove, replace and update", "ops": [
+      {"op": "remove", "id": "div1"},
+      {"op": "replace", "id": "code1", "block": {"id": "code1", "kind": "markdown", "text": "Prose now."}},
+      {"op": "update", "id": "tq1", "set": {"quote": "One writer."}, "unset": ["explanation"]}
+    ], "changed": ["div1", "code1", "tq1"],
+     "outline": ["md1", "code1", "peek1", ["sec1", "call1", "peek2", "peek3"], "img1", "tq1", "map1", "seq1", "flow1", "csd1", "db1", "dg1", "an1", "cl1"],
+     "probes": [
+       [["blocks", 1], {"id": "code1", "kind": "markdown", "text": "Prose now."}],
+       [["blocks", 5], {"id": "tq1", "kind": "trace_quote", "event": "room:1200", "from": "orch", "quote": "One writer.", "refs": [{"path": "src/store.py", "side": "head", "startLine": 1, "endLine": 2}]}]
+     ]},
+    {"name": "lenses", "ops": [
+      {"op": "put_lens", "lens": {"id": "ln3", "title": "Schema", "paths": ["src/schema.py"], "ranges": []}},
+      {"op": "put_lens", "lens": {"id": "ln1", "title": "Loader only", "paths": ["src/loader.py"], "ranges": []}},
+      {"op": "remove_lens", "id": "ln2"}
+    ], "changed": ["ln3", "ln1", "ln2"],
+     "probes": [[["lenses"], [
+       {"id": "ln1", "title": "Loader only", "paths": ["src/loader.py"], "ranges": []},
+       {"id": "ln3", "title": "Schema", "paths": ["src/schema.py"], "ranges": []}
+     ]]]},
+    {"name": "retarget", "ops": [
+      {"op": "retarget", "target": {"kind": "commits", "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "head": "ffffffffffffffffffffffffffffffffffffffff"},
+       "pins": {"base": {"repo": "demo", "commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}, "head": {"repo": "demo", "commit": "ffffffffffffffffffffffffffffffffffffffff"}}}
+    ], "changed": ["board-v1"],
+     "probes": [
+       [["pins", "head", "commit"], "ffffffffffffffffffffffffffffffffffffffff"],
+       [["blocks", 8, "steps", 1, "refs", 0, "pin", "commit"], "dddddddddddddddddddddddddddddddddddddddd"]
+     ]}
+  ],
+  "refused": [
+    {"name": "unknown block", "ops": [{"op": "remove", "id": "ghost"}], "problems": ["ops[0].id: unknown block 'ghost'"]},
+    {"name": "all or nothing", "ops": [{"op": "set_title", "title": "x"}, {"op": "remove", "id": "ghost"}], "problems": ["ops[1].id: unknown block 'ghost'"]},
+    {"name": "section into itself", "ops": [{"op": "move", "id": "sec1", "parent": "sec1"}], "problems": ["ops[0]: a block cannot move into itself"]},
+    {"name": "parent is not a section", "ops": [{"op": "move", "id": "div1", "parent": "md1"}], "problems": ["ops[0].parent: 'md1' is not a section"]},
+    {"name": "before is elsewhere", "ops": [{"op": "move", "id": "div1", "before": "call1"}], "problems": ["ops[0].before: no block 'call1' there"]},
+    {"name": "id cannot change", "ops": [{"op": "update", "id": "md1", "set": {"id": "md9"}}], "problems": ["ops[0]: 'id' cannot change"]},
+    {"name": "unset of nothing", "ops": [{"op": "update", "id": "md1", "set": {}, "unset": ["nope"]}], "problems": ["ops[0].unset: no field 'nope'"]},
+    {"name": "replace keeps the id", "ops": [{"op": "replace", "id": "code1", "block": {"id": "code9", "kind": "divider"}}], "problems": ["ops[0].block.id: must stay 'code1'"]},
+    {"name": "unknown op", "ops": [{"op": "explode"}], "problems": ["ops[0].op: unknown op 'explode'"]},
+    {"name": "unknown lens", "ops": [{"op": "remove_lens", "id": "ln9"}], "problems": ["ops[0].id: unknown lens 'ln9'"]},
+    {"name": "duplicate after insert", "ops": [{"op": "insert", "block": {"id": "md1", "kind": "divider"}}], "problems": ["board.blocks[15].id: duplicate id 'md1'"]},
+    {"name": "update to an unknown field", "ops": [{"op": "update", "id": "div1", "set": {"colour": "red"}}], "problems": ["board.blocks[2]: unknown field 'colour'"]},
+    {"name": "update orphans a link", "ops": [{"op": "update", "id": "md1", "set": {"anchors": []}}], "problems": ["board.blocks[0].text: unknown anchor 'a1'"]}
+  ],
+  "copies": [
+    {"id": "md1", "expect": {"id": "k1", "kind": "markdown", "text": "# Plan\n\n- [x] read the [loader](cb:k2)\n- [ ] move the store\n\n| step | owner |\n|---|---|\n| load | **orch** |\n", "anchors": [
+      {"id": "k2", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 24}}
+    ]}},
+    {"id": "sec1", "expect": {"id": "k1", "kind": "section", "title": "Store", "pins": {"head": {"repo": "demo", "snapshot": "snap1"}}, "children": [
+      {"id": "k2", "kind": "callout", "tone": "decision", "text": "One writer."},
+      {"id": "k3", "kind": "code_peek", "ref": {"path": "src/store.py", "side": "head", "startLine": 3, "endLine": 3}},
+      {"id": "k4", "kind": "code_peek", "ref": {"path": "src/store.py", "side": "base", "startLine": 3, "endLine": 5}}
+    ]}},
+    {"id": "db1", "expect": {"id": "k1", "kind": "database_lens", "tables": [
+      {"id": "k2", "label": "boards", "fields": [{"id": "k3", "name": "id", "type": "TEXT", "key": "primary"}], "schemaRefs": [
+        {"path": "src/schema.py", "side": "head", "startLine": 1, "endLine": 4}
+      ]},
+      {"id": "k4", "label": "versions", "fields": [
+        {"id": "k5", "name": "version", "type": "INTEGER"},
+        {"id": "k6", "name": "board_id", "key": "foreign", "references": "k3"}
+      ]}
+    ], "useCases": [
+      {"id": "k7", "label": "Save", "operations": [
+        {"id": "k8", "mode": "read", "table": "k2", "fields": ["k3"]},
+        {"id": "k9", "mode": "write", "table": "k4", "fields": ["k5", "k6"], "ref": {"path": "src/store.py", "side": "head", "startLine": 30, "endLine": 38}}
+      ]}
+    ]}}
+  ],
+  "sources": [
+    ["md1", "board.blocks[0].anchors[0].ref", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["peek1", "board.blocks[3].ref", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    ["peek2", "board.blocks[4].children[1].ref", "snap1"],
+    ["peek3", "board.blocks[4].children[2].ref", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    ["tq1", "board.blocks[6].refs[0]", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["map1", "board.blocks[7].elements[2].refs[0]", "cccccccccccccccccccccccccccccccccccccccc"],
+    ["map1", "board.blocks[7].relations[0].refs[0]", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["seq1", "board.blocks[8].steps[0].refs[0]", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["seq1", "board.blocks[8].steps[1].refs[0]", "dddddddddddddddddddddddddddddddddddddddd"],
+    ["flow1", "board.blocks[9].nodes[1].refs[0]", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["csd1", "board.blocks[10].base[0].children[0].ref", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    ["csd1", "board.blocks[10].head[0].children[0].ref", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["db1", "board.blocks[11].tables[0].schemaRefs[0]", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["db1", "board.blocks[11].useCases[0].operations[1].ref", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["dg1", "board.blocks[12].anchors[0].ref", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["an1", "board.blocks[13].anchors[0].ref", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["cl1", "board.blocks[14].anchors[0].ref", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["ln1", "board.lenses[0].ranges[0]", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    ["ln2", "board.lenses[1].ranges[0]", "snap2"]
+  ]
+}

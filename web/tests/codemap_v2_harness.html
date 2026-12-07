@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Code map v2 harness</title>
+<!-- Test page for test_codemap_v2.mjs only: mounts web/codemap/mount.js on the synthetic fixture. Not part of the cockpit. -->
+<link rel="stylesheet" href="/web/room.css">
+<body style="margin:0;background:var(--bg)">
+<div id="host" style="width:100%;padding:12px;box-sizing:border-box"></div>
+<script type="module">
+  import {mount} from "/web/codemap/mount.js";
+  import {doc, HOSTILE} from "/web/tests/fixtures/codemap_v2_render.mjs";
+  window.__cm = {mount, doc, HOSTILE};
+  window.__ready = true;
+</script>

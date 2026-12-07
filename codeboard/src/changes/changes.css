@@ -1,0 +1,28 @@
+/* Scoped to the Changes view and painted with room.css's tokens. */
+.cb-changes { padding: .6rem; }
+.cb-changes .cb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
+.cb-changes button[aria-pressed="true"] { background: var(--panel2); color: var(--ink); font-weight: 600; }
+.cb-changes pre { margin: .3rem 0; padding: .3rem .4rem; overflow: auto; max-height: 32rem; font: .86em/1.45 var(--mono); border: 1px solid var(--line); }
+.cb-lenses { margin: .6rem 0; padding: .5rem 0; border-block: 1px solid var(--line); }
+.cb-lenses form { margin-top: .4rem; }
+.cb-lens-entries { margin: .3rem 0; padding-left: 1.2rem; }
+.cb-file { margin: .6rem 0; padding-top: .4rem; border-top: 1px solid var(--line); }
+.cb-file-head strong { overflow-wrap: anywhere; }
+.cb-tag { padding: 0 .4rem; border: 1px solid var(--line); border-radius: 1rem; font-size: .84em; }
+.cb-tick { display: inline-flex; align-items: center; gap: .25rem; }
+.cb-fold { margin: .3rem 0; }
+.cb-hunk { margin: .3rem 0; }
+.cb-line { display: block; min-width: max-content; }
+.cb-line[data-kind="added"] { background: var(--ok-bg); }
+.cb-line[data-kind="removed"] { background: var(--bad-bg); }
+.cb-line[data-kind="note"] { color: var(--muted); }
+.cb-number { display: inline-block; width: 4.5ch; margin-right: 1ch; color: var(--muted); text-align: right; user-select: none; }
+.cb-group h3 { margin: .8rem 0 0; font-size: 1em; }
+.cb-units { list-style: none; margin: .3rem 0; padding: 0; }
+.cb-units .cb-units { padding-left: 1.2rem; }
+.cb-unit { padding: .2rem 0; }
+.cb-change { min-width: 6.5em; color: var(--muted); font-size: .84em; text-transform: uppercase; }
+.cb-change[data-change="added"] { color: var(--ok); }
+.cb-change[data-change="removed"] { color: var(--bad); }
+.cb-calls { margin: 0; color: var(--muted); font-size: .84em; overflow-wrap: anywhere; }
+.cb-summary { margin: .2rem 0; }

@@ -1,0 +1,44 @@
+/* Basic blocks, painted with the cockpit's tokens under the workspace's .cb-root. */
+/* The reading grid, for a board and for a section's children: saved order, three columns at most, one in a narrow
+   pane. A row-wide text reads in columns of its own. */
+.cb-flow { display: grid; grid-template-columns: repeat(auto-fill, minmax(max(min(28rem, 100%), 30%), 1fr)); align-items: start; gap: .4rem .8rem; }
+.cb-flow > * { min-width: 0; }
+.cb-flow > [data-wide] { grid-column: 1 / -1; }
+.cb-flow > [data-wide] > .cb-prose .ProseMirror[contenteditable="false"] { columns: 28rem 3; column-gap: 2rem; }
+.cb-flow > [data-wide] > .cb-prose .ProseMirror[contenteditable="false"] > p { break-inside: avoid; }
+.cb-flow > [data-wide] > .cb-prose .ProseMirror[contenteditable="false"] > :is(h1, h2) { column-span: all; }
+.cb-prose:not(:focus-within) > .cb-tools { visibility: hidden; }
+.cb-prose .ProseMirror { white-space: pre-wrap; overflow-wrap: anywhere; outline: none; position: relative; }
+.cb-prose .ProseMirror[contenteditable="true"] { min-height: 1.5em; }
+.cb-prose .ProseMirror:focus-visible { outline: 2px solid var(--accent); }
+.cb-prose table { border-collapse: collapse; }
+.cb-prose th, .cb-prose td { border: 1px solid var(--line); padding: .2rem .5rem; min-width: 4rem; }
+.cb-prose th { background: var(--panel2); text-align: left; }
+.cb-prose .selectedCell { background: var(--panel2); }
+.cb-prose pre, .cb-code pre { overflow: auto; background: var(--panel2); padding: .6rem; margin: 0; }
+.cb-prose a { color: var(--accent); cursor: pointer; }
+.cb-prose li.cb-task { display: flex; gap: .4rem; list-style: none; }
+.cb-prose li.cb-task > div { flex: 1; min-width: 0; }
+.cb-prose li.cb-task p { margin: 0; }
+.cb-md-image { color: var(--muted); }
+.cb-tools { display: flex; flex-wrap: wrap; gap: .2rem; margin-bottom: .3rem; }
+.cb-fields { display: flex; flex-wrap: wrap; gap: .4rem; }
+.cb-fields label { display: flex; flex-direction: column; gap: .15rem; min-width: 8rem; }
+.cb-fields label:has(textarea) { flex-basis: 100%; }
+.cb-fields span { color: var(--muted); font-size: .8em; }
+.cb-fields textarea { font-family: var(--mono, monospace); resize: vertical; }
+.cb-edit summary { color: var(--muted); cursor: pointer; font-size: .86em; }
+.cb-code, .cb-image, .cb-quote { margin: 0; }
+.cb-code figcaption, .cb-image figcaption, .cb-quote figcaption { color: var(--muted); font-size: .86em; }
+.cb-image img { max-width: 100%; height: auto; }
+.cb-source { background: transparent; border: 0; padding: 0; color: var(--accent); font-family: var(--mono, monospace); text-align: left; overflow-wrap: anywhere; }
+.cb-source span { color: var(--muted); }
+.cb-peek { display: flex; flex-direction: column; align-items: flex-start; gap: .2rem; }
+.cb-callout { border-left: 3px solid var(--accent); background: var(--panel2); padding: .5rem .8rem; }
+.cb-callout[data-tone="warning"] { border-color: var(--warn); }
+.cb-callout[data-tone="risk"] { border-color: var(--bad); }
+.cb-callout p, .cb-quote blockquote, .cb-quote p, .cb-peek p { white-space: pre-wrap; margin: .2rem 0; }
+.cb-quote blockquote { border-left: 3px solid var(--line); padding-left: .8rem; }
+.cb-section h2 { margin: 0 0 .4rem; font-size: 1.1em; }
+.cb-section h2 button { background: transparent; border: 0; padding: 0; color: var(--ink); font: inherit; }
+.cb-divider { border: 0; border-top: 1px solid var(--line); }

@@ -1,0 +1,31 @@
+[
+  {"name": "unknown kind", "set": [[["blocks", 1, "kind"], "chart"]], "problems": ["board.blocks[1].kind: unknown kind 'chart'"]},
+  {"name": "unknown block field", "set": [[["blocks", 2, "colour"], "red"]], "problems": ["board.blocks[2]: unknown field 'colour'"]},
+  {"name": "relations are not document content", "set": [[["relations"], {}]], "problems": ["board: unknown field 'relations'"]},
+  {"name": "missing block id", "delete": [["blocks", 0, "id"]], "problems": ["board.blocks[0]: missing field 'id'"]},
+  {"name": "missing step id", "delete": [["blocks", 8, "steps", 0, "id"]], "problems": ["board.blocks[8].steps[0]: missing field 'id'"]},
+  {"name": "bad id", "set": [[["blocks", 2, "id"], "has space"]], "problems": ["board.blocks[2].id: not a valid id"]},
+  {"name": "duplicate id", "set": [[["blocks", 2, "id"], "md1"]], "problems": ["board.blocks[2].id: duplicate id 'md1'"]},
+  {"name": "unknown participant", "set": [[["blocks", 8, "steps", 0, "to"], "ghost"]], "problems": ["board.blocks[8].steps[0].to: unknown participant 'ghost'"]},
+  {"name": "ref into another block", "set": [[["blocks", 9, "edges", 0, "to"], "p1"]], "problems": ["board.blocks[9].edges[0].to: unknown node 'p1'"]},
+  {"name": "anchor of another block", "set": [[["blocks", 14, "markers", 0, "anchor"], "a3"]], "problems": ["board.blocks[14].markers[0].anchor: unknown anchor 'a3'"]},
+  {"name": "link without anchor", "set": [[["blocks", 0, "text"], "see [x](cb:nope)"]], "problems": ["board.blocks[0].text: unknown anchor 'nope'"]},
+  {"name": "map parent cycle", "set": [[["blocks", 7, "elements", 1, "parent"], "e3"]], "problems": ["board.blocks[7].elements: parent cycle at 'e2'"]},
+  {"name": "field of another table", "set": [[["blocks", 11, "useCases", 0, "operations", 0, "fields"], ["fd2"]]], "problems": ["board.blocks[11].useCases[0].operations[0]: field 'fd2' is not in table 't1'"]},
+  {"name": "no pin for a side", "set": [[["target"], {"kind": "plan"}]], "delete": [["pins", "base"]], "problems": [
+    "board.blocks[3].ref: no pin for side 'base'",
+    "board.blocks[4].children[2].ref: no pin for side 'base'",
+    "board.blocks[10].base[0].children[0].ref: no pin for side 'base'"
+  ]},
+  {"name": "pins disagree with the target", "set": [[["pins", "head", "commit"], "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]], "problems": ["board.pins.head: must pin the target's head"]},
+  {"name": "head-only target with a base pin", "delete": [["target", "base"]], "problems": ["board.pins.base: the target has no base"]},
+  {"name": "revision named twice", "set": [[["pins", "head", "snapshot"], "snap1"]], "problems": ["board.pins.head: needs exactly one of commit|snapshot"]},
+  {"name": "range backwards", "set": [[["blocks", 3, "ref", "startLine"], 9]], "problems": ["board.blocks[3].ref: endLine is before startLine"]},
+  {"name": "line zero", "set": [[["blocks", 3, "ref", "startLine"], 0]], "problems": ["board.blocks[3].ref.startLine: is below 1"]},
+  {"name": "path leaves the project", "set": [[["blocks", 3, "ref", "path"], "../secret"]], "problems": ["board.blocks[3].ref.path: not a project-relative path"]},
+  {"name": "wrong type", "set": [[["blocks", 1, "text"], 5]], "problems": ["board.blocks[1].text: expected string"]},
+  {"name": "unknown tone", "set": [[["blocks", 4, "children", 0, "tone"], "loud"]], "problems": ["board.blocks[4].children[0].tone: unknown value 'loud'"]},
+  {"name": "other schema version", "set": [[["schema"], 2]], "problems": ["board.schema: expected 1"]},
+  {"name": "empty title", "set": [[["title"], ""]], "problems": ["board.title: is empty"]},
+  {"name": "not a room event", "set": [[["blocks", 6, "event"], "1200"]], "problems": ["board.blocks[6].event: not a valid room event id"]}
+]

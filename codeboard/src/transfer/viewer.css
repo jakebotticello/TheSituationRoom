@@ -1,0 +1,7 @@
+/* The build has one stylesheet, which the cockpit loads too: every rule here stays under the viewer's own classes. */
+.cb-share { position: fixed; inset: 0; background: var(--bg); }
+.cb-excerpt { flex: 0 0 min(36rem, 45%); overflow: auto; padding: .6rem; border-left: 1px solid var(--line); }
+.cb-excerpt pre { overflow: auto; font-size: .86em; }
+@container codeboard (max-width: 60rem) {
+  .cb-excerpt { position: absolute; inset: 0 0 0 auto; width: 90%; background: var(--bg); box-shadow: var(--shadow); z-index: 5; }
+}

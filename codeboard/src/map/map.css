@@ -1,0 +1,53 @@
+/* Painted with room.css's tokens, scoped under the workspace root's map classes. */
+.cb-map-surface { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.cb-map-coverage { padding: .25rem .6rem; color: var(--muted); font-size: .86em; }
+.cb-map { display: flex; flex: 1; flex-direction: column; min-height: 24rem; background: var(--bg); }
+.cb-map-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .35rem .6rem; border-bottom: 1px solid var(--line); }
+.cb-map-body { display: flex; flex: 1; min-height: 0; }
+.cb-map-side { flex: 0 0 14rem; overflow: auto; border-right: 1px solid var(--line); }
+.cb-map-canvas { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.cb-map-canvas .react-flow { flex: 1; }
+.cb-map-evidence { flex: 0 0 18rem; overflow: auto; padding: .6rem; border-left: 1px solid var(--line); overflow-wrap: anywhere; }
+.cb-map-evidence ul { padding-left: 0; list-style: none; }
+.cb-map-tree { list-style: none; margin: 0; padding: .3rem; }
+.cb-map-tree li { display: flex; align-items: center; }
+.cb-map-tree button { background: transparent; color: var(--ink); border: 0; font-weight: 400; text-align: left; overflow-wrap: anywhere; }
+.cb-map-tree li[aria-selected="true"] { background: var(--panel2); }
+.cb-map-twist { flex: 0 0 1.4rem; }
+.cb-map .react-flow__node { background: var(--panel2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.cb-map .react-flow__node.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.cb-map .react-flow__node.cb-map-open { display: flex; align-items: flex-start; justify-content: center; background: transparent; }
+.cb-map .react-flow__node.cb-map-person { border-radius: 24px; }
+.cb-map .react-flow__node.cb-map-store { border-radius: 14px / 8px; border-width: 2px; }
+.cb-map .react-flow__node.cb-map-authored { border-width: 2px; border-color: var(--accent); }
+.cb-map .react-flow__node.cb-map-partial { border-style: dashed; }
+.cb-map .cb-map-is-added { color: var(--good, var(--accent)); }
+.cb-map .cb-map-is-removed { color: var(--bad); text-decoration: line-through; }
+.cb-map .cb-map-is-changed, .cb-map .cb-map-is-moved { color: var(--warn); }
+.cb-map .cb-map-edge-lit .react-flow__edge-path { stroke: var(--accent); stroke-width: 2; }
+/* Routed lines meet a box wherever the layout brought them, so the fixed side dots would point at nothing. */
+.cb-map .react-flow__handle { opacity: 0; }
+/* Light only: --line and React Flow's light defaults are near invisible on the canvas, so boundaries take --muted.
+   The :not() leaves the accent borders in charge. In the minimap the veil stays thin enough for a veiled box to read,
+   each box is edged so those inside an open one show, and both outlines are one screen pixel at any minimap scale. */
+.cb-map .react-flow.light { --xy-edge-stroke: var(--muted); --xy-minimap-node-background-color: var(--muted);
+  --xy-minimap-node-stroke-color: var(--panel); --xy-minimap-node-stroke-width: 1;
+  --xy-minimap-mask-background-color: color-mix(in srgb, var(--muted) 12%, transparent);
+  --xy-minimap-mask-stroke-color: var(--accent); }
+.cb-map .react-flow.light .react-flow__node:not(.selected, .cb-map-authored) { border-color: var(--muted); }
+.cb-map .react-flow.light :is(.react-flow__minimap-node, .react-flow__minimap-mask) { vector-effect: non-scaling-stroke; }
+.cb-map-block { margin: 0; }
+.cb-map-block .cb-map { height: 34rem; flex: none; }
+.cb-map.cb-map-filled, .cb-map-block .cb-map.cb-map-filled { position: fixed; inset: 0; z-index: 1000; height: auto; }
+/* In a page the minimap sits in its own strip under the canvas, so it covers no box. The flow keeps it as a child (its
+   theme and tokens), so the flow lets it hang below and the renderer does the clipping instead. */
+.cb-map-block .cb-map-canvas .react-flow { margin-bottom: 6rem; overflow: visible !important; }
+.cb-map-block .react-flow__renderer { overflow: hidden; }
+.cb-map-block .react-flow__panel.react-flow__minimap { top: 100%; bottom: auto; margin: .25rem .5rem; }
+.cb-map-block .cb-map-canvas:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
+.cb-map-edit form { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
+@container codeboard (max-width: 60rem) {
+  .cb-map-body { flex-direction: column; }
+  .cb-map-side, .cb-map-evidence { flex: 0 0 auto; max-height: 10rem; border: 0; border-bottom: 1px solid var(--line); }
+  .cb-map-canvas { min-height: 18rem; }
+}

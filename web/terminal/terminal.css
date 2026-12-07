@@ -1,0 +1,5 @@
+html, body { height: 100%; margin: 0; background: #0b1626; color: #9fb3c8; font: 12px system-ui, sans-serif; }
+body { display: flex; flex-direction: column; }
+#note, #status { flex: none; padding: 3px 8px; }
+#status:empty { display: none; }
+#t { flex: 1; min-height: 0; padding: 4px 6px; }

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>TSaR remote</title>
+<style>
+  :root { --bg:#0f1318; --card:#171d25; --line:#26303c; --fg:#e8edf3; --dim:#8b98a8; --me:#1f4e8c; --acc:#4c9aff; --bad:#ff6b6b; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f3f5f8; --card:#fff; --line:#d7dde5; --fg:#16202b; --dim:#5b6877; --me:#d6e6ff; --acc:#1f6fe0; --bad:#c0392b; } }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:16px/1.4 system-ui, sans-serif; }
+  body { display:flex; flex-direction:column; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header { padding:10px 12px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  header strong { flex:1 1 auto; }
+  select, input, textarea, button { font:inherit; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  button { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
+  button[disabled] { opacity:.5; }
+  #roster { display:flex; gap:6px; overflow-x:auto; padding:8px 12px; border-bottom:1px solid var(--line); }
+  .chip { flex:0 0 auto; background:var(--card); border:1px solid var(--line); border-radius:999px; padding:3px 10px; font-size:13px; white-space:nowrap; }
+  .chip .st { color:var(--dim); }
+  #log { flex:1 1 auto; overflow-y:auto; padding:10px 12px; display:flex; flex-direction:column; gap:8px; }
+  .msg { max-width:88%; padding:8px 10px; border-radius:12px; background:var(--card); border:1px solid var(--line); white-space:pre-wrap; overflow-wrap:anywhere; }
+  .msg.me { align-self:flex-end; background:var(--me); border-color:transparent; }
+  .msg small { display:block; color:var(--dim); font-size:12px; margin-bottom:2px; }
+  form#send { display:flex; gap:8px; padding:8px 12px; border-top:1px solid var(--line); }
+  form#send textarea { flex:1 1 auto; resize:none; min-height:44px; max-height:30vh; }
+  #gate { padding:16px 12px; display:flex; flex-direction:column; gap:10px; }
+  #gate input { width:100%; }
+  .note { color:var(--dim); font-size:13px; padding:0 12px 6px; }
+  .bad { color:var(--bad); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header><strong>TSaR</strong><select id="chair" aria-label="Chair"></select><button id="forget" type="button" style="background:transparent;color:var(--dim);border-color:var(--line)">Sign out</button></header>
+<div id="gate" hidden>
+  <div>Paste this phone's bearer (minted in the cockpit, Settings, Phone). It stays on this phone.</div>
+  <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="bearer">
+  <button id="enter" type="button">Enter</button>
+</div>
+<div id="app" hidden style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0">
+  <div id="roster"></div>
+  <div id="log" aria-live="polite"></div>
+  <div id="status" class="note" role="status"></div>
+  <form id="send"><textarea id="text" rows="1" placeholder="Message" maxlength="4000" aria-label="Message"></textarea><button id="go" type="submit">Send</button></form>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id), KEY = "tsar-remote-bearer", POLL_MS = 10000;
+let bearer = localStorage.getItem(KEY) || "", chair = null, timer = null, lastSeen = "";
+const say = (t, bad) => { const s = $("status"); s.textContent = t || ""; s.className = "note" + (bad ? " bad" : ""); };
+async function call(path, body) {
+  const res = await fetch(path, {method: body ? "POST" : "GET", headers: {Authorization: "Bearer " + bearer, ...(body ? {"Content-Type": "application/json"} : {})},
+                                 body: body ? JSON.stringify(body) : undefined, cache: "no-store"});
+  const out = await res.json().catch(() => ({}));
+  if (res.status === 401) { signOut(true); throw new Error("bearer refused"); }
+  if (!res.ok) throw new Error(out.detail || ("HTTP " + res.status));
+  return out;
+}
+function signOut(refused) {
+  clearInterval(timer); readSeq++; bearer = ""; localStorage.removeItem(KEY);
+  $("app").hidden = true; $("gate").hidden = false; $("chair").hidden = true; $("forget").hidden = true;
+  if (refused) $("token").placeholder = "bearer refused: paste a live one";
+}
+function show() { $("gate").hidden = true; $("app").hidden = false; $("chair").hidden = false; $("forget").hidden = false; }
+async function loadState() {
+  const s = await call("/api/remote/state");
+  $("roster").replaceChildren(...s.roster.map((r) => { const c = document.createElement("span"); c.className = "chip"; c.textContent = r.chair + " ";
+    const st = document.createElement("span"); st.className = "st"; st.textContent = r.state || ""; c.append(st); return c; }));
+  const sel = $("chair"), want = chair || s.default_chair || s.chairs[0];
+  if (sel.options.length !== s.chairs.length) sel.replaceChildren(...s.chairs.map((n) => new Option(n, n)));
+  sel.value = chair = want;
+}
+let readSeq = 0;
+async function loadLog() {
+  if (!chair) return;
+  const target = chair, mine = ++readSeq;
+  const c = await call("/api/remote/conversation?chair=" + encodeURIComponent(target) + "&limit=30");
+  if (mine !== readSeq || target !== chair) return;       // another read or another chair took over while this one was in flight: its answer is stale
+  const sig = chair + "|" + c.events.map((e) => e.id).join(",");
+  if (sig === lastSeen) return; lastSeen = sig;
+  const log = $("log"), pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  log.replaceChildren(...c.events.map((e) => { const d = document.createElement("div"), h = document.createElement("small");
+    d.className = "msg" + (e.from === "jake" ? " me" : ""); h.textContent = (e.from === "jake" ? "You" : e.from) + " · " + (e.ts || "");
+    d.append(h, document.createTextNode(e.body || "")); return d; }));
+  if (pinned) log.scrollTop = log.scrollHeight;
+}
+async function refresh() {       // -> true when the roster and thread were read, false when not (said on the page)
+  try { await loadState(); await loadLog(); if ($("status").className.includes("bad")) say(""); return true; }
+  catch (e) { if (e.message !== "bearer refused") say("Can't reach the room: " + e.message, true); return false; }
+}
+function start() { show(); clearInterval(timer); refresh(); timer = setInterval(refresh, POLL_MS); }
+$("enter").addEventListener("click", () => { bearer = $("token").value.trim(); if (!bearer) return; localStorage.setItem(KEY, bearer); $("token").value = ""; start(); });
+$("forget").addEventListener("click", () => signOut(false));
+$("chair").addEventListener("change", () => { chair = $("chair").value; lastSeen = ""; $("log").replaceChildren(); refresh(); });
+$("send").addEventListener("submit", async (ev) => {
+  ev.preventDefault(); const t = $("text").value.trim(), target = chair; if (!t || !target) return;       // the target is frozen here: a chair change mid-send does not move it
+  $("go").disabled = true;
+  let out = null;
+  try { out = await call("/api/remote/say", {chair: target, body: t}); }
+  catch (e) { say("Not confirmed: " + e.message + ". It may have arrived; check the thread before sending again.", true); }
+  $("go").disabled = false;
+  if (out === null) return;
+  if (!out.id || !Array.isArray(out.to) || out.to[0] !== target) { say("The room's answer does not match what was sent to " + target + "; check the thread before sending again.", true); return; }
+  $("text").value = ""; say("Sent to " + target + ".");
+  lastSeen = "";
+  if (!await refresh()) say("Sent to " + target + ", but the thread could not refresh just now.", true);     // a recorded send is never reported as "not sent"
+});
+if (bearer) start(); else signOut(false);
+</script>
+</body>
+</html>

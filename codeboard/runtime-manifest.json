@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "node": {
+    "version": "24.22.3",
+    "license": "MIT",
+    "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip",
+    "archiveSha256": "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f",
+    "exe": "node/node.exe",
+    "exeSha256": "86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6",
+    "notices": {"LICENSE": "ed34dd8e3f0a78dbaf00d0444ce8e285b015b765379c2e17880455f70370f8e9"}
+  },
+  "packages": [
+    {
+      "name": "pyright",
+      "version": "1.1.414",
+      "license": "MIT",
+      "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.414.tgz",
+      "integrity": "sha512-FPZZb51jepDX4eP7TEYDeNFtmE3WgwkkEcJpvH3/QmUSsj0EAy3LXu+xB4T/FWDejtsXlCfFr/rbWFjwuwuXww==",
+      "notices": {"LICENSE.txt": "f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d"}
+    },
+    {
+      "name": "typescript-language-server",
+      "version": "6.1.0",
+      "license": "Apache-2.0",
+      "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-6.1.0.tgz",
+      "integrity": "sha512-/O/dr2CbvDS1W9jKJcBQxk4WagUQ97oBb8k/eq9cOslsbtAuC2BDPpkcULxE2SEZiPIJvVNLeNjLZe9hQl1zCQ==",
+      "notices": {"LICENSE": "899d21038f87dd6243dd33b7ee82a078e639d4325a427c01e64d8116315b9680"}
+    },
+    {
+      "name": "typescript",
+      "version": "6.0.3",
+      "license": "Apache-2.0",
+      "url": "https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz",
+      "integrity": "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==",
+      "notices": {
+        "LICENSE.txt": "a7d00bfd54525bc694b6e32f64c7ebcf5e6b7ae3657be5cc12767bce74654a47",
+        "ThirdPartyNoticeText.txt": "1af3c68039c57e539422da82a4faada506ce6d0ea6f90e0b699d02dbcdb7a90c"
+      }
+    }
+  ],
+  "profiles": {
+    "python": {
+      "packages": ["pyright"],
+      "entry": "node_modules/pyright/langserver.index.js"
+    },
+    "typescript": {
+      "packages": ["typescript-language-server", "typescript"],
+      "entry": "node_modules/typescript-language-server/lib/cli.mjs",
+      "tsserver": "node_modules/typescript/lib/tsserver.js"
+    }
+  }
+}

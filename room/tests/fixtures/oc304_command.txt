@@ -1,0 +1,24 @@
+"C:\\Users\\someone\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe" -Command "@'
+from pathlib import Path
+p=Path('room/migrate.py')
+s=p.read_text(encoding='utf-8')
+s=s.replace('        if fails:\\n            self._event(chair, \"migration_refused\"', '''        now = self.clock()
+        lifetime = None
+        if not fails:
+            try:
+                lifetime = bridge.relay_lifetime(self.room.store, chair, self.room.arc, record[\"declaration\"], now)
+            except bridge.BridgeError as e:
+                fails.append(str(e))
+        if fails:
+            self._event(chair, \"migration_refused\"''')
+s=s.replace('        now = self.clock()\\n        # The old', '        # The old')
+s=s.replace('bridge.carry_floor(self.room.store, chair)', 'bridge.carry_floor(self.room.store, chair, lifetime=lifetime)')
+s=s.replace('\"state\": \"started\", \"preflight\": record}', '\"state\": \"started\", \"preflight\": record, \"lifetime\": lifetime}')
+s=s.replace('migration_id=mid, carry_from=carry_from, preflight=record)', 'migration_id=mid, carry_from=carry_from, preflight=record, lifetime=lifetime)')
+s=s.replace('return {\"migration_id\": mid, \"carry_from\": carry_from, \"preflight\": record}', 'return {\"migration_id\": mid, \"carry_from\": carry_from, \"preflight\": record, \"lifetime\": lifetime}')
+p.write_text(s, encoding='utf-8')
+p=Path('room/occupancy.py')
+s=p.read_text(encoding='utf-8').replace('bridge.seal(self.room.store, chair, m[\"carry_from\"], sealed_at)', 'bridge.seal(self.room.store, chair, m[\"carry_from\"], sealed_at, lifetime=m.get(\"lifetime\"))')
+s=s.replace('                    ids=list(ids))', '                    ids=list(ids), lifetime=m.get(\"lifetime\"))')
+p.write_text(s, encoding='utf-8')
+'@ | python -"

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>screen · The Situation Room</title>
+<link rel="stylesheet" href="/web/room.css">
+</head>
+<body>
+<div class="screen-toolbar"><span data-screen-status>Connecting…</span><span class="spacer"></span><span>Read-only: this page never types</span></div>
+<pre class="chair-screen" data-chair-screen aria-label="Chair screen, read-only"></pre>
+<script type="module">
+// oc#97: ONE generation's screen, read-only, for the "has not sent its boot ack" alarm. A candidate that never booted is
+// not the chair's current occupant, so the Screen tab cannot show it; this page reads the exact generation it is given
+// (POST /api/chair/screen) and polls it. It sends no keys and has no Stop: acting on a stuck pane is a decision, not a click.
+import {api} from "/web/room.js";
+import {VtScreen, decode64} from "/web/panels/screen.js";
+
+const q = new URLSearchParams(location.search), chair = q.get("chair") || "", generation = Number(q.get("generation"));
+const pre = document.querySelector("[data-chair-screen]"), status = document.querySelector("[data-screen-status]");
+document.title = `${chair} g${generation} · screen · The Situation Room`;
+let cursor = null, terminal = new VtScreen(), td = new TextDecoder("utf-8");
+
+async function poll() {
+  try {
+    const chunk = await api.post("/api/chair/screen", {chair, generation, ...(cursor ? {cursor} : {})});
+    terminal.resize(chunk.cols, chunk.rows);
+    if (chunk.reset) { terminal.reset(); td = new TextDecoder("utf-8"); }
+    terminal.write(decode64(chunk.data, td));
+    cursor = chunk.cursor;
+    pre.textContent = terminal.text() || "No screen output yet.";
+    status.textContent = `${chair} · generation ${generation} · ${terminal.cols}×${terminal.rows} · read-only`;
+  } catch (e) {
+    status.textContent = `Screen unavailable · ${e.message}`;
+  }
+  setTimeout(poll, 1000);
+}
+if (!chair || !Number.isInteger(generation)) status.textContent = "This page needs ?chair=<chair>&generation=<n>";
+else poll();
+</script>
+</body>
+</html>

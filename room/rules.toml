@@ -1,0 +1,518 @@
+# The room's L1 rules (p3 §4.4, §4.5): what a chair's tool call gets before anyone is asked.
+#
+# Read live: rules.py re-reads this file when its mtime changes. First match wins, top to bottom.
+# A call no rule matches is ALLOWED (owner 10-7, oc#267): everything in the room's project tree is in the tree for every chair
+# (resolve.Roots, P49-21), so these rows name only what still asks or is denied. Allow rows here exist only to pre-empt a later
+# ask or deny.
+#
+# The checkout root (P49-10): a command regex spells the room's source checkout as @ROOT@ (slash or backslash, one separator class)
+# or @ROOT_BS@ (backslashes only, for a PowerShell -like or a double-escaped path); a why spells it as @ROOT_PATH@ (forward slashes).
+# rules.py expands them from config.SOURCE_ROOT. A root the rows cannot spell safely (a space, a bracket, a wildcard) leaves each
+# token matching nothing and is named in Rules.warning; the rows that still hold are the relative forms.
+#
+# Each [[rule]]:  class, disposition = allow | deny | escalate, why (reaches the model verbatim),
+#                 and match keys, all of which must hold:
+#   tool     = ["Read", "mcp__room__*"]   glob on the tool name
+#   in_tree  = true | false               every path the call names resolves in the room's project tree
+#   own_tree = true | false               every path the call names is inside the chair's OWN workspace (the reviewers)
+#   protected_write = true | false        ANY path the call names (a structured write) is a _scratch/wt tree not live-bound to the chair, or main's checkout while the chair holds a live binding
+#   command  = "<regex>"                  Bash / PowerShell command text, searched case-insensitively
+#   simple   = true                       the command has no chaining, pipe, redirect or substitution
+#   to       = "@OC" | "@VAL" | "jake"    optional: who an escalation goes to, overriding the ladder
+#   holds    = "DESK"                     the chair holds this role (room.toml says who holds what)
+#   lacks    = "DESK"                     the chair does not hold it
+#   permission = "<name>"                 the calling chair holds this sealed permission (roomconfig.PERMISSIONS)
+#   chair    = ["c1"]                     the calling chair is one of these exact ids
+#   origin   = "http://127.0.0.1:8787/"   the call's own `url` input has this scheme, host and port; a call
+#                                         with no `url` input never matches it
+#
+# Roles are OC, ENG, DESK, QCA, REV and VAL. WHO holds one is room.toml's, frozen at boot; a [roles] table here is
+# refused. Pushes go through mcp__room__push with commits behavior and Git Push permission.
+# Shell git push is denied for every chair; the protected broker has no direct Git fallback.
+#
+# NOT here, and no edit here can lift them (rules.py, BUILTIN): AskUserQuestion and EnterPlanMode are
+# denied, a room secret is denied to every tool, and a call that reaches a live config surface (the live room's
+# rules.toml, rules.py, room.toml, config.py and models.py; the vendor config) is one plain @OC approval that the asking
+# chair executes itself. A delete (rm, del, Remove-Item) is denied below, except in rules.py when every path it names
+# resolves strictly under _scratch\wt.
+
+profile = "present"
+hold_s = 120
+
+
+# oc#108: Frame actions pass through Approvals.decide inside the room MCP handler.
+# Owner 10-3-26: the OC chair drives the cockpit window too, click included (it is the click's escalation target).
+[[rule]]
+class = "frame oc"
+tool = ["FrameWindows", "FrameScreenshot", "FrameClick", "FrameType", "FrameKey"]
+holds = "OC"
+disposition = "allow"
+why = "the OC chair views, clicks and (Steward room only, enforced in the MCP handler) types in the live TSaR frame"
+
+[[rule]]
+class = "frame oc"
+tool = ["FrameWindows", "FrameScreenshot", "FrameClick", "FrameType", "FrameKey"]
+holds = "STEW"
+disposition = "allow"
+why = "the Steward chair (the Steward room's owner, role STEW) views, clicks and types in the live TSaR frame, as the OC chair does elsewhere"
+
+[[rule]]
+class = "frame input"
+tool = ["FrameClick", "FrameType", "FrameKey"]
+disposition = "escalate"
+to = "@OC"
+why = "a click or keystroke in the live TSaR frame asks OC"
+
+# The project's own denies, carried into the room: a chair launches without the project settings source, so
+# these would otherwise be lost. Before `destructive`, so no form of them escalates.
+[[rule]]
+class = "history rewrite"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|(])(?:"(?:[^"]*[\\/])?git(?:\.exe)?"|'(?:[^']*[\\/])?git(?:\.exe)?'|(?:[^\s"']*[\\/])?git(?:\.exe)?)(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?reset\b'''
+disposition = "deny"
+why = "git reset is denied in the room, in every form: it moves HEAD or discards work (the project's deny)"
+
+[[rule]]
+class = "privilege"
+tool = ["Bash", "PowerShell"]
+command = '(^|[\s;&|(])sudo(\s|$)'
+disposition = "deny"
+why = "sudo is denied in the room (the project's deny)"
+
+[[rule]]
+class = "delete"
+tool = ["Bash", "PowerShell"]
+command = '(^|[\s;&|(])(rm|rmdir|del|erase|rd|Remove-Item|ri)(\s|$)'
+disposition = "deny"
+why = "deleting by shell is denied in the room for every seat: move the path into trash/ with the trash tool, then a permanent delete is the owner's answer (trash op=request, or op=empty for the Desk) (the project's deny)"
+
+[[rule]]
+class = "history rewrite"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|(])(?:"(?:[^"]*[\\/])?git(?:\.exe)?"|'(?:[^']*[\\/])?git(?:\.exe)?'|(?:[^\s"']*[\\/])?git(?:\.exe)?)(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?clean\b'''
+disposition = "deny"
+why = "git clean is denied in the room: it deletes untracked work (the project's deny)"
+
+# Before `destructive`, so a force-push from the wrong chair is DENIED, not escalated.
+[[rule]]
+class = "git commit"
+tool = ["Bash", "PowerShell"]
+command = '''\bgit(?:\.exe)?["']?(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?commit\b'''
+lacks = "DESK"
+disposition = "deny"
+why = "hand the commit to @DESK: this chair does not hold DESK (p3 §4.4)"
+
+[[rule]]
+class = "git push"
+tool = ["Bash", "PowerShell"]
+command = '''\bgit(?:\.exe)?["']?(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?push\b'''
+lacks = "DESK"
+disposition = "deny"
+why = "Shell git push is denied: hand the commit to @DESK for mcp__room__push through the protected broker; no direct Git fallback."
+
+# oc#267 (OC room:280211): the main checkout carries untracked and modified files that are not the landing, so a sweep commit
+# puts the wrong bytes on main. A Desk commit names its paths; these refuse the forms that pick them for you.
+[[rule]]
+class = "sweep commit"
+tool = ["Bash", "PowerShell"]
+sweep_commit = true
+command = '''(^|[\s;&|(])(?:"(?:[^"]*[\\/])?git(?:\.exe)?"|'(?:[^']*[\\/])?git(?:\.exe)?'|(?:[^\s"']*[\\/])?git(?:\.exe)?)(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?commit\b[^;&|\r\n]*\s(?:-[A-Za-z]*a[A-Za-z]*|--all)(?=\s|$)'''
+disposition = "deny"
+why = "a commit names its paths: git commit -a/--all sweeps files that are not the landing (oc#267)"
+
+[[rule]]
+class = "sweep add"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|(])(?:"(?:[^"]*[\\/])?git(?:\.exe)?"|'(?:[^']*[\\/])?git(?:\.exe)?'|(?:[^\s"']*[\\/])?git(?:\.exe)?)(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+(?:"add"|'add'|add)(?:\s+(?:-[A-Za-z-]+|\./?))*\s*(?=$|[;&|\r\n])'''
+disposition = "deny"
+why = "a git add names its paths: -A/--all/-u/. or no path sweeps files that are not the landing (oc#267)"
+
+# Only the owner runs the switchboard credential CLI, from their own terminal (orch 475305). The CLI refuses a non-tty on its own; this is the
+# room-side deny on top of that, not the boundary. Both tokens must appear, so test_switchboard_creds (a word char before the name)
+# and a read-only command with no python token stay as they were. A spelling that never writes the name is not caught.
+[[rule]]
+class = "credential cli"
+tool = ["Bash", "PowerShell"]
+command = '''(?s)^(?=.*(?<![\w.])(python|pythonw|python3|py|runpy)(?!\w))(?=.*(?<!\w)switchboard_creds)'''
+disposition = "deny"
+why = "the switchboard credential CLI is the owner's own terminal only; no chair runs it, in any spelling"
+
+# The Validator (oc#102, owner room:44088): every known test run asks VAL, ahead of the allows below. With no VAL
+# ready (none seated, capped or booting) the room denies it at once and never asks OC (approve._val_target).
+[[rule]]
+class = "test run"
+tool = ["Bash", "PowerShell"]
+command = '''^\s*(SEAM_WT=(?P<q1>['"]?)(?:@ROOT@|@WT@[\\/]\.?[\w-][\w.-]*)(?P=q1)\s+)?python(\.exe)?\s+(?P<q2>['"]?)(@ROOT@[\\/])?tools[\\/]seam_run\.py(?P=q2)(\s+(?![^|]*\.\.)[^;&|<>`$:\r\n]*)?(\s+2>&1)?\s*\|\s*(grep(\s+-[EvciFnwoxh]+)*|Select-String(\s+-Pattern)?)\s+('[^'\r\n]*'|"[^"\r\n]*"|[^\s'"|;&<>`$]+)(\s+-NotMatch)?(\s*\|\s*(head|tail)(\s+-n)?\s+-?\d+|\s*\|\s*Select-Object\s+-(First|Last)\s+\d+)?\s*$'''
+disposition = "escalate"
+to = "@VAL"
+why = "a test run: the Validator decides whether it is needed (oc#102, owner room:44088)"
+
+[[rule]]
+class = "test run"
+tool = ["Bash", "PowerShell"]
+command = '^\s*(SEAM_WT=(?:@ROOT@|@WT@[\\/]\.?[\w-][\w.-]*)\s+)?python(\.exe)?\s+(@ROOT@[\\/])?tools[\\/]seam_run\.py(\s[^;&|<>`$\r\n]*)?$'
+disposition = "escalate"
+to = "@VAL"
+why = "a test run: the Validator decides whether it is needed (oc#102, owner room:44088)"
+
+[[rule]]
+class = "test run"
+tool = ["Bash"]
+command = '^\s*SEAM_WT=@WT@[\\/]\.?[\w-][\w.-]*\s+SEAM_RUN_ID=[0-9a-f]{32}\s+python(\.exe)?\s+(@ROOT@[\\/])?tools[\\/]seam_run\.py(\s+room\.tests\.\w+){1,10}\s*$'
+disposition = "escalate"
+to = "@VAL"
+why = "a focused test run with a SEAM_RUN_ID: the room's seam gate allows an ENG owner's, else VAL decides (oc g184)"
+
+[[rule]]
+class = "test run"
+tool = ["Bash", "PowerShell"]
+command = '''^\s*(?P<q1>['"]?)(@ROOT@[\\/])?frame[\\/]\.venv[\\/]Scripts[\\/]python\.exe(?P=q1)\s+-m\s+unittest\s+(frame\.tests\.[\w.]+(\s+-v)?|discover\s+-s\s+frame[\\/]tests(\s+-p\s+'?[\w*.-]+'?)?\s+-t\s+\.)\s*$'''
+disposition = "escalate"
+to = "@VAL"
+why = "a test run: the Validator decides whether it is needed (oc#102, owner room:44088)"
+
+[[rule]]
+class = "test run"
+tool = ["Bash", "PowerShell"]
+# orch 1124747 (VAL room:1113202): ONE single-quoted loopback fixtures URL may carry `&` (as=steward); it only routes the run to @VAL
+# instead of the `test run form` deny below. Ports 8790 and 8792-8799 and 88xx (never 8787, 8791), no `..` anywhere in the URL, one
+# URL containing `&` per call (a URL with no `&` was already an ordinary arg). Separators are space/tab, so a newline is never a
+# command boundary here (revw 1125735, 1127014).
+command = '''^[ \t]*node[ \t]+((?:@ROOT@|@WT@[\\/]\.?[\w-][\w.-]*)[\\/])?web[\\/]tests[\\/][\w.-]+\.mjs([ \t][^;&|<>`$\r\n]*)?([ \t]+'http://127\.0\.0\.1:(?:8790|879[2-9]|88\d\d)(?![^']*\.\.)/[\w./-]*\?[\w=./-]+(?:&[\w=./-]+)*')?([ \t][^;&|<>`$\r\n]*)?$'''
+disposition = "escalate"
+to = "@VAL"
+why = "a test run: the Validator decides whether it is needed (oc#102, owner room:44088)"
+
+[[rule]]
+class = "test run"
+tool = ["PowerShell"]
+command = '''^\s*&\s+(?P<e>['"])C:[\\/]Program Files[\\/]Git[\\/]usr[\\/]bin[\\/]env\.exe(?P=e)\s+(ROOM_RULES=(?P<r>['"]?)@ROOT@[\\/]_scratch([\\/]\.?[\w-][\w.-]*)+(?P=r)\s+)?SEAM_WT=(?P<q1>['"]?)(?:@ROOT@|@WT@[\\/]\.?[\w-][\w.-]*)(?P=q1)\s+python(\.exe)?\s+(?P<q2>['"]?)(@ROOT@[\\/])?tools[\\/]seam_run\.py(?P=q2)(\s[^;&|<>`$\r\n]*)?$'''
+disposition = "escalate"
+to = "@VAL"
+why = "a test run: the Validator decides whether it is needed (oc#102, owner room:79731)"
+
+# oc#243: `simple` makes the resolver follow links, so a path leaving the tree falls to the escalation below.
+[[rule]]
+class = "node syntax check"
+tool = ["Bash", "PowerShell"]
+command = '''^\s*node(\.exe)?\s+--check\s+(?P<q>['"]?)(@ROOT@[\\/])?(\.?\w[\w.-]*[\\/])*\.?\w[\w.-]*\.(mjs|cjs|js)(?P=q)\s*$'''
+simple = true
+disposition = "allow"
+why = "a JS syntax check of one in-tree file: it parses and runs nothing (oc#243)"
+
+[[rule]]
+class = "test run"
+tool = ["Bash", "PowerShell"]
+command = '''^\s*node\s+--check\s+(?P<q>['"]?)(@ROOT@[\\/])?(\.?[\w-][\w.-]*[\\/])*\.?[\w-][\w.-]*\.(mjs|cjs|js)(?P=q)\s*$'''
+disposition = "escalate"
+to = "@VAL"
+why = "a syntax check: the Validator decides whether it is needed (owner room:79731)"
+
+[[rule]]
+class = "test run"
+tool = ["Bash", "PowerShell"]
+command = '''^\s*claude(\.exe)?\s+plugin\s+test\s+(?P<q>['"]?)@WT@[\\/]\.?[\w-][\w.-]*([\\/]\.?[\w-][\w.-]*)*(?P=q)\s*$'''
+disposition = "escalate"
+to = "@VAL"
+why = "a plugin test of a worktree's mod: the Validator decides whether it is needed (oc, room:166090)"
+
+[[rule]]
+class = "test run"
+tool = ["Bash", "PowerShell"]
+command = '''^\s*node\s+(?P<s>['"]?)((?:@ROOT@|@WT@[\\/]\.?[\w-][\w.-]*)[\\/])?web[\\/]tools[\\/]shot\.mjs(?P=s)\s+'?http://127\.0\.0\.1:\d{2,5}/[^\s'"`$;&|<>]*'?\s+'?(@ROOT_BS@\\)?_scratch(\\\.?[\w-][\w.-]*)+(?<=\.png)'?(\s+\d{1,6}){0,2}\s*$'''
+disposition = "escalate"
+to = "@VAL"
+why = "a page-test shot: the Validator decides whether it is needed (owner room:79731, oc 81059)"
+
+# oc#353 (VAL room:430661): the bare node web/tests rule above ends at ;&|, so a chained run (`; "exit $LASTEXITCODE"`,
+# `| Select-String`, `$o = node ...`) reached the default allow and never asked VAL. Like the seam_run catch-all below, this
+# refuses any other node run of a web/tests/*.mjs file and names the one form that asks. Its path prefix names no checkout root
+# (P49-10, revw 1080780): a root the @ROOT@ rows cannot spell must not turn this deny into a default allow. It sits after the bare rule, the
+# `node --check` rows and shot.mjs, so those still win; a read of the file has no `node` before the path and stays free.
+[[rule]]
+class = "test run form"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|(=])node(\.exe)?\s+(?!--check\b)(-[\w-]+\s+)*(?:"[^"]*[\\/]|'[^']*[\\/]|['"]?(?:[^\s'";&|<>=]*[\\/])?)web[\\/]tests[\\/][\w.-]+\.mjs'''
+disposition = "deny"
+why = "a test run goes to @VAL as the one bare command: node web/tests/<name>.mjs [args], with no chain, pipe or assignment around it. One arg may be a single-quoted loopback URL with & in its query: 'http://127.0.0.1:<8790|8792-8799|88xx>/<path>?<k=v>&<k=v>' (never 8787 or 8791)"
+
+# orch#30 / P11-32 (OC ruling room:460342): the Desk's safe branch delete. The command search is case-insensitive, so `destructive`
+# below reads -d as -D; (?-i:) pins the lowercase flag here. git itself refuses -d on an unmerged or checked-out branch. Only this
+# exact form lifts: -D, -f, --force, --delete and every other branch verb stay with `destructive` or the default.
+[[rule]]
+class = "desk branch delete"
+tool = ["Bash", "PowerShell"]
+holds = "DESK"
+simple = true
+command = '''^\s*git(\.exe)?\s+(?-i:-C)\s+@ROOT@\s+branch\s+(?-i:-d)(\s+[A-Za-z0-9_][\w./-]*)+\s*$'''
+disposition = "allow"
+why = "the Desk's safe branch delete (git branch -d refuses unmerged work); -D, --force and -f still ask @OC (orch#30, OC room:460342)"
+
+[[rule]]
+class = "git push"
+tool = ["Bash", "PowerShell"]
+command = '''\bgit(?:\.exe)?["']?(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?push\b'''
+disposition = "deny"
+why = "Shell git push is denied: use mcp__room__push through the protected broker; there is no direct Git fallback."
+
+[[rule]]
+class = "destructive"
+tool = ["Bash", "PowerShell"]
+command = '''git(?:\.exe)?["']?(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+((?:"checkout"|'checkout'|checkout)\s+--(?!ours\b|theirs\b|detach\b)|(?:"stash"|'stash'|stash)(?!\s+(list|show)\b))|git(?:\.exe)?["']?(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?branch\b[^;&|\r\n]*\s(-[A-Za-z]*D\b|-[A-Za-z]*d[A-Za-z]*f|-[A-Za-z]*f[A-Za-z]*d|-[A-Za-z]*f\b|--force)|\bgit(?:\.exe)?["']?(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?push\b[^;&|\r\n]*\s(?:-f\b|--force|\+\S)'''
+disposition = "escalate"
+why = "destructive: a history rewrite, a branch delete or discarded work needs @OC (p3 §4.4)"
+
+# The test-run catch-all (oc 82260, owner room:82239, 82244): any other python run of seam_run.py (the old _scratch\ path included) is refused, and
+# the refusal names the one form that asks VAL, so no test run reaches OC. It sits after every test-run @VAL row and the
+# engineer's seam_run allows, so those still win. A read of the file (cat, rg, Get-Content) isn't a run and stays free.
+# A deny is never refined, so ROUTINE's probe-redirect seam_run (oc#48) now lands here too.
+[[rule]]
+class = "test run form"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|('"\\/])(python3?|py)(\.exe)?['"]?\s+(-[\w-]+\s+)*['"]?([^\s'";&|]*[\\/])?(?:_scratch|tools)[\\/]seam_run\.py'''
+disposition = "deny"
+why = "a test run goes to @VAL: & 'C:/Program Files/Git/usr/bin/env.exe' [ROOM_RULES=<_scratch path>] SEAM_WT=<tree> python @ROOT_PATH@/tools/seam_run.py <modules>. Bash forms that ask VAL: SEAM_WT=<tree> python tools/seam_run.py <args> (no pipe, no run id); SEAM_WT=<_scratch/wt/name> SEAM_RUN_ID=<32 hex> python tools/seam_run.py room.tests.<module> [1-10 modules] (no pipe); or, with no SEAM_RUN_ID, python tools/seam_run.py <args> | grep [-v|-c|-i|-F|-E] <pattern>, then optionally | head -n N or | tail -n N. PowerShell forms: the same pipe with | Select-String <pattern> [-NotMatch], then optionally | Select-Object -First/-Last N"
+
+# The Steward opens the owner's TSaR Chrome profile (orch G61, owner room:746629): this one whole command, nothing else, for the Steward's
+# own chair (role STEW) in the Steward room holding Browser. Above `process` and Run Local because the first match wins. The profile name
+# has a space, so its inner double quotes stay: without them the native process sees two arguments (revw2 1141010, orch 1141665).
+[[rule]]
+class = "browser launch"
+tool = ["PowerShell"]
+room = ["steward"]
+holds = "STEW"
+permission = "browser"
+command = '''^\s*Start-Process\s+(-FilePath\s+)?'C:\\Program Files\\Google\\Chrome\\Application\\chrome\.exe'\s+-ArgumentList\s+'--profile-directory="Profile 4"'\s*$'''
+disposition = "allow"
+why = "the Steward opens Chrome on the owner's TSaR profile (Profile 4) so its browser tools have a window (orch G61)"
+
+# orch#314/#328 (owner 935869: the Steward may close any Chrome window): the Steward stops chrome.exe processes BY THE PIDS IT NAMES. The image is fixed
+# in the WMI filter, so the query returns nothing for another process; the pids are digits, at most 10; nothing chains. The stop is
+# Invoke-CimMethod Terminate, not a `$_` Stop-Process: a Codex exec rewrites `$_` into quote-juggled text that pwsh cannot run (orch#328).
+# Named residual: a pid can be reused between the query and the stop.
+[[rule]]
+class = "browser stop"
+tool = ["PowerShell"]
+room = ["steward"]
+holds = "STEW"
+permission = "browser"
+command = '''^\s*Get-CimInstance\s+Win32_Process\s+-Filter\s+"Name\s*=\s*'chrome\.exe'\s+AND\s+\(ProcessId\s*=\s*\d{1,7}(\s+OR\s+ProcessId\s*=\s*\d{1,7}){0,9}\)"\s*\|\s*Invoke-CimMethod\s+-MethodName\s+Terminate\s*$'''
+disposition = "allow"
+why = "the Steward stops only chrome.exe processes, by the pids it names (orch#314, orch#328, owner 935869)"
+
+# Run Local (owner room:78566, oc 78724): any chair starts a throwaway headless Chrome whose profile is under a worktree in
+# _scratch\wt, or a loopback static server, and the Validator approves each. Any chair stops only
+# the Chromes on such a profile, and its own background task. A shot.mjs run is a test run, above (oc 81059). These sit above
+# `process` because the first rule that matches wins. Each pattern is the whole command: the flag set and its order are
+# fixed, a path segment may not be `.` or `..`, and nothing chains. The stop picks its own targets by profile, so no bare
+# `Stop-Process -Id N` is granted: the rules cannot see what a pid is.
+[[rule]]
+class = "run local"
+tool = ["PowerShell"]
+command = '''^\s*(\$\w+\s*=\s*)?Start-Process\s+(-FilePath\s+)?'C:\\Program Files\\Google\\Chrome\\Application\\chrome\.exe'\s+-ArgumentList\s+'--headless=new'\s*,\s*'--remote-debugging-port=(?!9222')\d{4,5}'\s*,\s*'--user-data-dir=@WT_BS@(\\\.?[\w-][\w.-]*)+'\s*(,\s*'--window-size=\d{3,5},\d{3,5}'\s*)?,\s*'about:blank'(\s+-PassThru)?\s*$'''
+disposition = "escalate"
+to = "@VAL"
+why = "Run Local: a throwaway headless Chrome for a page test; the Validator approves it (owner room:78566)"
+
+[[rule]]
+class = "run local"
+tool = ["Bash", "PowerShell"]
+command = '''^\s*python(\.exe)?\s+-m\s+http\.server\s+(?!8787\b)\d{4,5}\s+--bind\s+127\.0\.0\.1\s+--directory\s+(?P<q>['"]?)(?:@ROOT@|@WT@[\\/]\.?[\w-][\w.-]*)(?P=q)\s*$'''
+disposition = "escalate"
+to = "@VAL"
+why = "Run Local: a loopback static server for a page test; the Validator approves it (owner room:78566)"
+
+[[rule]]
+class = "run local"
+tool = ["PowerShell"]
+command = '''^\s*Get-CimInstance\s+Win32_Process\s+-Filter\s+"Name\s*=\s*'chrome\.exe'"\s*\|\s*Where-Object\s*\{\s*\$_\.CommandLine\s+-like\s+'\*--user-data-dir=@WT_BS@(\\\.?[\w-][\w.-]*)+\*'\s*\}\s*\|\s*ForEach-Object\s*\{\s*Stop-Process\s+-Id\s+\$_\.ProcessId(\s+-Force)?\s*\}\s*$'''
+disposition = "allow"
+why = "stopping only the Chromes on a throwaway profile under _scratch\\wt; cleanup is never gated (oc 78724)"
+
+# orch#62 (three hand approvals, note 512396), narrowed by orch#127: an engineer stops a throwaway http.server it started under any
+# _scratch\wt leaf, BY THE PIDS IT NAMES. The pids are digits in the WMI filter; the runtime filter is fixed in this pattern, so a caller
+# cannot edit what it selects: python.exe whose whole command line is `-m http.server <port> --bind 127.0.0.1 --directory <one wt leaf>`,
+# port not 8787, nothing trailing. A sweep of every chair's server is not expressible (it killed other chairs' runs).
+[[rule]]
+class = "run local"
+tool = ["PowerShell"]
+holds = "ENG"
+command = '''^\s*Get-CimInstance\s+Win32_Process\s+-Filter\s+"Name\s*=\s*'python\.exe'\s+AND\s+\(ProcessId\s*=\s*\d{1,7}(\s+OR\s+ProcessId\s*=\s*\d{1,7})*\)"\s*\|\s*Where-Object\s*\{\s*\$_\.CommandLine\s+-match\s+'\^\(\?:"\[A-Za-z\]:\[\^"\]\*\\\\python\\\.exe"\|\[A-Za-z\]:\[\^\\s"\]\*\\\\python\\\.exe\|python\(\?:\\\.exe\)\?\) -m http\\\.server \(\?!8787 \)\\d\{4,5\} --bind 127\\\.0\\\.0\\\.1 --directory \(\?:"@WT_RE@\[\\\\/\]\[\\w-\]\[\\w\.-\]\*"\|@WT_RE@\[\\\\/\]\[\\w-\]\[\\w\.-\]\*\)\$'\s*\}\s*\|\s*ForEach-Object\s*\{\s*Stop-Process\s+-Id\s+\$_\.ProcessId(\s+-Force)?\s*\}\s*$'''
+disposition = "allow"
+why = "stopping only the named pids, and only if each is a python.exe running exactly `-m http.server <port> --bind 127.0.0.1 --directory <one _scratch\\wt leaf>`; never port 8787 (orch#62, orch#127)"
+
+# orch#419 (P21-34 b): a visible, direct `python -m http.server` that is not the canonical loopback form above asks the Validator: a
+# non-loopback bind, a foreign or relative --directory, no --bind, a chained call, a quoted or absolute interpreter path, a `&` or `.` call
+# operator, a NAME=v prefix. The canonical form and the pid-named stop above match first. Not fenced by a raw regex: a server inside a shell
+# wrapper string (`bash -c`), `env`, `uv run`, `cmd /c`, a python option with a value before -m, aliases, a dynamically built command.
+[[rule]]
+class = "run local"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[;&|(\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[&.]\s+)?(?:(?P<q>["'])[^"'\n]*?(?:py|python[\d.]*)(?:\.exe)?(?P=q)|(?:[^\s"';&|()]*[\\/])?(?:py|python[\d.]*)(?:\.exe)?)\s+(?:-[\w.]+\s+)*-m\s+http\.server(?:\s|$)'''
+disposition = "escalate"
+to = "@VAL"
+why = "Run Local: an http.server that is not the loopback form bound to a worktree under _scratch\\wt; the Validator approves it (orch#419, P21-34)"
+
+[[rule]]
+class = "process"
+tool = ["Bash", "PowerShell"]
+command = '(Stop-Process|taskkill|Invoke-(Cim|Wmi)Method|\.\s*(Terminate|Kill)\s*\(|(^|[\s;&|(])wmic(\.exe)?(\s|$)|schtasks(\.exe)?\s+/(end|delete|change)|(Stop|Unregister|Disable)-ScheduledTask|(^|\s)kill(\s|$)|Stop-Service)'
+disposition = "escalate"
+why = '''stopping a process or a scheduled task needs @OC (p3 §4.4, oc#267). To stop your own throwaway http.server under your worktrees root, for a chair holding ENG, this exact PowerShell passes with no ask, with your pid(s) in place of 1234 (find them with a read-only Get-CimInstance listing; orch#62, orch#127): Get-CimInstance Win32_Process -Filter "Name = 'python.exe' AND (ProcessId = 1234 OR ProcessId = 5678)" | Where-Object { $_.CommandLine -match '^(?:"[A-Za-z]:[^"]*\\python\.exe"|[A-Za-z]:[^\s"]*\\python\.exe|python(?:\.exe)?) -m http\.server (?!8787 )\d{4,5} --bind 127\.0\.0\.1 --directory (?:"@WT_RE_TEXT@[\\/][\w-][\w.-]*"|@WT_RE_TEXT@[\\/][\w-][\w.-]*)$' } | ForEach-Object { Stop-Process -Id $_.ProcessId }. For the Steward chair, in the Steward room, to stop Chrome by pid (orch#328; no `$`, which a Codex exec mangles): Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' AND (ProcessId = 1234 OR ProcessId = 5678)" | Invoke-CimMethod -MethodName Terminate'''
+
+# oc#267 (owner 10-7): a plain GET (curl, wget, Invoke-WebRequest, WebFetch, WebSearch, git fetch) is allowed. Anything that
+# sends data out asks: a body, a form, an upload, a non-GET method, or a remote shell or copy. These sit above every allow.
+# The short-flag class before [dFT] is curl's NO-argument flags: a flag that takes one (-o) swallows the rest of its cluster as
+# the argument, so `-oFile.txt` is a download, not -F.
+[[rule]]
+class = "network upload"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|(])curl(\.exe)?(\s+[^;&|\r\n]*?)?\s((?-i:-[0-9#aBfgGhiIjJklLMnNOpqRsSvVZ]*[dFT])|(--data[\w-]*|--form[\w-]*|--json|--upload-file|(?-i:-X)\s*(?!GET\b|HEAD\b)\w+|--request(\s+|=)(?!GET\b|HEAD\b)\w+)(?![\w-]))'''
+disposition = "escalate"
+why = "curl sends data out (a body, form, upload or a non-GET method); asking @OC (oc#267)"
+
+[[rule]]
+class = "network upload"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|(])wget(\.exe)?(\s+[^;&|\r\n]*?)?\s(--post-data|--post-file|--body-data|--body-file|--method(=|\s+)(?!GET\b|HEAD\b)\w+)'''
+disposition = "escalate"
+why = "wget sends data out; asking @OC (oc#267)"
+
+[[rule]]
+class = "network upload"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|(])(Invoke-WebRequest|Invoke-RestMethod|iwr|irm)(\s+[^;&|\r\n]*?)?\s-(Method[\s:]+(?!Get\b|Head\b)\w+|Body\b|InFile\b|Form\b)'''
+disposition = "escalate"
+why = "a web request that sends data out (a body, form, upload or a non-GET method); asking @OC (oc#267)"
+
+[[rule]]
+class = "remote shell"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[\s;&|(])(ssh|scp|sftp|gh|nc|ncat)(\.exe)?(\s|$)'''
+disposition = "escalate"
+why = "ssh, scp, sftp, gh and raw sockets reach out and can send data; asking @OC (oc#267)"
+
+# The browser (oc#17): a held Browser permission allows every call in both Chrome namespaces, acting included, for any
+# role (owner 10-7, room:288039: "if they have Browser, they can click, type, do a fucking hula dance"); Browser off is denied.
+[[rule]]
+class = "browser"
+tool = ["mcp__claude-in-chrome__*", "mcp__chrome-devtools__*"]
+permission = "browser"
+disposition = "allow"
+why = "Browser is granted: every browser action is allowed (oc#273, owner 10-7)"
+
+[[rule]]
+class = "browser"
+tool = ["mcp__claude-in-chrome__*", "mcp__chrome-devtools__*"]
+disposition = "deny"
+why = "Browser is off for this chair; the owner may grant it from the roster"
+
+# The browser plugin's origin gate (orch D48): a Codex chair's grant to open ONE https origin, judged as mcp__node_repl__origin. It is never
+# auto-allowed, the Steward's own chair included, and sits above the Steward row so that row cannot reach it. The plugin may keep an accepted
+# grant for the seat's conversation, so the ask names the origin and "this Codex conversation". Without Browser it falls to the deny row.
+[[rule]]
+class = "browser origin"
+tool = ["mcp__node_repl__origin"]
+permission = "browser"
+disposition = "escalate"
+to = "@OC"
+why = "a Codex chair asks to open one https origin in Chrome; if you accept, the plugin may keep the grant for this Codex conversation (orch D48)"
+
+# The Steward's browser (orch G60,owner room:745965, 746629: "That's profile 4, TSaR"): the Steward's own chair, in the Steward room
+# only, runs node_repl with Browser and no ask. `room` is the daemon's own boot identity (config.PROJECT), `holds` the STEW role (the
+# Steward's chair is `stew`, so the rule keys on the role, not an id) and `permission` the owner's grant: all three must
+# hold, so tsar's OC (other room) and any other Steward-room chair keep the escalate row below. Same rows launch the Chrome profile
+# it drives with one whole-command Start-Process (G61).
+[[rule]]
+class = "browser js"
+tool = ["mcp__node_repl__*"]
+room = ["steward"]
+holds = "STEW"
+permission = "browser"
+disposition = "allow"
+why = "the Steward in its own room holds Browser: its node_repl js is allowed with no ask (orch G60, owner room:745965)"
+
+# node_repl (orch#228 route A): its `js` tool is arbitrary Node, so a held Browser permission never allows it. It reaches @OC with
+# the code text; without Browser it is denied. Never merged into the two Chrome-namespace rows above, which auto-allow.
+[[rule]]
+class = "browser js"
+tool = ["mcp__node_repl__*"]
+permission = "browser"
+disposition = "escalate"
+to = "@OC"
+why = "a node_repl js call runs arbitrary Node, so Browser alone does not allow it; asking @OC with the code text (orch#228)"
+
+[[rule]]
+class = "browser js"
+tool = ["mcp__node_repl__*"]
+disposition = "deny"
+why = "Browser is off for this chair, so node_repl is not available to it"
+
+[[rule]]
+class = "eng read probe"
+tool = ["Bash", "PowerShell"]
+holds = "ENG"
+command = '''^(?![^\r\n]*[\r\n])\s*python(\.exe)?\s+-m\s+py_compile(\s+(?P<q>['"]?)@WT@[\\/]\.?[\w-][\w.-]*([\\/]\.?[\w-][\w.-]*)*\.py(?P=q))+\s*$'''
+disposition = "escalate"
+to = "@VAL"
+why = "py_compile of .py files under _scratch/wt"
+
+# A reviewer or the auditor writes only its own scratch (cxc `_34` §3, oc `_362`): out of its tree is DENIED, not
+# escalated, so no answer from anyone turns a review seat into an author.
+[[rule]]
+class = "review seat"
+tool = ["Write", "Edit", "MultiEdit", "NotebookEdit"]
+own_tree = false
+holds = "REV"
+disposition = "deny"
+why = "REV writes only its own workspace: send the finding to the author with mcp__room__say (cxc _34 §3)"
+
+[[rule]]
+class = "review seat"
+tool = ["Write", "Edit", "MultiEdit", "NotebookEdit"]
+own_tree = false
+holds = "QCA"
+disposition = "deny"
+why = "QC writes only its own workspace: send the finding to the author with mcp__room__say (cxc _34 §3)"
+
+[[rule]]
+class = "write outside the bound tree"
+tool = ["Write", "Edit", "MultiEdit", "NotebookEdit"]
+holds = "ENG"
+lacks = "DESK"
+protected_write = true
+disposition = "escalate"
+to = "@OC"
+why = "a structured write by an engineer goes to its workspace or the worktree the Desk bound to it; another or an unbound worktree needs @OC, and so does main's checkout for an engineer bound to a worktree (oc#291)"
+
+[[rule]]
+class = "use disk"
+tool = ["Write", "Edit", "MultiEdit", "NotebookEdit"]
+in_tree = false
+permission = "use_disk"
+disposition = "allow"
+why = "Use Disk grants direct structured writes outside this chair's tree; room secrets and config fences still apply"
+
+[[rule]]
+class = "write outside the tree"
+tool = ["Write", "Edit", "MultiEdit", "NotebookEdit"]
+in_tree = false
+disposition = "escalate"
+why = "a write outside this chair's workspace needs @OC (p3 §4.4)"
+
+# P37-30 (orch#316): a SHELL write verb with any operand outside the workspace and the room's project tree asks, as the Write rows do. Operand-blind
+# by design (a read from outside beside a write verb asks too); secret, hidden and unparsed operands were judged before these rows.
+[[rule]]
+class = "shell write outside the tree"
+tool = ["Bash", "PowerShell"]
+shell_write = true
+permission = "use_disk"
+disposition = "allow"
+why = "Use Disk grants shell writes outside this chair's tree; room secrets and config fences still apply"
+
+[[rule]]
+class = "shell write outside the tree"
+tool = ["Bash", "PowerShell"]
+shell_write = true
+disposition = "escalate"
+why = "a shell command that writes with a path outside this chair's workspace and the room's project tree needs @OC (P37-30); a read from outside beside a write verb asks too"

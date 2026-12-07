@@ -1,0 +1,1728 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Situation Room</title>
+<link rel="stylesheet" href="/web/room.css">
+</head>
+<body class="cockpit-app">
+<div class="app-shell">
+  <aside class="nav-rail" aria-label="Cockpit navigation">
+    <div class="brand-mark" title="The Situation Room"><img class="brand-banner" src="/web/brand-banner.png" alt="The Situation Room"><img class="brand-icon" src="/web/brand-icon.png" alt="The Situation Room"></div>
+    <nav>
+      <button class="nav-item active" data-go="dashboard" title="Dashboard"><span class="nav-icon">◫</span><span>Dashboard</span></button>
+      <button class="nav-item" data-go="workroom" title="Workroom"><span class="nav-icon">▦</span><span>Workroom</span></button>
+      <button class="nav-item" data-go="away" title="Since you last checked"><span class="nav-icon">◷</span><span>Since last check</span><b id="navAwayCount"></b></button>
+      <div class="nav-rule"></div>
+      <button class="nav-item" data-go="desk" title="Decision Desk"><span class="nav-icon">◇</span><span>Decisions</span><b id="navAskCount"></b></button>
+      <button class="nav-item" data-go="tests" title="Test board"><span class="nav-icon">⠿</span><span>Tests</span><b id="navTestCount"></b></button>
+      <button class="nav-item" data-go="stream" title="Message archive"><span class="nav-icon">≋</span><span>Messages</span></button>
+      <button class="nav-item" data-go="board" title="Build board"><span class="nav-icon">▤</span><span>Build</span></button>
+      <button class="nav-item" data-go="projects" title="Projects"><span class="nav-icon">▦</span><span>Projects</span></button>
+      <button class="nav-item" data-go="steward" title="Steward"><span class="nav-icon">◈</span><span>Steward</span></button>
+      <button class="nav-item" data-go="map" title="Project map"><span class="nav-icon">⧉</span><span>Project map</span></button>
+      <button class="nav-item" data-go="roster" title="Full roster"><span class="nav-icon">◎</span><span>Roster</span></button>
+      <button class="nav-item" data-go="broadcast" title="Broadcast"><span class="nav-icon">↗</span><span>Broadcast</span></button>
+    </nav>
+    <div class="mode-slider" id="modeSlider" role="radiogroup" aria-label="Room mode">
+      <span class="mode-track" aria-hidden="true"></span>
+      <button type="button" class="mode-opt" role="radio" data-mode="live" aria-checked="false" tabindex="-1"><span class="mode-dot"></span><span>Live</span></button>
+      <button type="button" class="mode-opt" role="radio" data-mode="away" aria-checked="false" tabindex="-1"><span class="mode-dot"></span><span>Away</span></button>
+      <button type="button" class="mode-opt" role="radio" data-mode="dormant" aria-checked="false" tabindex="-1"><span class="mode-dot"></span><span>Dormant</span></button>
+    </div>
+    <div id="modeNote" class="note bad" role="status"></div>
+    <div id="reviewMode" class="note warn" role="status"></div>
+    <button class="nav-item nav-settings" data-go="settings" title="Settings"><span class="nav-icon">⚙</span><span>Settings</span></button>
+    <button id="navCollapse" class="nav-collapse" type="button" aria-label="Collapse navigation" aria-expanded="true" title="Collapse navigation"><span class="pane-glyph flip" aria-hidden="true"></span></button>
+  </aside>
+
+  <main class="app-main">
+    <header id="top" class="command-header">
+      <div class="command-actions">
+        <select id="arc" class="arc-picker" aria-label="Room"><option value="">loading rooms…</option></select>
+        <label class="note"><input id="showHiddenRooms" type="checkbox"> Show hidden</label>
+        <span class="theme-picker" title="Arc theme color"><input id="arcTheme" type="color" value="#6AA9FF" aria-label="Arc theme color"></span>
+        <span id="conn" class="pill bad">connecting…</span>
+        <input id="projectName" class="project-picker" maxlength="40" placeholder="Project Name" aria-label="Project name">
+        <span id="clock"></span>
+      </div>
+      <div class="status-ribbon">
+        <section id="stewardMemory" class="telemetry-card steward-topcard" aria-label="memory" hidden></section>
+        <section id="stewardDisk" class="telemetry-card steward-topcard" aria-label="disk" hidden></section>
+        <section id="stewardUsage" class="telemetry-card steward-topcard" aria-label="weekly usage" hidden></section>
+        <div id="stewardRulings" class="steward-slot" hidden></div>
+        <section id="projectProgress" class="telemetry-card project-progress" aria-label="project progress"></section>
+        <span id="walk" class="telemetry-card phase-progress"></span>
+        <div id="buildTelemetry" class="telemetry-card build-telemetry" role="button" tabindex="0" data-open-build aria-label="Open build items"></div>
+        <span id="usage" class="telemetry-card usage" aria-label="usage"></span>
+        <div id="stats" aria-label="room status"></div>
+        <section id="stewardProjects" class="telemetry-card steward-topcard" aria-label="project status" hidden></section>
+      </div>
+      <span id="regionTabs" class="region-tabs" role="tablist">
+        <button class="quiet" data-region="left" role="tab">Roster</button>
+        <button class="quiet" data-region="center" role="tab">OC</button>
+        <button class="quiet" data-region="right" role="tab">Control</button>
+      </span>
+    </header>
+
+    <div id="banner" class="err"></div>
+    <div id="workspace" class="workspace">
+      <section class="view active" data-view="dashboard"><div id="cockpit"></div></section>
+      <section class="view workroom-view" data-view="workroom">
+        <div class="view-intro"><div><h2>Role feeds</h2></div></div>
+        <div id="workroomTiles" class="tiles"></div>
+      </section>
+      <section class="view detail-view" data-view="away"><div class="detail-head"><h2>Since you last checked</h2></div><div id="view-away" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="desk"><div class="detail-head"><h2>Decision Desk</h2></div><div id="view-desk" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="tests"><div class="detail-head"><h2>Test board</h2></div><div id="view-tests" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="stream"><div class="detail-head"><h2>Messages</h2></div><div id="view-stream" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="board"><div class="detail-head"><h2>Build board</h2></div><div id="view-board" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="projects"><div class="detail-head"><h2>Projects</h2></div><div id="view-projects" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="steward"><div class="detail-head"><h2>Steward</h2></div><div id="view-steward" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="map"><div class="detail-head"><h2>Project map</h2></div><div id="view-map" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="roster"><div class="detail-head"><h2>Full roster</h2></div><div id="view-roster" class="detail-host"></div></section>
+      <section class="view detail-view" data-view="broadcast"><div class="detail-head"><h2>Broadcast</h2></div><div id="view-broadcast" class="detail-host"></div></section>
+      <section class="view settings-view" data-view="settings">
+        <div class="detail-head"><h2>Appearance & layout</h2></div>
+        <div class="settings-grid">
+          <section class="settings-card"><h3>Appearance</h3><p>Keep the interface consistent; scale only when the monitor calls for it.</p>
+            <div class="setting-row"><label>Theme</label><button class="quiet" id="theme">Toggle dark / light</button></div>
+            <div class="setting-row"><label>Interface scale</label><select id="uiScale"><option value="0.8">80%</option><option value="0.9">90%</option><option value="1">100%</option><option value="1.1">110%</option><option value="1.25">125%</option></select></div>
+            <div class="setting-row"><label>Feed scale</label><select id="feedScale"><option value="0.8">80%</option><option value="0.9">90%</option><option value="1">100%</option><option value="1.1">110%</option><option value="1.25">125%</option></select></div>
+          </section>
+          <section class="settings-card"><h3>Saved room layout</h3><p>Save and restore the room's windows across monitors.</p>
+            <div id="layouts"><select id="layoutSel" aria-label="saved layouts"></select><button id="layoutSave">Save as…</button><button class="quiet" id="layoutRestore">Restore</button></div>
+            <div id="layoutResult" class="note"></div>
+          </section>
+          <section class="settings-card"><h3>Dashboard geometry</h3><p>The default is 40% team, 20% OC, 40% control. Drag the dividers to tune it for this monitor.</p>
+            <button class="quiet" id="resetLayout">Reset dashboard layout</button>
+          </section>
+          <section class="settings-card"><h3>Silence wake</h3><p>When no chair has done anything for this long, the room wakes OC once. Off silences the wake and its pending notice.</p>
+            <div class="setting-row"><label for="silenceMin">Minutes</label><input id="silenceMin" type="number" min="1" max="1440" step="1"></div>
+            <div class="setting-row"><label for="silenceOn">Alarm on</label><input id="silenceOn" type="checkbox"></div>
+            <div class="setting-row"><button id="silenceSave">Save</button></div>
+            <div id="silenceResult" class="note" role="status"></div>
+          </section>
+          <section class="settings-card"><h3>Response voice</h3><p>How this room's OC writes to you. OC reads it at boot, and a change reaches the seated OC once.</p>
+            <div class="setting-row"><label for="voicePick">Voice</label><select id="voicePick"></select></div>
+            <div class="setting-row"><button id="voiceSave">Save</button></div>
+            <div id="voiceResult" class="note" role="status"></div>
+          </section>
+          <section class="settings-card"><h3>Guests</h3><p>Outside apps (Claude Cowork, ChatGPT Desktop) that message the room. A guest sends and reads messages only. Unseating stops a guest's access and keeps its name, so it can be reseated; revoking for good is permanent.</p>
+            <div id="guestList"></div>
+            <div class="setting-row"><label for="guestName">New guest</label><input id="guestName" type="text" maxlength="16" placeholder="cowork" autocomplete="off"></div>
+            <div class="setting-row"><button id="guestAdd">Add</button><button class="quiet" id="guestRefresh">Refresh</button></div>
+            <div id="guestResult" class="note" role="status" style="white-space: pre-wrap"></div>
+          </section>
+          <section class="settings-card"><h3>Phone</h3><p>The phone page (/remote) reads the roster and a chair's conversation and sends one message to one chair. Each phone gets its own bearer, shown once. Revoking removes it.</p>
+            <div id="phoneDoor" class="note"></div>
+            <div class="setting-row"><label for="phonePort">Door port</label><input id="phonePort" type="text" inputmode="numeric" maxlength="5" placeholder="8805" autocomplete="off"></div>
+            <div class="setting-row"><button id="phonePortSave">Save port</button><button class="quiet" id="phonePortOff">Turn off</button></div>
+            <div id="phoneList"></div>
+            <div class="setting-row"><label for="phoneName">New phone</label><input id="phoneName" type="text" maxlength="16" placeholder="myphone" autocomplete="off"></div>
+            <div class="setting-row"><button id="phoneAdd">Add</button><button class="quiet" id="phoneRefresh">Refresh</button></div>
+            <div id="phoneResult" class="note" role="status" style="white-space: pre-wrap"></div>
+          </section>
+        </div>
+        <div class="detail-head"><h2>Roles</h2><span class="note">What room.toml says for each role. Propose sends the change to the Desk; it goes live at the room's next restart.</span></div>
+        <div class="settings-grid role-cards" id="roleCards"></div>
+      </section>
+    </div>
+    <footer class="status-bar"><span id="boot"></span><span id="footerArc">every arc</span><span class="spacer"></span><span>localhost · live from disk</span></footer>
+  </main>
+</div>
+
+<script type="module">
+import {room, store, esc, shortId, token, panelHeader, setOptions, api, fmtTime, fmtDateTime, selecting} from "/web/room.js";
+import {keepScroll} from "/web/panel.js";
+import {NARROW, workspaceKey, loadWorkspace, loadStewWorkspace, stewKey, saveWorkspace, regions} from "/web/layout.js";
+import * as stream from "/web/panels/stream.js";
+import * as roster from "/web/panels/roster.js";
+import {teamChip} from "/web/panels/team-chip.mjs";
+import * as board from "/web/panels/board.js";
+import * as desk from "/web/panels/desk.js";
+import * as away from "/web/panels/away.js";
+import * as broadcast from "/web/panels/broadcast.js";
+import * as chair from "/web/panels/chair.js";
+import * as huddle from "/web/panels/huddle.js";
+import {selects} from "/web/panels/conversation-select.mjs";
+import * as screen from "/web/panels/screen.js";
+import * as walk from "/web/panels/walk.js";
+import * as tests from "/web/panels/tests.js";
+import * as tiles from "/web/panels/tiles.js";
+import {contextView, meterHtml} from "/web/panels/context-view.mjs";
+import * as teamOrder from "/web/panels/team-order.mjs";
+import * as cardSize from "/web/panels/card-size.mjs";
+import * as roles from "/web/panels/roles.js";
+import * as silence from "/web/panels/silence.js";
+import * as voice from "/web/panels/voice.js";
+import * as modePanel from "/web/panels/mode.js";
+import * as guests from "/web/panels/guests.js";
+import * as phone from "/web/panels/remote.js";
+import * as usage from "/web/panels/usage.js";
+import * as stewardTopbar from "/web/panels/steward-topbar.js";
+import * as projectmap from "/web/panels/projectmap.js";
+import * as projects from "/web/panels/projects.js";
+import * as steward from "/web/panels/steward.js";
+import * as activeRooms from "/web/panels/active-rooms.js";
+import * as lists from "/web/panels/lists.js";
+import * as signalsPanel from "/web/panels/signals.js";
+import * as progress from "/web/panels/progress.js";
+import * as directives from "/web/panels/directives.js";
+import * as rulingsCard from "/web/panels/rulings.js";
+import * as pushbroker from "/web/panels/pushbroker.js";
+import * as mast from "/web/panels/stew-masthead.js";
+
+token();
+try { localStorage.removeItem("tsar.layout"); } catch (_) {}
+const walkPanel = walk.mount(document.getElementById("walk"), room, document.getElementById("projectProgress"));
+
+let wsKey = workspaceKey(room.arc), ws = loadWorkspace(wsKey);
+const save = () => { saveWorkspace(wsKey, ws); armPushTick(); };      // a fold or a region switch changes whether the push card is on screen
+const applyScale = () => {
+  document.documentElement.style.setProperty("--ui-scale", Number(ws.ui?.scale) || 1);
+  document.documentElement.style.setProperty("--feed-scale", Number(ws.ui?.feed) || 1);
+  document.getElementById("uiScale").value = String(Number(ws.ui?.scale) || 1);
+  document.getElementById("feedScale").value = String(Number(ws.ui?.feed) || 1);
+};
+for (const [id, key] of [["uiScale", "scale"], ["feedScale", "feed"]]) {
+  document.getElementById(id).addEventListener("change", (e) => { ws.ui[key] = Number(e.target.value); applyScale(); save(); });
+}
+
+const panelEls = {};
+function panelEl(name, mod, opts) {
+  if (panelEls[name]) return panelEls[name];
+  const p = document.createElement("section");
+  p.className = "panel"; p.dataset.panel = name;
+  p.innerHTML = panelHeader(name) + '<div class="body"></div>';
+  let popA = null, popNow = null;
+  if (opts) opts.onPop = (href) => {         // a pane that knows its own link (chair.js: the OC is bound after mount) keeps the ↗ current
+    popNow = href;
+    if (!popA) return;
+    popA.dataset.popOrchestrator = href;      // the centre tabs (huddle.js) restore this one, never a cached copy
+    if (popA.dataset.popTab !== "huddle") popA.href = href;     // the Huddle's own URL is never overwritten
+  };
+  const info = mod.mount(p.querySelector(".body"), opts);
+  p.querySelector("h2").textContent = info.title;
+  if (info.pop) {
+    const a = popA = document.createElement("a"); a.className = "pop"; a.href = popNow || info.pop; a.target = "_blank";
+    a.dataset.popOrchestrator = a.getAttribute("href");
+    a.textContent = "↗"; a.title = "open in its own window"; p.querySelector("header").appendChild(a);
+  }
+  const toolbar = p.querySelector(":scope > .body > .toolbar");
+  if (toolbar && !["desk", "broadcast", "map"].includes(name)) {
+    p.classList.add("has-menu");
+    // The centre keeps its toolbar hidden with no ••• to open it (owner room:148477).
+    if (name !== "center") {
+      const menu = document.createElement("button"); menu.type = "button"; menu.className = "quiet menu-trigger";
+      menu.setAttribute("aria-label", name + " filters"); menu.title = "filters and view controls"; menu.textContent = "•••";
+      menu.addEventListener("click", () => p.classList.toggle("filters-open"));
+      p.querySelector("header").appendChild(menu);
+    }
+  }
+  p.info = info;
+  return (panelEls[name] = p);
+}
+
+const pinFor = (r) => tiles.chairIdentity(r);
+const setCenterPin = (sid) => {
+  const row = (room.state?.roster || []).find((r) => r.session_id === sid);
+  ws.pin = sid ? pinFor(row) : null; save();
+};
+const bind = () => {
+  const rows = room.state?.roster || [];
+  // One-time migration for browsers that saved the old session-id pin. If that generation has already
+  // disappeared, auto-selection is the only truthful fallback; future pins always survive handoffs.
+  if (typeof ws.pin === "string" && rows.length) {      // before the first roster, every pin would read as gone
+    const old = rows.find((r) => r.session_id === ws.pin);
+    ws.pin = pinFor(old); save();
+  }
+  return chair.bindCenter(rows, room.arc, ws.pin);
+};
+const teamEl = document.createElement("section"); teamEl.className = "team-pulse";
+const controlEl = document.createElement("section"); controlEl.className = "control-overview";
+// The Control card waits while the owner types in it (the quick broadcast) or presses Send, so a repaint can't replace the
+// button mid-click; a focused card or checkbox is not typing. Sending repaints at once, which drops Send's focus.
+// A pointer held down in the card waits it too: pressing a label's text focuses nothing, so a repaint between the press
+// and the release would replace the label under the pointer and lose the tick (cc1#23).
+// The release of a drag that left a selection is the owner copying (oc#228): its repaint waits like every other (room.whenFree).
+let controlPressed = false;
+const typingInControl = () => controlPressed || (controlEl.contains(document.activeElement) && document.activeElement.matches("input:not([type=checkbox]), textarea, select, [data-quick-send], .cc-chip"));
+controlEl.addEventListener("pointerdown", () => { controlPressed = true; });
+document.addEventListener("pointerup", () => { if (controlPressed) setTimeout(() => { controlPressed = false; room.whenFree(() => { if (!typingInControl()) paintControl(); }); }, 0); });
+document.addEventListener("pointercancel", () => { controlPressed = false; });
+// P36-26 C: this room's own push grant and waiting requests (panels/pushbroker.js), one card of the Control grid in a room's window; the Steward
+// window has none (its Push Broker is the all-room log). Approve and Deny post to the Desk's own answer path and judge its echo (pushLocalClick below).
+const pushControl = pushbroker.initControl({api, active: () => !inStewardWindow(), repaint: () => armPushTick()});      // a read of THIS card refills the card body only (a lists or commands read repaints Control on its own guards)
+let pushBodyHtml = "";      // what the live card body holds now; "" after every real Control replacement, which makes an empty body
+const pushCard = (A, G) => {      // an empty shell: the body carries clock text, so paintControl's compare never sees it (P23-67); paintPushBody fills it in place
+  if (inStewardWindow()) return "";
+  pushControl.ensure();
+  return '<section class="summary-card push-control" data-push-control' + A("push") + '><div class="pb-body"></div>' + G + '</section>';
+};
+// The countdowns tick once a second only while the card is on screen with a live countdown: the dashboard view active, this window a room's, the
+// page visible, the Control pane unfolded and (narrow) the region shown. Any miss stops it; every way back re-arms it, repainting from the clock
+// first so no stale button shows. A countdown reaching 0 asks for one fresh read (once per grant/request); the minute timer stays the only poll.
+let pushTimer = 0;
+const pushFired = new Set();
+const pushVisible = () => !inStewardWindow() && document.visibilityState !== "hidden" && !!els && controlEl.isConnected && !!controlEl.closest(".view.active")
+  && !els.right.classList.contains("folded") && (!document.body.classList.contains("narrow") || els.right.classList.contains("on"));
+const pushLive = () => pushbroker.countdowns(pushControl.view()).some((c) => c.secs !== null && c.secs > 0);
+function stopPushTick() { clearInterval(pushTimer); pushTimer = 0; }
+// The card's Approve/Deny state: the one armed Approve (room, request, ask, destination), the in-flight flag and the last outcome's note.
+const pushLocal = {armed: null, busy: false, note: null};
+function paintPushBody() {      // the tick's whole write: its own card only, and nothing while the pointer is down, the owner types, or text is selected (whenFree)
+  const body = controlEl.querySelector("[data-push-control] .pb-body");
+  if (!body || !pushVisible() || controlPressed || typingInControl()) return;
+  const row = pushbroker.localRow(pushControl.view());
+  if (pushLocal.armed && !pushbroker.armedValid(pushLocal.armed, {control: row ? [row] : []})) pushLocal.armed = null;      // stale, expired or changed: never left armed
+  const html = pushbroker.controlHtml(pushControl.view(), Date.now(), pushLocal);
+  if (html !== pushBodyHtml) keepScroll(body, () => { body.innerHTML = pushBodyHtml = html; });
+}
+function pushTick() {
+  if (!pushVisible()) { stopPushTick(); return; }
+  const counts = pushbroker.countdowns(pushControl.view()), keys = new Set(counts.map((c) => c.key));
+  for (const k of pushFired) if (!keys.has(k)) pushFired.delete(k);
+  const gone = counts.filter((c) => c.secs !== null && c.secs <= 0 && !pushFired.has(c.key));
+  if (gone.length) { gone.forEach((c) => pushFired.add(c.key)); pushControl.refresh(); }       // one read for every countdown that just ended
+  room.whenFree(paintPushBody);
+  if (!pushLive()) stopPushTick();
+}
+function armPushTick() {
+  if (!pushVisible()) { stopPushTick(); return; }
+  room.whenFree(paintPushBody);        // from the clock, before any button is shown again
+  if (!pushTimer && pushLive()) pushTimer = setInterval(pushTick, 1000);
+}
+// Approve and Deny rest on the same tap-time recheck as the Steward column's (decideStep over the room's own current read): Deny posts at once, Approve arms
+// first and posts on the confirming tap. The answer is the Desk's own POST /api/desk/answer {ask, answers:[A1]}; it counts only when the echo names the CLICKED
+// ask (deskReceipt). Nothing is retried or replayed, and one fresh read follows any outcome. The click repaints the card body itself on the next task: the
+// pointer-up that precedes it still holds controlPressed until its own timer runs. That repaint does not wait for a held text selection (whenFree): the
+// Confirm label, the disabled buttons and the receipt must show now, or a second tap would confirm an arm the owner never saw. Background repaints still wait.
+async function pushLocalClick(b) {
+  const step = pushbroker.decideStep(pushbroker.localRow(pushControl.view()), pushLocal, b.dataset);
+  const repaint = () => setTimeout(paintPushBody, 0);
+  if (step.step === "ignore") return;
+  if (step.step === "stale") { pushLocal.armed = null; pushLocal.note = {bad: true, text: "That request is no longer waiting or has changed; nothing was sent."}; repaint(); return; }
+  if (step.step === "arm") { pushLocal.armed = step.armed; pushLocal.note = null; repaint(); return; }
+  pushLocal.armed = null; pushLocal.busy = true; pushLocal.note = {bad: false, text: `Sending ${step.body.action}…`}; repaint();
+  try {
+    const receipt = pushbroker.deskReceipt(await api.post("/api/desk/answer", {ask: step.ask, answers: [{tag: "A1", disposition: step.body.action, text: ""}]}), step.body.action, step.ask);
+    pushLocal.note = {bad: !receipt.ok || receipt.opposite, text: receipt.text};
+  } catch (err) { pushLocal.note = {bad: true, text: `No answer confirmed: ${err.message}. Read the log before trying again.`}; }
+  pushLocal.busy = false; repaint(); pushControl.refresh();
+}
+// P36-63: +4h and +24h, one tap. extendStep rechecks that the grant still shows the expiry the button carried, the broker rechecks it again, and extendNote
+// judges the echo. Nothing is retried; one fresh read follows, and the note shows while the buttons stay disabled until that read settles, so a quick
+// second tap cannot send the old expiry. It shares the card's one in-flight flag and note with Approve and Deny.
+async function pushExtendClick(b) {
+  const row = pushbroker.localRow(pushControl.view()), step = pushbroker.extendStep(row, pushLocal, b.dataset);
+  const repaint = () => setTimeout(paintPushBody, 0);
+  if (step.step === "ignore") return;
+  pushLocal.armed = null;
+  if (step.step === "stale") { pushLocal.note = {bad: true, text: "That grant is no longer shown as it was; nothing was sent."}; repaint(); return; }
+  pushLocal.busy = true; pushLocal.note = {bad: false, text: `Adding ${step.body.hours}h…`}; repaint();
+  try { pushLocal.note = pushbroker.extendNote(await api.post(pushbroker.EXTEND_PATH, step.body), step.body, row.room); }
+  catch (_) { pushLocal.note = {bad: true, text: pushbroker.EXTEND_UNCONFIRMED}; }
+  repaint(); await pushControl.refresh();      // never rejects: a failed read drops the view
+  pushLocal.busy = false; repaint();
+}
+controlEl.addEventListener("click", (e) => {
+  const d = e.target.closest("[data-push-control] [data-decide]");
+  if (d) pushLocalClick(d);
+  const x = e.target.closest("[data-push-control] [data-extend]");
+  if (x) pushExtendClick(x);
+});
+document.addEventListener("visibilitychange", armPushTick);
+// The Steward window's masthead (P38-2, owner room:802321): this section takes the right pane in place of controlEl. Control is Orders, Goals and
+// the Decision Desk; Signals, Lists and Commands are mounted into the body by lists.mountHost. It waits like controlEl: not while the owner types in
+// it or holds the pointer down in it, so a repaint can't replace a box or a button under his hand.
+const mastEl = document.createElement("section"); mastEl.className = "control-overview stew-masthead";
+let mastTab = mast.tabOf(store.get(mast.KEY, mast.DEFAULT_TAB)), mastShown = "", mastHtml = "", mastPressed = false;
+mastEl.innerHTML = mast.shellHtml(mastTab);
+const mastBody = () => mastEl.querySelector("[data-mast-body]");
+const typingInMast = () => mastPressed || (mastEl.contains(document.activeElement) && document.activeElement.matches("input:not([type=checkbox]), textarea, select"));
+mastEl.addEventListener("pointerdown", () => { mastPressed = true; });
+document.addEventListener("pointerup", () => { if (mastPressed) setTimeout(() => { mastPressed = false; room.whenFree(() => paintMasthead()); }, 0); });
+document.addEventListener("pointercancel", () => { mastPressed = false; });
+// Focus leaving the masthead by keyboard (Tab out of an Orders or Goals box) has no pointer event: the change held meanwhile paints now.
+mastEl.addEventListener("focusout", (e) => { if (!mastEl.contains(e.relatedTarget)) setTimeout(() => room.whenFree(() => paintMasthead()), 0); });
+directives.bind(mastEl);
+mastEl.addEventListener("click", (e) => {
+  const tab = e.target.closest("[data-mast-tab]");
+  if (!tab) return;
+  mastPressed = false;      // choosing a tab is the click this hold was for: the new body paints now, not after the release
+  mastTab = mast.tabOf(tab.dataset.mastTab); store.set(mast.KEY, mastTab); showMastTab();
+});
+// Put the chosen tab's body in. A mounted host is unmounted before anything else goes in; the Control body is painted by paintMasthead.
+function showMastTab() {
+  if (mastShown !== mastTab) {
+    if (mastShown && mastShown !== "control") lists.unmountHost(mastBody());
+    mastBody().replaceChildren(); mastHtml = ""; mastShown = mastTab;
+    if (mastTab !== "control") lists.mountHost(mastBody(), mastTab);
+  }
+  paintMasthead();
+}
+function hideMast() {
+  if (mastShown && mastShown !== "control") lists.unmountHost(mastBody());
+  mastShown = "";
+}
+function paintMasthead(s = room.state || {}) {
+  if (!mastEl.isConnected || typingInMast()) return;
+  for (const t of mastEl.querySelectorAll("[data-mast-tab]")) t.setAttribute("aria-selected", String(t.dataset.mastTab === mastTab));
+  if (mastTab !== "control") return;
+  const items = selectedDeskItems(s);
+  const html = mast.controlHtml(directives.card("orders"), directives.card("goals"),
+    mast.deskHtml({label: dueLabel(items), title: dueTitle(items), count: dueCount(items), text: items[0]?.text}));
+  if (html !== mastHtml) keepScroll(mastBody(), () => { mastBody().innerHTML = mastHtml = html; });
+}
+let currentRoomId = "";      // declared ahead of the panels: ocLabel runs while they are built
+const inStewardWindow = () => currentRoomId === "steward";
+const ocLabel = () => inStewardWindow() ? "Stew" : "Orchestrator";      // the owner's name for the Steward's agent (room:682519)
+const center = panelEl("center", chair, {bind, ocLabel, steward: inStewardWindow, onPin: (sid) => { setCenterPin(sid); center.info.rebind(); }});
+center.classList.add("oc-panel");
+// The centre's header is its Orchestrator | Huddle tabs and ↗, nothing else (owner room:148477).
+const centerHeader = center.querySelector(":scope > header");
+centerHeader.querySelector("h2").remove(); centerHeader.querySelector(".sub").remove();
+const centerTabs = huddle.centerTabs(center.querySelector(":scope > .body"), centerHeader, {ws: () => ws, ocLabel,
+  steward: () => inStewardWindow(), rooms: () => activeRooms.activeRooms(registeredRooms, currentRoomId, showHiddenRooms.checked),
+  isOrchestratorMessage: (ev) => {
+  const row = bind().row;                                    // the Orchestrator lane's own predicate (chair.js directConversationEvent)
+  return !!row && row.arc === room.arc && selects(ev, row.arc, row.chair || row.instance);
+}});
+
+const workroomTiles = document.getElementById("workroomTiles");
+const leftInfo = tiles.mount(workroomTiles, {get ws() { return ws; }, save, arc: () => room.arc, exclude: () => bind().key});
+
+const mapOpts = {chairs: () => roster.mergeRows(room.state?.roster || []), openChair: (row) => openAgentModal(row)};   // quick-open's chair hits
+for (const [name, mod] of Object.entries({away, desk, tests, stream, board, projects, steward, map: projectmap, roster, broadcast})) {
+  document.getElementById("view-" + name).appendChild(panelEl(name, mod, name === "map" ? mapOpts : undefined));
+}
+
+const cockpit = document.getElementById("cockpit");
+let els = null;
+// The Steward window (orch#140 S1): in the Steward's own room the left pane is Active Rooms in place of the Roster, the right pane a
+// stub the owner will name, and a card opens that room's cockpit in the centre. Every other room keeps the Roster and Control.
+const activeRoomsEl = document.createElement("section"); activeRoomsEl.className = "team-pulse active-rooms";
+// P38-1 Piece 1: the Steward's left pane is Active Rooms beside the Push Broker column (a 1fr 1fr grid, stacked when narrow). The column is the all-room
+// push and denial log (panels/pushbroker.js, one cache-only read, repainted on the minute) and never collapses: each of its four states says something.
+// Its top half is each room's push control from the same read (P36-26 2a), a body of its own that only the clock below writes; the log half is below it.
+const pushColEl = document.createElement("section"); pushColEl.className = "team-pulse push-column";
+const pushCtlEl = document.createElement("div"), pushLogEl = document.createElement("div"); pushCtlEl.className = "pb-ctl-body"; pushLogEl.className = "pb-log-body";
+pushColEl.append(pushCtlEl, pushLogEl);
+const stewLeftEl = document.createElement("div"); stewLeftEl.className = "stew-left"; stewLeftEl.append(activeRoomsEl, pushColEl);
+let pushLogHtml = "";
+const pushLog = pushbroker.init({api, active: () => inStewardWindow(), repaint: () => room.whenFree(paintPushColumn)});
+function paintPushColumn() {
+  if (!inStewardWindow()) return;
+  pushLog.ensure();
+  const html = pushbroker.logHtml(pushLog.view());
+  if (html !== pushLogHtml) keepScroll(pushColEl, () => { pushLogEl.innerHTML = pushLogHtml = html; });
+  armPushCtl();
+}
+// The control body's clock (the C mount's rules for this column): it ticks once a second only while some room has a live sample and the column is on
+// screen (Steward window, dashboard active, page visible, and when narrow its region shown). Any miss stops it; every way back re-arms it, painting from
+// the clock first. Its whole write is the control body: no log repaint, nothing while a pointer is down on the column, and (whenFree) nothing under a selection.
+let pushCtlHtml = "", pushCtlTimer = 0, pushColPressed = false;
+const pushColVisible = () => inStewardWindow() && document.visibilityState !== "hidden" && !!els && pushColEl.isConnected && !!pushColEl.closest(".view.active")
+  && (!document.body.classList.contains("narrow") || els.left.classList.contains("on"));
+function stopPushCtl() { clearInterval(pushCtlTimer); pushCtlTimer = 0; }
+// G137 P3: Approve/Deny's own state: the one armed Approve (room, request, ask, destination), the in-flight flag and the last outcome's note.
+const pushDecide = {armed: null, busy: false, note: null};
+function paintPushCtl() {
+  if (!pushColVisible() || pushColPressed) return;
+  if (pushDecide.armed && !pushbroker.armedValid(pushDecide.armed, pushLog.view().data)) pushDecide.armed = null;      // stale, expired or changed: never left armed
+  const html = pushbroker.controlRoomsHtml(pushLog.view().data, Date.now(), pushDecide);
+  if (html !== pushCtlHtml) keepScroll(pushColEl, () => { pushCtlEl.innerHTML = pushCtlHtml = html; });
+}
+function pushCtlTick() {
+  if (!pushColVisible()) { stopPushCtl(); return; }
+  room.whenFree(paintPushCtl);
+  if (!pushbroker.ctlAnyLive(pushLog.view().data)) stopPushCtl();
+}
+function armPushCtl() {
+  if (!pushColVisible()) { stopPushCtl(); return; }
+  room.whenFree(paintPushCtl);
+  if (!pushCtlTimer && pushbroker.ctlAnyLive(pushLog.view().data)) pushCtlTimer = setInterval(pushCtlTick, 1000);
+}
+pushColEl.addEventListener("pointerdown", () => { pushColPressed = true; });
+document.addEventListener("pointerup", () => { if (pushColPressed) setTimeout(() => { pushColPressed = false; room.whenFree(paintPushCtl); }, 0); });
+document.addEventListener("pointercancel", () => { pushColPressed = false; });
+// Open <room> opens that room's cockpit (openRoomWindow goes to its root, not its Desk), and only after rechecking the CURRENT sample: still live, the
+// request still waiting and unexpired, and the same ask the button was drawn from. A miss repaints instead.
+// Approve and Deny (G137 P3) rest on the same recheck at the tap: Deny posts at once, Approve arms first and posts on the confirming tap. A decision counts only
+// when the ROOM's echo names this room and request; whatever came back (or nothing), the log is read once more and nothing is replayed.
+async function pushDecideClick(b) {
+  const row = (pushLog.view().data?.control || []).find((r) => r.room === b.dataset.room);
+  const step = pushbroker.decideStep(row, pushDecide, b.dataset);
+  if (step.step === "ignore") return;
+  if (step.step === "stale") { pushDecide.armed = null; pushDecide.note = {bad: true, text: "That request is no longer waiting or has changed; nothing was sent."}; room.whenFree(paintPushCtl); return; }
+  if (step.step === "arm") { pushDecide.armed = step.armed; pushDecide.note = null; room.whenFree(paintPushCtl); return; }
+  pushDecide.armed = null; pushDecide.busy = true; pushDecide.note = null; room.whenFree(paintPushCtl);
+  let echo = null;
+  try { echo = await api.post(pushbroker.DECIDE_PATH, step.body); } catch (err) { echo = {state: "unknown", room: step.body.room, request: step.body.request, action: step.body.action, detail: String(err.message)}; }
+  pushDecide.note = pushbroker.decideNote(echo, step.body, step.ask); pushDecide.busy = false;
+  room.whenFree(paintPushCtl); pushLog.refresh();
+}
+pushColEl.addEventListener("click", (e) => {
+  const d = e.target.closest("[data-decide]"); if (d) { pushDecideClick(d); return; }
+  const b = e.target.closest("[data-open-room]"); if (!b) return;
+  const row = (pushLog.view().data?.control || []).find((r) => r.room === b.dataset.openRoom);
+  if (pushbroker.openable(row, b.dataset.request, b.dataset.ask)) openRoomWindow(b.dataset.openRoom); else room.whenFree(paintPushCtl);
+});
+document.addEventListener("visibilitychange", armPushCtl);
+// The Steward's ribbon is six cards (P38-9): Memory, Disk, Weekly usage, Rulings, Stew Commands and Project Status. Standing Orders and Current
+// Goals live on the Control tab (P38-2); the ribbon no longer holds them.
+let shownProfile = null, activeRoomsHtml = "";
+// The Rulings card (P38-6, owner room:802321): Stew's recent notes in a scrolling slot of the Steward ribbon, read by panels/rulings.js.
+const rulingsSlot = document.getElementById("stewardRulings"), rulings = rulingsCard.init({api, room, active: inStewardWindow, repaint: () => paintStewardRulings()});
+let rulingsHtml = "";
+function paintStewardRulings() {
+  rulingsSlot.hidden = !inStewardWindow();
+  if (rulingsSlot.hidden) return;
+  rulings.ensure();
+  const html = rulingsCard.cardHtml(rulings.view(), fmtDateTime);
+  if (html !== rulingsHtml) keepScroll(rulingsSlot, () => { rulingsSlot.innerHTML = rulingsHtml = html; });
+}
+// The Memory, Disk, Weekly usage and Project Status cards (P38-4/5/8): one cached GET, read when the window is the Steward's and each minute, drawn
+// by panels/steward-topbar.js. Repainted when that read lands, when the room list changes (running/stopped) and on the minute (ages).
+const topbarSlots = {memory: "stewardMemory", disk: "stewardDisk", usage: "stewardUsage", projects: "stewardProjects"};
+const topbarEls = Object.fromEntries(Object.entries(topbarSlots).map(([key, id]) => [key, document.getElementById(id)]));
+const topbarHtml = {};
+const topbar = stewardTopbar.init({api, active: inStewardWindow, repaint: () => paintStewardTopbar()});
+function paintStewardTopbar() {
+  const steward = inStewardWindow();
+  paintStewardRulings();
+  for (const el of Object.values(topbarEls)) el.hidden = !steward;
+  if (!steward) return;
+  topbar.ensure();
+  const cards = stewardTopbar.cardsHtml(topbar.view(), registeredRooms);
+  for (const [key, el] of Object.entries(topbarEls)) if (cards[key] !== topbarHtml[key]) keepScroll(el, () => { el.innerHTML = topbarHtml[key] = cards[key]; });
+}
+const paneNames = (steward) => steward ? {left: "Active Rooms", center: "Stew", right: "Control"} : {left: "Roster", center: "Orchestrator", right: "Control"};
+function paintStewardProfile() {
+  if (!els) return;
+  const steward = inStewardWindow();
+  if (shownProfile !== steward) {
+    if (switchWorkspace()) return;      // the Steward window keeps its own split (P38-1); the rebuilt dashboard paints this profile itself
+    shownProfile = steward;
+    cockpit.classList.toggle("no-fold", steward);     // the Steward's Active Rooms and masthead have no folded form (spec §12): no toggles, all three open; ws.collapsed is left alone
+    cockpit.paintPanes();
+    els.left.replaceChildren(steward ? stewLeftEl : teamEl);
+    els.right.replaceChildren(steward ? mastEl : controlEl);
+    if (steward) showMastTab(); else hideMast();
+    tabsEl.querySelector('[data-region="left"]').textContent = steward ? "Active Rooms" : "Roster";
+    tabsEl.querySelector('[data-region="center"]').textContent = steward ? "Stew" : "OC";
+    centerTabs.relabel();
+    document.querySelector('.nav-item[data-go="roster"]').hidden = steward;
+    paintControl();
+    if (!steward) paintTeam();
+  }
+  if (!steward) { paintStewardTopbar(); return; }
+  const html = activeRooms.listHtml(registeredRooms, currentRoomId, showHiddenRooms.checked);
+  if (html !== activeRoomsHtml) keepScroll(activeRoomsEl, () => { activeRoomsEl.innerHTML = activeRoomsHtml = html; });
+  paintPushColumn();
+  paintStewardTopbar();
+}
+// A card moves this window to that room (orch#159), the way the room picker does; only a registered room's whole-number port is followed.
+function openRoomWindow(id) {
+  const origin = activeRooms.roomOrigin(registeredRooms.find((row) => row.id === id));
+  if (!origin || switchingRoom) return;
+  switchingRoom = true;
+  location.assign(origin + "/");
+}
+// Open OC opens that room's OC as a modal over the page, the agent modal's shell (S2, orch#159; owner room:682292): the Steward reads the room's
+// one OC chair over the link, one read per click, and frames the room's own page on that pane. The centre pane is never touched. When it cannot
+// (no link, room down, no single OC) the bar names the reason and nothing is framed.
+let roomFrameClick = 0;
+async function openRoomFrame(id) {
+  const entry = registeredRooms.find((row) => row.id === id);
+  if (!entry) return;
+  const mine = ++roomFrameClick;
+  closeRoomFrame(); roomFrameClick = mine;
+  const host = openRoomModal(activeRooms.openingHtml(entry));
+  let oc = null, note = "";
+  try { const out = await api.post("/api/steward/oc", {room: id}); oc = {chair: out.oc_chair, pane: out.oc_pane}; }
+  catch (e) { note = e.message; }
+  if (mine !== roomFrameClick || !host.isConnected) return;       // Back or another card came first
+  host.innerHTML = activeRooms.frameHtml(entry, oc, note);
+}
+function openRoomModal(html) {
+  const modal = document.createElement("div"); modal.className = "agent-modal room-oc-modal";
+  const host = document.createElement("section"); host.className = "agent-modal-card room-oc-card"; host.setAttribute("role", "dialog"); host.setAttribute("aria-modal", "true");
+  host.innerHTML = html;
+  modal.appendChild(host);
+  modal.addEventListener("click", (e) => { if (e.target === modal) dismissRoomFrame(); });
+  document.body.appendChild(modal);
+  return host;
+}
+// A Steward card button (orch#217): the switchboard's /steward page framed with ?card=<id>, in the Open OC modal's shell.
+function openStewardCard(id, op = null) { closeRoomFrame(); openRoomModal(activeRooms.stewardCardFrameHtml(room.rooms?.steward, id, op)); }
+// A restart outlives this page (room.js reloads the cockpit on the Steward's new boot): the framed page reports the submitted op, kept in
+// sessionStorage until the owner dismisses the result (× or the backdrop), and the reloaded cockpit reopens the restart card on it once, after the rooms
+// list names the origin. A verdict never clears it: the verdict and the boot reload race.
+function dismissRoomFrame() { activeRooms.dismissRestartResult(sessionStorage); closeRoomFrame(); }
+const stewardOrigin = () => { try { return new URL(room.rooms?.steward).origin; } catch (_) { return null; } };
+window.addEventListener("message", (e) => {
+  if (!inStewardWindow() || e.origin !== stewardOrigin()) return;
+  activeRooms.restartMessage(sessionStorage, e.data);
+});
+let restartResumed = false;
+function resumeStewardRestart() {
+  const op = inStewardWindow() && !restartResumed && room.rooms?.steward ? activeRooms.pendingRestartOp(sessionStorage) : null;
+  if (op) { restartResumed = true; openStewardCard("steward-restart", op); }
+}
+function closeRoomFrame() { roomFrameClick++; document.querySelector(".room-oc-modal")?.remove(); }
+function buildDashboard() {
+  els = regions(cockpit, ws, save, (pane) => paneNames(inStewardWindow())[pane],
+    (pane) => pane === "center" && !inStewardWindow() ? "Orchestrator — Activity / Conversation" : paneNames(inStewardWindow())[pane]);
+  shownProfile = null;
+  els.left.appendChild(teamEl);
+  els.center.appendChild(center);
+  els.right.appendChild(controlEl);
+  paintStewardProfile();
+  narrow();
+}
+
+const viewMeta = {
+  dashboard: ["Dashboard", "The room at a glance"],
+  workroom: ["Workroom", "Full role feeds and seat transcripts"],
+  away: ["Since last check", "What changed since you last checked on this device"],
+  desk: ["Decision Desk", "Questions and actions waiting on the owner"],
+  tests: ["Test board", "Build health across every suite"],
+  stream: ["Messages", "The complete searchable room archive"],
+  board: ["Build board", "What shipped, what is next, and what moved"],
+  projects: ["Projects", "Create and configure the room's project arcs"],
+  steward: ["Steward", "What the machine's Steward reports, read-only"],
+  map: ["Project map", "The room's code, files, worktrees and commits, read now"],
+  roster: ["Roster", "Every chair and lifecycle control"],
+  broadcast: ["Broadcast", "Send the owner's word to the active arc"],
+  settings: ["Settings", "Appearance, geometry, saved layouts, and roles"],
+};
+let activeView = store.get("cockpit.view", "dashboard");
+if (!viewMeta[activeView]) activeView = "dashboard";
+const navCollapse = document.getElementById("navCollapse");
+const savedNavCollapsed = store.get("cockpit.navCollapsed", null);
+let navCollapsed = typeof savedNavCollapsed === "boolean" ? savedNavCollapsed : matchMedia("(max-width: 1080px)").matches;
+function paintNavCollapse() {
+  document.body.classList.toggle("nav-collapsed", navCollapsed);
+  const action = navCollapsed ? "Expand" : "Collapse";
+  navCollapse.setAttribute("aria-label", `${action} navigation`);
+  navCollapse.setAttribute("aria-expanded", String(!navCollapsed));
+  navCollapse.title = `${action} navigation`;
+  navCollapse.querySelector(".pane-glyph").classList.toggle("flip", !navCollapsed);      // img/chevron.svg points right: it points left while the rail is open (it folds left) and right when folded
+}
+document.querySelectorAll(".nav-item[data-go]").forEach((item) => item.setAttribute("aria-label", item.title));
+navCollapse.addEventListener("click", () => {
+  navCollapsed = !navCollapsed;
+  store.set("cockpit.navCollapsed", navCollapsed);
+  paintNavCollapse();
+});
+paintNavCollapse();
+function showView(name) {
+  activeView = viewMeta[name] ? name : "dashboard";
+  store.set("cockpit.view", activeView);
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.dataset.view === activeView));
+  document.querySelectorAll(".nav-item[data-go]").forEach((b) => b.classList.toggle("active", b.dataset.go === activeView));
+  document.body.dataset.view = activeView;
+  panelEls.stream.info.setActive(activeView === "stream");      // a hidden Stream fetches and draws nothing (P23-67)
+  armPushTick(); armPushCtl();       // P36-26 C: the push card's clock (and 2a's control body clock) stops off the dashboard and restarts, from the clock, on return
+  if (activeView === "workroom") requestAnimationFrame(() => leftInfo.paint(true));   // G97: a hidden Role feeds measured height 0; re-measure once the view is active
+  if (activeView === "away") panelEls.away.info.open();
+  narrow();
+}
+// A toast's click, from the frame (frame/toasts.py Opens): open its subject. A panel answers null until its data has
+// loaded, so `until` asks again for ~5 s.
+const until = (fn, tries = 20) => { if (fn() === null && tries > 1) setTimeout(() => until(fn, tries - 1), 250); };
+window.roomOpen = (kind, id) => {
+  if (kind === "phase") { showView("dashboard"); until(() => walkPanel.openPhase(id)); return; }
+  showView("desk");
+  if (id != null) until(() => panelEls.desk.info.focusAsk(id));
+};
+// The side-menu Steward item (orch#140): from another room it moves the window to the Steward room's cockpit; in the Steward room
+// it is the dashboard; a Steward room that does not answer opens today's framed status page (the Steward's "isn't running" card).
+async function openSteward() {
+  if (inStewardWindow()) { closeRoomFrame(); showView("dashboard"); return; }
+  const url = room.rooms?.steward_room;
+  try {
+    if (!url) throw new Error("no Steward room address");
+    await fetch(url + "api/identity", {mode: "no-cors"});     // opaque on an answer, a rejection when nothing listens
+  } catch (_) { showView("steward"); return; }
+  location.assign(url);
+}
+document.addEventListener("click", (e) => {
+  const go = e.target.closest("[data-go]");
+  if (go?.dataset.go === "steward") { openSteward(); return; }
+  if (go) showView(go.dataset.go);
+  const oc = e.target.closest("[data-open-oc]"); if (oc && activeRoomsEl.contains(oc)) { openRoomFrame(oc.dataset.openOc); return; }
+  const card = e.target.closest("[data-room]"); if (card && activeRoomsEl.contains(card)) { openRoomWindow(card.dataset.room); return; }
+  if (e.target.closest("[data-room-back]")) { dismissRoomFrame(); return; }
+  const stewardCard = e.target.closest("[data-steward-card]"); if (stewardCard && inStewardWindow()) { openStewardCard(stewardCard.dataset.stewardCard); return; }
+  if (e.target.closest("[data-open-build]")) openBuildModal(e.target.closest("[data-build-section]")?.dataset.buildSection);
+  const seat = e.target.closest("[data-session]");
+  if (seat?.dataset.session) { setCenterPin(seat.dataset.session); center.info.rebind(); }
+});
+// Cards and rows are divs so their text can be selected; Enter and Space still open them like the buttons they were.
+document.addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches?.('[role="button"]:is([data-go], [data-open-build])')) { e.preventDefault(); e.target.click(); }
+});
+
+const tabsEl = document.getElementById("regionTabs");
+function narrow() {
+  const on = innerWidth < NARROW;
+  document.body.classList.toggle("narrow", on);
+  if (!els) return;
+  for (const r of ["left", "center", "right"]) els[r].classList.toggle("on", !on || ws.tab === r);
+  tabsEl.querySelectorAll("[data-region]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.region === ws.tab)));
+  armPushTick(); armPushCtl();       // P36-26 C: a narrow region switch or a resize across NARROW shows or hides the push card and the column's control body
+}
+tabsEl.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-region]"); if (!b) return;
+  ws.tab = b.dataset.region; save(); narrow();
+});
+addEventListener("resize", narrow);
+
+let recentEvents = [], recentArc = room.arc, recentStamp = 0, recentLoading = false, recentQueuedState = null;
+// The markup each card last wrote. An append's repaint skips a card whose markup would not change (P23-67).
+let teamHtml = "", controlHtml = "", appendFrame = 0, appendFlushed = false;
+const quickBroadcast = {body: "", priority: false, supersedes: false, sending: false, result: "", bad: false, target: null};
+const eventChair = (e) => e.from || e.meta?.chair || "";
+const isToolNoise = (e) => ["tool_call", "tool_result", "tool", "tool_use"].includes(e.kind)
+  || ["commandExecution", "fileChange"].includes(e.meta?.item);
+const isChatter = stream.isChatter;
+const oneLine = (s, n = 140) => {
+  const v = String(s || "").replace(/\s+/g, " ").trim();
+  return v.length > n ? v.slice(0, n) + "…" : v;
+};
+const ROLE_NAMES = {OC: "Orchestrator", ENG: "Engineer", REV: "Reviewer", QCA: "QC Auditor", CX: "Designer", CC: "Coordinator", DESK: "Decision Desk"};
+const seatName = (r) => r.display_name || r.seat_label || r.chair || r.instance || "?";
+const seatKey = (r) => r?.session_id || r?.instance || "";
+function currentAgent(identity, s = room.state || {}) {
+  if (!identity?.chair) return null;
+  const hits = roster.mergeRows(s.roster || []).filter((r) => tiles.isInRoom(r) && tiles.matchesChairIdentity(r, identity));
+  return hits.length === 1 ? hits[0] : null;
+}
+const dashboardRoster = (s = room.state || {}) => tiles.seatsOf(s.roster || [], room.arc, "", false);
+// Flat state may contain rows from several arcs. Untagged rows remain shared until their source gains attribution.
+const selectedRows = (rows) => (Array.isArray(rows) ? rows : []).filter((r) => !room.arc || !r.arc || r.arc === room.arc);
+const selectedDeskItems = (s) => selectedRows(s.desk).flatMap((a) => (a.items || [])
+  .filter((i) => (!i.arc || !room.arc || i.arc === room.arc) && (!i.state || i.state === "open"))
+  .map((i) => ({...i, ask: a})));
+// The Decision Desk's due count: the open asks plus the permission calls the owner can still act on. The Desk panel owns that
+// read (room.permDue = {arc, due}); due null is a failed read, which shows "+?" and never counts as zero. Not read yet: just the asks.
+const permRead = () => (room.permDue && room.permDue.arc === (room.arc || "") ? room.permDue : null);
+const dueCount = (items) => items.length + (permRead()?.due || 0);
+const dueLabel = (items) => dueCount(items) + (permRead() && permRead().due === null ? "+?" : "");
+const dueTitle = (items) => items.length + " open asks · " + (permRead() ? (permRead().due === null ? "permission calls unreadable" : permRead().due + " permission calls") : "permission calls not read yet");
+// The Roster's order is browser-local, one per arc (oc room:134483); team-order.mjs owns every rule of it.
+const teamOrderKey = (arc) => `tsar.teamOrder.${arc || "all"}`;
+function readTeamOrder() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(teamOrderKey(room.arc)) || "null");
+    return saved && Array.isArray(saved.order) && Array.isArray(saved.pins) ? saved : {order: [], pins: []};
+  } catch (_) { return {order: [], pins: []}; }
+}
+function saveTeamOrder(value) {
+  if (!value) return;   // a refused move changes nothing
+  try { localStorage.setItem(teamOrderKey(room.arc), JSON.stringify(value)); } catch (_) { /* Browser storage can be disabled. */ }
+  paintTeam();
+}
+const teamPerm = {chair: null, tone: "", text: "", open: null};   // open: the chair whose Permissions popover shows
+let cardGuests = [], cardGuestsErr = null;                       // oc#223: the Roster card's guests, from GET /api/guests
+let teamDrag = null, teamStamp = Date.now();   // teamStamp: when the roster last arrived, so idle ages tick between pushes
+// "idle (17m)": the transcript's newest write, else the newest room event (oc room:134483). No age, plain "idle".
+function idleText(r) {
+  const age = r.last_event_age_s != null ? r.last_event_age_s + (Date.now() - teamStamp) / 1000
+    : r.last_active_at ? (Date.now() - Date.parse(r.last_active_at)) / 1000 : NaN;
+  if (!Number.isFinite(age)) return "idle";
+  const m = Math.max(0, Math.floor(age / 60));
+  return `idle (${m < 1 ? "<1m" : m < 60 ? m + "m" : Math.floor(m / 60) + "h" + (m % 60) + "m"})`;
+}
+const agentModal = {root: null, body: null, screenBody: null, info: null, screenInfo: null, identity: null, row: null, view: "transcript"};
+const buildModal = {root: null, list: null, count: null, open: new Set()};   // open: the row keys whose detail shows
+function ensureAgentModal() {
+  if (agentModal.root) return;
+  const root = document.createElement("div");
+  root.className = "agent-modal"; root.hidden = true;
+  root.innerHTML = `<section class="agent-modal-card" role="dialog" aria-modal="true" aria-labelledby="agentModalTitle">
+      <header><span class="agent-modal-identity" id="agentModalTitle"></span><span class="agent-modal-controls"><span class="agent-modal-tabs" role="tablist"><button class="active" data-agent-view="transcript" role="tab" aria-selected="true">Activity + Conversation</button><button data-agent-view="screen" role="tab" aria-selected="false">Screen</button></span><button class="agent-modal-close" type="button" aria-label="Close agent detail">×</button></span></header>
+      <div class="agent-modal-stage"><div class="body agent-transcript-view"></div><div class="agent-screen-view" hidden></div></div>
+    </section>`;
+  document.body.appendChild(root);
+  agentModal.root = root; agentModal.body = root.querySelector(".agent-transcript-view"); agentModal.screenBody = root.querySelector(".agent-screen-view");
+  agentModal.info = chair.mount(agentModal.body, {chair: "", events: "", split: true});
+  agentModal.screenInfo = screen.mount(agentModal.screenBody);
+  root.querySelector(".agent-modal-close").addEventListener("click", closeAgentModal);
+  root.addEventListener("click", (e) => {
+    if (e.target === root) closeAgentModal();
+    const view = e.target.closest("[data-agent-view]"); if (view) setAgentModalView(view.dataset.agentView);
+  });
+}
+function setAgentModalView(view) {
+  if (!agentModal.root || !["transcript", "screen"].includes(view)) return;
+  // Re-clicking the active Screen tab must not restart its controller: that would clear the
+  // in-flight Stop guard and could send a second Esc to the same chair generation.
+  if (view === agentModal.view) return;
+  agentModal.view = view;
+  agentModal.body.hidden = view !== "transcript"; agentModal.screenBody.hidden = view !== "screen";
+  agentModal.root.querySelectorAll("[data-agent-view]").forEach((b) => { const on = b.dataset.agentView === view; b.classList.toggle("active", on); b.setAttribute("aria-selected", String(on)); });
+  if (view === "screen") agentModal.screenInfo.start(agentModal.row); else agentModal.screenInfo.stop();
+}
+function bindAgentModal(row) {
+  if (!agentModal.root || !row) return;
+  const oldPane = seatKey(agentModal.row), nextPane = seatKey(row), role = row.role || row.seat || "OTHER", view = tiles.seatView(row);
+  agentModal.row = row; agentModal.root.style.setProperty("--role", tiles.roleColor(ws, role));
+  agentModal.root.querySelector(".agent-modal-identity").innerHTML = `<span>${esc(inStewardWindow() && (role === "OC" || role === "STEW") ? "Stew" : ROLE_NAMES[role] || role)}</span><strong>${esc(seatName(row))}</strong><em class="${esc(view.state)}">${esc(view.stateText)}</em>`;
+  if (oldPane !== nextPane) {
+    agentModal.info.setChair(nextPane, row.instance);
+    if (agentModal.view === "screen") agentModal.screenInfo.start(row);
+  }
+}
+function reconcileAgentModal(s = room.state || {}) {
+  if (!agentModal.root || agentModal.root.hidden || !agentModal.identity) return;
+  const row = currentAgent(agentModal.identity, s);
+  if (!row) { closeAgentModal(); return; }
+  bindAgentModal(row);
+}
+function openAgentModal(row) {
+  const identity = tiles.chairIdentity(row);
+  if (!row || !identity?.chair || !seatKey(row) || !tiles.matchesChairIdentity(row, identity)) return;
+  ensureAgentModal();
+  agentModal.identity = identity; agentModal.row = null;
+  agentModal.root.hidden = false; document.body.classList.add("agent-modal-open");
+  bindAgentModal(row);
+  setAgentModalView("transcript");
+  requestAnimationFrame(() => agentModal.root.querySelector(".agent-modal-close")?.focus());
+}
+function closeAgentModal() {
+  if (!agentModal.root || agentModal.root.hidden) return;
+  agentModal.root.hidden = true; document.body.classList.remove("agent-modal-open"); agentModal.info.stop(); agentModal.screenInfo.stop(); agentModal.identity = null; agentModal.row = null;
+  delete document.documentElement.dataset.embed;       // an embedded modal that closes (Esc, its seat gone) leaves the room's own cockpit, never a blank page
+}
+// Open OC from the Steward (orch#159): the Steward frames this page as /?agent=<pane>&embed=1. The pane is a session key matched exactly
+// against this room's own roster; nothing else in the query is read. It opens once (a later roster event never reopens it), and while the
+// pane is not in the roster the cockpit shows with a note. The Steward's × removes the frame, which stops the modal's streams with the page.
+const embedParams = new URLSearchParams(location.search);
+const embedPane = embedParams.get("embed") === "1" && /^[\w.:-]{1,80}$/.test(embedParams.get("agent") || "") ? embedParams.get("agent") : null;
+let embedOpened = false;
+function openEmbeddedAgent(s = room.state || {}) {
+  if (!embedPane || embedOpened || !Array.isArray(s.roster)) return;
+  const row = roster.mergeRows(s.roster).find((r) => seatKey(r) === embedPane && tiles.isInRoom(r));
+  let note = document.getElementById("embedNote");
+  if (!row) {
+    if (!note) { note = document.createElement("div"); note.id = "embedNote"; note.className = "err"; document.body.prepend(note); }
+    note.textContent = "That OC pane is not in this room's roster (it may have restarted). The room's own cockpit is shown.";
+    return;
+  }
+  note?.remove(); embedOpened = true;
+  openAgentModal(row);
+  if (!agentModal.root.hidden) document.documentElement.dataset.embed = "agent";
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (document.querySelector(".room-oc-modal")) closeRoomFrame();
+  else if (agentModal.root && !agentModal.root.hidden) closeAgentModal();
+});
+function ensureBuildModal() {
+  if (buildModal.root) return;
+  const root = document.createElement("div");
+  root.className = "build-modal"; root.hidden = true;
+  root.innerHTML = `<section class="build-modal-card" role="dialog" aria-modal="true" aria-labelledby="buildModalTitle">
+      <header><span><strong id="buildModalTitle">Build Board</strong><em data-build-open-count></em></span><button class="build-modal-close" type="button" aria-label="Close the build board">×</button></header>
+      <div class="build-open-list"></div>
+    </section>`;
+  document.body.appendChild(root);
+  buildModal.root = root; buildModal.list = root.querySelector(".build-open-list"); buildModal.count = root.querySelector("[data-build-open-count]");
+  root.querySelector(".build-modal-close").addEventListener("click", closeBuildModal);
+  root.addEventListener("click", (e) => {
+    if (e.target === root) return closeBuildModal();
+    const t = e.target.closest("[data-build-detail]"); if (!t) return;
+    const k = t.dataset.buildDetail;
+    buildModal.open.has(k) ? buildModal.open.delete(k) : buildModal.open.add(k);
+    paintBuildModal();
+    buildModal.list.querySelector(`[data-build-detail="${CSS.escape(k)}"]`)?.focus({preventScroll: true});
+  });
+}
+// A row's read-only detail: every field it carries, and the room:N ids its own text cites, which are shown, not followed.
+function buildDetail(r, owner) {
+  const cited = [...new Set([r.summary, r.home, r.trigger, r.reason].join(" ").match(/\broom:\d+\b/g) || [])];
+  const facts = [["Key", r.key], ["Owner", owner], ["Section", r.section], ["Provenance", r.provenance], ["Added", r.added_utc],
+    ["Moved", r.moved_utc], ["Home", r.home], ["Trigger", r.trigger], ["Reason", r.reason]].filter(([, v]) => v);
+  if (r.no_home_or_trigger) facts.push(["Warning", "deferred or skipped with no home and trigger"]);
+  const own = (r.events || []).filter((x) => x.id);
+  return `<dl class="build-open-detail">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}<dt>Cited in this row</dt><dd>` +
+    (cited.length ? cited.map((c) => `<span class="chip plain" data-cited>${esc(c)}</span>`).join(" ") : "none") + `</dd>` +
+    `<dt>Row events</dt><dd>` + (own.length ? own.map((x) => `<span class="chip plain" data-own title="${esc(x.op)} by ${esc(x.by || "?")}">${esc(x.op)} ${esc(x.id)}</span>`).join(" ") : "none") +
+    `</dd></dl>`;
+}
+// The whole board, one section per board.SECTIONS entry. A repaint keeps the list where the owner scrolled it.
+function paintBuildModal(s = room.state || {}) {
+  if (!buildModal.root) return;
+  const b = board.summary(s.board, room.arc || ""), top = buildModal.list.scrollTop;
+  buildModal.count.textContent = `${b.open} open`;
+  buildModal.list.innerHTML = board.SECTIONS.map(([key, title]) => {
+    const rows = b.rows.filter((r) => r.section === key);
+    return `<section class="build-open-section" data-build-section="${key}"><h3 class="build-open-head" tabindex="-1">${title} · ${rows.length}</h3>` +
+      (rows.length ? `<div class="build-open-grid">${rows.map((r) => {
+        const owner = r.owner || r._owner || "unassigned", id = r.id == null ? "" : `#${r.id}`;
+        const why = key === "deferred" ? `home: ${r.home || "?"} · trigger: ${r.trigger || "?"}` : key === "skipped" ? `why: ${r.reason || "?"}` : "";
+        const k = r.key || `${owner}#${r.id}`, shown = buildModal.open.has(k);
+        return `<article class="build-open-item"><span class="build-open-meta"><b>${esc(id)}</b><em>${esc(owner)}</em></span><strong>${esc(r.lede || "Untitled")}</strong><p>${esc(r.summary || "No summary supplied.")}</p>${why ? `<p>${esc(why)}</p>` : ""}` +
+          `<button type="button" class="quiet build-open-toggle" data-build-detail="${esc(k)}" aria-expanded="${shown}">Detail</button>${shown ? buildDetail(r, owner) : ""}</article>`;
+      }).join("")}</div>` : `<p class="build-open-none">None.</p>`) + `</section>`;
+  }).join("");
+  buildModal.list.scrollTop = top;
+}
+// Opens at `section` (a card label's data-build-section; the rest of the card means TO BUILD): that section's heading
+// scrolls to where the first one sits, inside the list only.
+function openBuildModal(section = "tobuild") {
+  ensureBuildModal(); paintBuildModal(); buildModal.root.hidden = false; document.body.classList.add("build-modal-open");
+  const list = buildModal.list, target = list.querySelector(`[data-build-section="${section}"]`) || list.firstElementChild;
+  list.scrollTop = target.offsetTop - list.firstElementChild.offsetTop;
+  requestAnimationFrame(() => target.querySelector(".build-open-head").focus({preventScroll: true}));
+}
+function closeBuildModal() {
+  if (!buildModal.root || buildModal.root.hidden) return;
+  buildModal.root.hidden = true; document.body.classList.remove("build-modal-open");
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && buildModal.root && !buildModal.root.hidden) closeBuildModal(); });
+const time24 = fmtTime;
+function signals(events) {
+  const lifecycle = new Set(["spawn", "death", "resume", "deny", "escalate", "detached"]);
+  const seen = new Set();
+  return [...events].sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || ""))).filter((e) => {
+    const text = oneLine(e.body || e.subject);
+    if (isToolNoise(e) || isChatter(e) || !text) return false;
+    if (e.from === "room" && !lifecycle.has(e.meta?.event)) return false;
+    const key = (e.from || "") + "|" + text.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
+  });
+}
+// The Signals body, drawn by the Control grid's signal card and by the Steward masthead's Signals tab (lists.mountHost): newest 100,
+// each colored by its seat's role (the owner's own orange, anyone else teal).
+function signalsBody(s = room.state || {}) {
+  const seats = new Map(dashboardRoster(s).filter((r) => r.instance).map((r) => [r.instance, r]));
+  const color = (e) => {
+    const row = seats.get(eventChair(e)), role = row?.role || row?.seat;
+    return role ? tiles.roleColor(ws, role) : e.from === "jake" ? "#f0a45f" : "#58c8d7";
+  };
+  return signalsPanel.body(signals(recentEvents).slice(0, 100).map((e) => ({color: color(e), from: e.from, time: time24(e.ts), text: oneLine(e.body || e.subject, 180)})));
+}
+lists.signalsSource(() => signalsBody());
+async function loadRecent(s) {
+  if (s.cursor == null) return;                         // no state yet: since=0 would page in the room's oldest events
+  if (recentLoading) { recentQueuedState = s; return; }
+  recentLoading = true;
+  const requestedArc = room.arc, stamp = recentStamp, held = new Set(recentEvents.map((x) => x.id));
+  try {
+    const q = requestedArc ? "arc=" + encodeURIComponent(requestedArc) + "&" : "";
+    const r = await api.get("/api/stream?" + q + "since=" + Math.max(0, (s.cursor || 0) - 2000) + "&limit=2000");
+    if (stamp !== recentStamp || requestedArc !== room.arc) return;
+    const fetched = selectedRows(r.events), got = new Set(fetched.map((x) => x.id));
+    recentEvents = [...fetched, ...recentEvents.filter((x) => !held.has(x.id) && !got.has(x.id))];   // keep what appended mid-fetch
+    paintTeam(room.state || s); if (!typingInControl()) paintControl(room.state || s);
+    lists.paintHost();
+  } catch (_) {
+    // Keep the last good signals for this arc visible through a transient read failure.
+  } finally {
+    recentLoading = false;
+    if (recentQueuedState) { const next = recentQueuedState; recentQueuedState = null; loadRecent(next); }
+  }
+}
+// The role chip of the folded Roster's card: the role table's own display name, as the expanded card's badge shows it (a role the table lacks shows its key).
+const roleChip = (r, s) => { const x = teamOrder.rolesOf(r)[0] || "?"; return roles.live(s.config, x).role || x; };
+function paintTeam(s = room.state || {}, sameSkips = false) {
+  if (!teamEl.isConnected) return;      // G94: the Steward window swaps the Roster out; paintStewardProfile paints it once on re-attach
+  const saved = readTeamOrder(), all = dashboardRoster(s), rows = teamOrder.arrange(all, saved);
+  const pins = new Set(saved.pins), keys = rows.map(teamOrder.rowKey);
+  const views = rows.map((r) => tiles.seatView(r)), busy = views.filter((v) => v.state === "busy").length;
+  const idle = views.filter((v) => v.state === "idle").length;
+  const offered = Object.keys(s.config?.permissions || {});
+  // orch#9: the repaint recreates the scroller, so the owner's place and a focused card are read first and put back after.
+  const scrolled = teamEl.querySelector(".team-scroll")?.scrollTop || 0, active = document.activeElement;
+  const focusedKey = active?.classList?.contains("team-card") && teamEl.contains(active) ? active.dataset.orderKey : null;
+  // orch#82 (owner room:543817): one card per seat, at most three across. orch#95 (owner room:564937): the model pills share
+  // the role line, and the arrows and the pin sit at the right of the Permissions line.
+  const html = '<div class="overview-head"><strong>Roster</strong><span><span class="chip plain team-count">' + rows.length + ' seats · ' + busy + ' busy · ' + idle + ' idle' + (guests.live(cardGuests).length ? ' · ' + guests.live(cardGuests).length + ' guests' : '') + '</span>' +
+    '<button class="quiet" data-team-reset>Reset order</button><button class="quiet" data-go="workroom">Workroom ↗</button></span></div>' +
+    '<div class="team-scroll"><div class="team-grid">' + (rows.map((r, i) => {
+        const role = r.role || r.seat || "OTHER", v = views[i], orderKey = keys[i], pinned = pins.has(orderKey);
+        const perms = roster.permBoxes(r, true), permNote = teamPerm.chair && teamPerm.chair === r.chair, open = perms && teamPerm.open === r.chair;
+        const granted = s.config?.chairs?.[r.chair]?.permissions || [], heldCount = offered.filter((p) => granted.includes(p)).length;
+        const held = r.handoff_override;
+        const holdMark = held ? '<span class="chip" title="Expires ' + esc(fmtDateTime(held.expires_at * 1000)) + '">Handoff held until ' + esc(held.until_turn != null ? 'turn ' + held.until_turn : held.until_pct + '% context') + '</span>' : '';
+        const permResult = permNote ? '<span class="team-perm-result ' + esc(teamPerm.tone) + '" title="' + esc(teamPerm.text) + '">' + esc(teamPerm.text) + '</span>' : '';
+        const identity = '<span class="team-name"><strong>' + esc(seatName(r)) + '</strong></span>';
+        const pin = '<button class="team-pin" data-team-pin="' + esc(orderKey) + '" aria-pressed="' + pinned + '" title="' + (pinned ? 'Unpin ' : 'Pin ') + esc(seatName(r)) + (pinned ? '' : ' to the top') + '" aria-label="' + (pinned ? 'Unpin ' : 'Pin ') + esc(seatName(r)) + '">📌</button>';
+        const group = keys.filter((k) => pins.has(k) === pinned), at = group.indexOf(orderKey);
+        const arrow = (delta, glyph, edge) => '<button class="quiet" data-team-move="' + delta + '" data-order-key="' + esc(orderKey) + '"' + (edge ? ' disabled' : '') + ' aria-label="Move ' + esc(seatName(r)) + (delta < 0 ? ' left' : ' right') + '">' + glyph + '</button>';
+        const badges = teamOrder.rolesOf(r).map((x) => '<span class="team-role" title="' + esc(x) + '">' + esc(roles.live(s.config, x).role || x) + '</span>').join("") || '<span class="team-role">' + esc(role) + '</span>';
+        return '<div class="team-row' + (pinned ? ' pinned' : '') + (open ? ' perm-open' : '') + '">' +
+          '<article class="team-card" role="button" tabindex="0" style="--role:' + esc(tiles.roleColor(ws, role)) + '" data-order-key="' + esc(orderKey) + '" data-session="' + esc(r.session_id || "") + '" data-agent-key="' + esc(seatKey(r)) + '" title="Open ' + esc(seatName(r)) + (r.seat_label && !r.display_name ? ' (' + esc(r.chair) + ')' : '') + '">' +
+          '<span class="team-seat" draggable="true"><span class="team-identity">' + identity + '<i class="work-state-dot ' + esc(String(r.state || r.status || "").toLowerCase()) + '" title="' + esc(r.state || r.status || "vacant") + '"></i>' +
+          '<span class="state-label ' + esc(v.state) + '">' + esc(v.state === "idle" ? idleText(r) : v.state) + '</span></span>' +
+          '<span class="team-tags"><span class="team-roles">' + badges + teamChip(r) + holdMark + '</span>' + roster.modelPills(r) + '</span></span>' +
+          '<span class="team-context">' + meterHtml(contextView(r), {cls: "mini-headroom", unknown: "context ?"}) + '</span>' +
+          '<span class="seat-compact"><strong>' + esc(seatName(r)) + '</strong><span class="seat-chip role" title="' + esc(role) + '">' + esc(roleChip(r, s)) + '</span><span class="seat-chip" title="' + esc(r.model ? "Launched model: " + r.model : "Launched model unknown") + '">' + esc(roster.modelLabel(r)) + '</span><span class="seat-state ' + esc(v.state) + '"><i class="work-state-dot ' + esc(String(r.state || r.status || "").toLowerCase()) + '"></i>' + esc(v.state) + '</span></span>' +
+          '<span class="team-controls">' + (perms ? '<button class="quiet team-perm-toggle" data-team-perm-open="' + esc(r.chair) + '" aria-expanded="' + !!open + '">Permissions ' + heldCount + '/' + offered.length + ' ▾</button>' +
+            '<span class="team-perms"' + (open ? '' : ' hidden') + '>' + perms + '</span>' : '') + permResult +
+          '<span class="team-arrows">' + arrow(-1, '←', at <= 0) + pin + arrow(1, '→', at >= group.length - 1) + '</span></span></article></div>';
+      }).join("") + guests.cardRows(cardGuests, cardGuestsErr, esc) || '<div class="empty">No other active windows on this arc.</div>') + '</div></div>';
+  if (sameSkips && html === teamHtml) return;
+  teamEl.innerHTML = teamHtml = html;
+  const card = focusedKey == null ? null : [...teamEl.querySelectorAll(".team-card")].find((c) => c.dataset.orderKey === focusedKey);
+  if (card) card.focus({preventScroll: true});      // never from a permission control or any other active element
+  const scroller = teamEl.querySelector(".team-scroll"); if (scroller) scroller.scrollTop = scrolled;
+}
+// Idle ages tick between roster pushes, in place, so an open popover or a focused control is never repainted away.
+setInterval(() => {
+  const byKey = new Map(dashboardRoster().map((r) => [teamOrder.rowKey(r), r]));
+  teamEl.querySelectorAll(".team-card").forEach((card) => {
+    const r = byKey.get(card.dataset.orderKey), label = card.querySelector(".state-label.idle");
+    if (r && label) label.textContent = idleText(r);
+  });
+}, 5000);
+
+// oc#105: the Full roster's one write path (roster.grantPermission); the footer shows its echo-checked result.
+teamEl.addEventListener("change", async (e) => {
+  const box = e.target.closest("input[data-seat-perm]"); if (!box) return;
+  box.disabled = true;
+  const out = await roster.grantPermission(box.dataset.seatPerm, box.dataset.perm, box.checked);
+  // owner room:78632: a recorded tick says nothing (the checked box is the proof); only warn and bad paint a line.
+  Object.assign(teamPerm, out.tone === "ok" ? {chair: null, tone: "", text: ""} : {chair: box.dataset.seatPerm, tone: out.tone, text: out.text});
+  paintTeam();
+});
+// The popover closes in place, so closing it never repaints a control out from under the click that closed it.
+function closeTeamPerms() {
+  if (!teamPerm.open) return;
+  teamPerm.open = null;
+  const row = teamEl.querySelector(".team-row.perm-open"); if (!row) return;
+  row.classList.remove("perm-open"); row.querySelector(".team-perms").hidden = true;
+  row.querySelector("[data-team-perm-open]").setAttribute("aria-expanded", "false");
+}
+document.addEventListener("click", (e) => { if (!teamEl.contains(e.target)) closeTeamPerms(); });
+teamEl.addEventListener("click", (e) => {
+  const inv = e.target.closest("button[data-invite]");
+  if (inv) { e.preventDefault(); e.stopPropagation(); copyJoinPrompt(inv.dataset.invite); return; }      // P23-110: a guest row's own button
+  const toggle = e.target.closest("[data-team-perm-open]");
+  if (!toggle && !e.target.closest(".team-perms")) closeTeamPerms();
+  if (toggle) {
+    e.preventDefault(); e.stopPropagation();
+    const was = teamPerm.open; closeTeamPerms();
+    if (was !== toggle.dataset.teamPermOpen) { teamPerm.open = toggle.dataset.teamPermOpen; paintTeam(); }
+    return;
+  }
+  if (e.target.closest("[data-team-reset]")) {
+    e.preventDefault();
+    try { localStorage.removeItem(teamOrderKey(room.arc)); } catch (_) { /* Browser storage can be disabled. */ }
+    paintTeam(); return;
+  }
+  const pin = e.target.closest("[data-team-pin]"), arrow = e.target.closest("[data-team-move]");
+  if (pin || arrow) {
+    e.preventDefault(); e.stopPropagation();
+    const rows = dashboardRoster(), saved = readTeamOrder();
+    saveTeamOrder(pin ? teamOrder.togglePin(rows, saved, pin.dataset.teamPin)
+      : teamOrder.step(rows, saved, arrow.dataset.orderKey, Number(arrow.dataset.teamMove)));
+    return;
+  }
+  const card = e.target.closest("[data-session]");
+  if (e.target.closest(".team-perms")) { e.stopPropagation(); return; }   // a tick is a tick, never an open
+  if (card) {
+    e.preventDefault(); e.stopPropagation();
+    const row = roster.mergeRows(room.state?.roster || []).find((r) => seatKey(r) === card.dataset.agentKey);
+    openAgentModal(row);
+  }
+});
+// Drag is the arrows' move with a farther target: within the seat's group only (team-order.mjs dropOn). Only the seat
+// block drags, so the context figure stays selectable text (test_copy_anywhere).
+const sameGroup = (card) => {
+  const pins = readTeamOrder().pins;
+  return !!card && card.dataset.orderKey !== teamDrag && pins.includes(card.dataset.orderKey) === pins.includes(teamDrag);
+};
+teamEl.addEventListener("dragstart", (e) => {
+  const from = e.target instanceof Element ? e.target : e.target.parentElement;     // a text selection drags from a Text node
+  const card = from?.closest(".team-card");
+  if (!card || from.closest("button, input, label")) { e.preventDefault(); return; }
+  teamDrag = card.dataset.orderKey;
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/plain", teamDrag);
+});
+teamEl.addEventListener("dragover", (e) => {
+  if (teamDrag && sameGroup(e.target.closest(".team-card"))) { e.preventDefault(); e.dataTransfer.dropEffect = "move"; }
+});
+teamEl.addEventListener("drop", (e) => {
+  const card = e.target.closest(".team-card");
+  if (!teamDrag || !card) return;
+  e.preventDefault();
+  const key = teamDrag; teamDrag = null;
+  saveTeamOrder(teamOrder.dropOn(dashboardRoster(), readTeamOrder(), key, card.dataset.orderKey));
+});
+teamEl.addEventListener("dragend", () => { teamDrag = null; });
+teamEl.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && teamPerm.open) { e.preventDefault(); closeTeamPerms(); return; }
+  if (e.target.closest(".team-perms, .team-arrows, .team-perm-toggle")) return;   // A control is never an open-card key.
+  const card = e.target.closest("[data-agent-key]");
+  if (card && ["Enter", " "].includes(e.key)) {
+    e.preventDefault(); e.stopPropagation();
+    const row = roster.mergeRows(room.state?.roster || []).find((r) => seatKey(r) === card.dataset.agentKey);
+    openAgentModal(row);
+  }
+});
+function paintControl(s = room.state || {}, sameSkips = false) {
+  if (!controlEl.isConnected) { paintMasthead(s); return; }   // G94: likewise the Control grid, painted once on re-attach; the Steward window shows its masthead in this pane
+  const sizes = cardSize.load(store, room.arc), A = (id) => cardSize.attrs(sizes, id), G = cardSize.GRIP;     // P22-20
+  const testRows = selectedRows(s.tests), red = testRows.filter((r) => !(r.ok === true && !r.error)).length;
+  const testScope = room.arc && testRows.length && testRows.every((r) => !r.arc) ? "global suites" : "suites";
+  const arcRow = (s.arcs || []).find((a) => a.arc === room.arc);
+  quickBroadcast.target = arcRow?.supersede_target || null;
+  if (!quickBroadcast.target) quickBroadcast.supersedes = false;
+  const testSectionNames = [...new Set(testRows.map((r) => r.section || "other"))];
+  // P39: the folded Test Board card's counts: each section's total, with the failing ones marked apart (never "passed" from a total).
+  const testCompact = '<span class="cc-compact">' + (testSectionNames.map((section) => {
+    const rows = testRows.filter((r) => (r.section || "other") === section), bad = rows.filter((r) => !(r.ok === true && !r.error)).length;
+    return '<span class="cc-pair' + (bad ? ' attention' : '') + '" title="' + esc(section) + ': ' + (bad ? bad + ' of ' + rows.length + ' need attention' : rows.length + ' green') + '"><strong>' + rows.length + '</strong> ' + esc(section) + (bad ? ' · ' + bad + ' red' : '') + '</span>';
+  }).join("") || '<span>waiting</span>') + '</span>';
+  const testSections = testSectionNames.map((section) => {
+    const rows = testRows.filter((r) => (r.section || "other") === section);
+    return '<span class="preview-column"><span class="preview-total"><strong>' + rows.length + '</strong><em>' + esc(section) + '</em></span><span class="preview-lights">' + rows.map((r) => '<i class="health-light ' + (r.ok === true && !r.error ? "ok" : "bad") + '" title="' + esc(r.label || r.suite || "?") + '"></i>').join("") + '</span></span>';
+  }).join("");
+  // cxe5 oc#152: the top-level review feed belongs to the room arc; other arcs use their own projection.
+  const selectedReviews = !room.arc || room.arc === s.room_arc
+    ? s.reviews : s.reviews_by_arc?.[room.arc] ?? null;
+  const reviewsKnown = selectedReviews && typeof selectedReviews === "object";
+  const reviewDue = reviewsKnown ? selectedRows(selectedReviews.due) : [];
+  const reviewDone = reviewsKnown ? selectedRows(selectedReviews.completed) : [];
+  const reviewFile = (r) => r.file || String(r.path || "").split(/[\\/]/).pop() || "Untitled";
+  const reviewMore = (rows) => rows.length > 3 ? '<span class="review-more" title="' + (rows.length - 3) + ' additional reviews">+' + (rows.length - 3) + '</span>' : '';
+  // Who owes the review: the named reviewer, else the requester (an unnamed review is anyone's, so it reads "from <seat>").
+  const reviewOwes = (r) => r.reviewer || "from " + (r.seat || r.instance || "?");
+  const dueRows = reviewDue.slice(0, 3).map((r) => '<span class="review-chip due" title="' + esc(r.path || reviewFile(r)) + ' · ' + esc(reviewOwes(r)) + '"><strong>' + esc(reviewFile(r)) + '</strong><em>' + esc(reviewOwes(r)) + '</em></span>').join("") + reviewMore(reviewDue);
+  const doneRows = reviewDone.slice(0, 3).map((r) => '<span class="review-chip done" title="' + esc(r.path || reviewFile(r)) + '"><strong>' + esc(reviewFile(r)) + '</strong></span>').join("") + reviewMore(reviewDone);
+  // oc#72: where the card reads from and when it last moved, so a quiet room reads as quiet, never as stale.
+  const reviewScope = room.arc && [...reviewDue, ...reviewDone].some((r) => !r.arc) ? "global · " : "";
+  const reviewSource = reviewsKnown && selectedReviews.source
+    ? '<span class="review-source">' + reviewScope + esc(selectedReviews.source) + ' · ' + (selectedReviews.last_activity ? 'last ' + esc(time24(selectedReviews.last_activity)) : 'no reviews yet') + '</span>'
+    : '';
+  const reviewBody = reviewsKnown
+    ? '<div class="review-lanes"><section class="review-lane due"><b><i></i>To review</b><div class="review-files">' + (dueRows || '<span class="review-empty">Nothing waiting</span>') + '</div></section><section class="review-lane done"><b><i></i>Cleared recently</b><div class="review-files">' + (doneRows || '<span class="review-empty">No recent clears</span>') + '</div></section></div>' + reviewSource
+    : '<div class="review-feed-wait"><i></i><span><strong>Review feed unavailable</strong><em>Due files and recent clears will appear here.</em></span></div>';
+  const html = '<div class="overview-head"><strong>Control</strong><button type="button" data-resize-reset title="Put every card back to its default size">Reset sizes</button></div><div class="control-grid">' +
+    pushCard(A, G) +
+    '<section class="summary-card reviews-summary"' + A("reviews") + '><span class="summary-kicker">Reviews</span><span class="cc-compact"><strong>' + (reviewsKnown ? reviewDue.length : '—') + '</strong> ' + (reviewsKnown ? 'due' : 'unavailable') + '</span><div class="reviews-instrument"><span class="review-due-total ' + (reviewsKnown && reviewDue.length ? 'attention' : '') + '"><strong>' + (reviewsKnown ? reviewDue.length : '—') + '</strong><em>Due</em></span>' + reviewBody + '</div>' + G + '</section>' +
+    '<div class="summary-card tests-summary preview-summary" role="button" tabindex="0" data-go="tests"' + A("tests") + '><span class="summary-kicker">Test board</span>' + testCompact + '<span class="preview-status">' + testRows.length + ' ' + testScope + ' · ' + (red ? red + " need attention" : testRows.length ? "all green" : "waiting for results") + '</span><span class="category-preview test-preview">' + (testSections || '<span class="empty-mini">No results</span>') + '</span><em>Inspect tests →</em>' + G + '</div>' +
+    directives.card("orders", A("orders"), G) + directives.card("goals", A("goals"), G) +
+    '<section class="summary-card signal-summary"' + A("signal") + '><span class="summary-kicker">' + lists.tabs() + '</span><span class="cc-compact cc-labels" aria-label="Signals, Lists, Commands, Progress">' + ["Signals", "Lists", "Commands", "Progress"].map((l) => '<span' + (l.toLowerCase() === lists.tab() ? ' class="cc-on"' : '') + '>' + l + '</span>').join("") + '</span>' + (lists.tab() !== "signals" ? lists.body() : signalsBody(s)) + G + '</section>' +
+    '</div>';
+  if (sameSkips && html === controlHtml) { armPushTick(); return; }
+  keepScroll(controlEl, () => { controlEl.innerHTML = controlHtml = html; pushBodyHtml = ""; fitControl(); });      // a new node has an empty push body: the fill below writes it
+  armPushTick();
+}
+// The signal card (last in the grid) takes the rows left under it unless the owner stored a size; re-run when the window moves the grid.
+function fitControl() {
+  const grid = controlEl.querySelector(".control-grid");
+  cardSize.fit(grid, grid?.querySelector(".signal-summary"), !!cardSize.load(store, room.arc)["signal"]);
+  if (grid) progress.fitRings(grid);
+}
+new ResizeObserver(fitControl).observe(controlEl);
+
+controlEl.addEventListener("input", (e) => {
+  if (lists.onInput(e) || directives.onInput(e)) return;
+  if (e.target.matches("[data-quick-body]")) quickBroadcast.body = e.target.value;
+  const send = controlEl.querySelector("[data-quick-send]"); if (send) send.disabled = quickBroadcast.sending || !quickBroadcast.body.trim();
+});
+controlEl.addEventListener("change", (e) => {
+  if (lists.onChange(e)) return;
+  if (e.target.matches("[data-quick-priority]")) quickBroadcast.priority = e.target.checked;
+  if (e.target.matches("[data-quick-supersedes]")) quickBroadcast.supersedes = e.target.checked;
+});
+// Focus moving within the card (the box to Send, or to a flag) doesn't repaint it: a repaint between mousedown and mouseup
+// replaces the button under the pointer and the click is lost (owner room:153883).
+controlEl.addEventListener("focusout", (e) => { if (!controlEl.contains(e.relatedTarget)) setTimeout(() => { if (!typingInControl()) paintControl(); }, 0); });
+controlEl.addEventListener("click", (e) => {
+  if (lists.onClick(e) || directives.onClick(e)) return;
+  if (e.target.matches("[data-quick-send]")) sendQuickBroadcast();
+});
+// P22-20: a card's grip resizes it. controlPressed (above) holds paintControl off from pointerdown to pointerup, so a drag is never
+// repainted away; the size is stored on pointerup only, and a pointercancel reverts the card and stores nothing.
+controlEl.addEventListener("click", (e) => {
+  if (e.target.closest("[data-resize]")) return e.stopPropagation();       // a grip press must not open the card's panel
+  if (!e.target.closest("[data-resize-reset]")) return;
+  cardSize.save(store, room.arc, {}); paintControl();
+}, true);
+controlEl.addEventListener("dblclick", (e) => {
+  const grip = e.target.closest("[data-resize]"); if (!grip) return;
+  const all = cardSize.load(store, room.arc); delete all[grip.parentElement.dataset.card];
+  cardSize.save(store, room.arc, all); paintControl();
+});
+controlEl.addEventListener("pointerdown", (e) => {
+  const grip = e.target.closest("[data-resize]"); if (!grip || e.button) return;
+  e.preventDefault(); grip.setPointerCapture(e.pointerId);
+  const card = grip.parentElement, grid = card.parentElement, read = (name) => parseInt(getComputedStyle(card).getPropertyValue(name), 10);
+  const rows = Math.round((card.getBoundingClientRect().height + cardSize.GAP) / (2 * cardSize.GAP));   // the span on screen, which a fitted card holds below its --rs
+  const was = card.getAttribute("style"), start = {c: read("--cs"), r: rows}, to = (m) => cardSize.dragged(start, m.clientX - e.clientX, m.clientY - e.clientY, grid.clientWidth);
+  const set = (v) => { card.style.removeProperty("--fit"); card.style.setProperty("--cs", v.c); card.style.setProperty("--rs", v.r); };
+  const move = (m) => { set(to(m)); progress.fitRings(card); };
+  const end = (m) => {
+    for (const [type, fn] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) grip.removeEventListener(type, fn);
+    if (m.type === "pointerup") { const all = cardSize.load(store, room.arc); all[card.dataset.card] = to(m); cardSize.save(store, room.arc, all); }
+    else { was === null ? card.removeAttribute("style") : card.setAttribute("style", was); controlPressed = false; fitControl(); }   // the card's own inline style back, so an unstored card refits to any later window
+  };
+  for (const [type, fn] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) grip.addEventListener(type, fn);
+});
+lists.init(() => paintControl());
+directives.init(() => { if (!typingInControl()) paintControl(); });
+controlEl.addEventListener("keydown", (e) => { if (directives.onKeydown(e)) return; if (e.target.matches("[data-quick-body]") && e.key === "Enter") { e.preventDefault(); sendQuickBroadcast(); } });
+room.on("board", () => {
+  paintBuildTelemetry();
+  if (!typingInControl()) paintControl();
+  if (buildModal.root && !buildModal.root.hidden) paintBuildModal();
+});
+
+async function sendQuickBroadcast() {
+  if (quickBroadcast.sending || !quickBroadcast.body.trim()) return;
+  quickBroadcast.sending = true; quickBroadcast.result = "Sending…"; quickBroadcast.bad = false; paintControl();
+  const payload = {arc: room.arc, target: "all", kind: quickBroadcast.priority ? "priority" : "report", body: quickBroadcast.body};
+  if (quickBroadcast.supersedes && quickBroadcast.target) payload.supersedes = true;
+  let viewState = room.state || {}, sent = false;
+  try {
+    const r = await api.post("/api/broadcast", payload); sent = true;
+    // Sent is sent: the box is cleared before anything else can fail, so one Enter never sends it twice.
+    quickBroadcast.body = ""; quickBroadcast.priority = false; quickBroadcast.supersedes = false;
+    if (payload.supersedes && !r.supersedes) throw new Error("message sent, but the supersede was not recorded");
+    quickBroadcast.result = r.room ? `Sent as ${r.room} #${r.seq}` : `Sent ${r.filename}${r.supersedes ? " · retired " + r.supersedes : ""}`;
+  } catch (e) { quickBroadcast.result = e.message; quickBroadcast.bad = true; }
+  try {
+    if (sent) {
+      const fresh = await api.get("/api/state"); viewState = fresh;
+      const row = (fresh.arcs || []).find((a) => a.arc === room.arc); quickBroadcast.target = row?.supersede_target || null;
+    }
+  } catch (e) { quickBroadcast.result += ` · state not refreshed: ${e.message}`; }   // the send's own colour stands
+  finally { quickBroadcast.sending = false; paintControl(viewState); }
+}
+
+// The Steward window's workspace is its own (stewKey): a split for Active Rooms, the centre and the masthead. True when the dashboard was rebuilt.
+function switchWorkspace() {
+  const steward = inStewardWindow(), base = workspaceKey(room.arc), k = steward ? stewKey(base) : base; if (k === wsKey) return false;
+  wsKey = k; ws = steward ? loadStewWorkspace(base) : loadWorkspace(k); applyScale(); buildDashboard();
+  center.info.rebind(); leftInfo.paint();
+  return true;
+}
+room.on("arc", () => { switchWorkspace(); paintSelectedArc(); });
+document.getElementById("resetLayout").addEventListener("click", () => {
+  try { localStorage.removeItem("tsar." + wsKey); } catch (_) {}
+  location.reload();
+});
+
+const layoutSel = document.getElementById("layoutSel"), layoutResult = document.getElementById("layoutResult");
+async function fillLayouts(pick) {
+  try {
+    const {layouts} = await api.get("/api/layouts");
+    setOptions(layoutSel, layouts.length ? layouts.map((n) => ({value: n, label: n})) : [{value: "", label: "(none saved)"}], pick || layoutSel.value);
+  } catch (_) { document.getElementById("layouts").hidden = true; }
+}
+document.getElementById("layoutSave").addEventListener("click", async () => {
+  const name = prompt("Save the room's windows as:", layoutSel.value || "build day"); if (!name) return;
+  try { const lay = await api.post("/api/layout/save", {name}); layoutResult.textContent = "saved " + lay.name + ": " + lay.windows.length + " WT, " + lay.cockpit.length + " cockpit"; fillLayouts(lay.name); }
+  catch (e) { layoutResult.textContent = "NOT SAVED: " + e.message; }
+});
+document.getElementById("layoutRestore").addEventListener("click", async () => {
+  if (!layoutSel.value) return; layoutResult.textContent = "restoring…";
+  try { const r = await api.post("/api/layout/restore", {name: layoutSel.value}); layoutResult.textContent = "placed " + r.placed.length + " windows" + (r.failed.length ? ", " + r.failed.length + " failed" : ""); }
+  catch (e) { layoutResult.textContent = "NOT RESTORED: " + e.message; }
+});
+fillLayouts();
+
+const arcSel = document.getElementById("arc"), conn = document.getElementById("conn"), bootEl = document.getElementById("boot");
+const showHiddenRooms = document.getElementById("showHiddenRooms");
+const projectNameEl = document.getElementById("projectName"), arcThemeEl = document.getElementById("arcTheme");
+const usageEl = document.getElementById("usage"), banner = document.getElementById("banner");
+let identitySaving = false;
+let registeredRooms = [], switchingRoom = false;
+showHiddenRooms.checked = store.get("rooms.showHidden", false);
+function paintRoomPicker() {                 // active rooms only (P21-67 C): a stopped room is started on the Steward's Projects page
+  const rows = activeRooms.pickerRooms(registeredRooms, currentRoomId, showHiddenRooms.checked);
+  arcSel.hidden = !rows.length;                // the Steward window has no room picker (owner room:632003)
+  setOptions(arcSel, rows.map((entry) => ({value: entry.id,
+    label: entry.display_name + (entry.hidden ? " · hidden" : "")})), currentRoomId);
+}
+const stewardPalette = () => activeRooms.setWindowPalette(document.documentElement, currentRoomId);   // orch#158; room.css scopes it to dark
+room.on("rooms", (out) => {
+  registeredRooms = out.rooms; currentRoomId = out.current; stewardPalette(); paintBuildTelemetry(); paintRoomPicker(); paintStewardProfile(); paintStewardTopbar(); room.emit("steward-rooms"); resumeStewardRestart();
+});
+room.on("rooms-error", (e) => {
+  banner.textContent = "ROOMS UNREADABLE — " + e.message; banner.classList.add("show");
+});
+showHiddenRooms.addEventListener("change", () => {
+  store.set("rooms.showHidden", showHiddenRooms.checked); paintRoomPicker(); paintStewardProfile();
+});
+arcSel.addEventListener("change", () => { if (arcSel.value !== currentRoomId) openRoomWindow(arcSel.value); });
+function currentArcRow(s = room.state || {}) { return (s.arcs || []).find((a) => typeof a === "object" && a.arc === room.arc); }
+function paintArcIdentity(s = room.state || {}) {
+  const row = currentArcRow(s), enabled = !!room.arc && !!row;
+  if (document.activeElement !== projectNameEl) projectNameEl.value = row?.project_name || "";
+  projectNameEl.placeholder = enabled ? "Project Name" : "Select an arc";
+  projectNameEl.disabled = !enabled || identitySaving; arcThemeEl.disabled = !enabled || identitySaving;
+  if (document.activeElement !== arcThemeEl) {          // an open picker keeps the colour being picked
+    const color = row?.theme_color || "#6AA9FF";
+    arcThemeEl.value = color;
+    document.documentElement.style.setProperty("--arc-theme", color);
+  }
+  document.title = (row?.project_name ? row.project_name + " · " : "") + "The Situation Room";
+}
+async function saveArcIdentity(fields) {
+  if (!room.arc || identitySaving) return;
+  identitySaving = true; paintArcIdentity();
+  try {
+    const arc = room.arc, out = await api.post("/api/arc/identity", {arc, ...fields});
+    const row = ((room.state || {}).arcs || []).find((a) => typeof a === "object" && a.arc === arc);   // the arc saved, not the one now selected
+    if (row) Object.assign(row, out);
+  } catch (e) {
+    banner.textContent = "NOT SAVED — " + e.message; banner.classList.add("show");
+  } finally { identitySaving = false; paintArcIdentity(); }
+}
+projectNameEl.addEventListener("change", () => saveArcIdentity({project_name: projectNameEl.value}));
+projectNameEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); projectNameEl.blur(); } });
+arcThemeEl.addEventListener("input", () => document.documentElement.style.setProperty("--arc-theme", arcThemeEl.value));
+arcThemeEl.addEventListener("change", () => saveArcIdentity({theme_color: arcThemeEl.value.toUpperCase()}));
+let usageHtml = null;
+function paintUsage(s) {
+  const html = usage.render(s.usage, esc);      // "" when there is nothing to show: no account windows and no room tokens
+  usageEl.hidden = !html;
+  usageEl.parentElement.classList.toggle("no-usage", !html);
+  if (html === usageHtml) return;                              // G97: an unchanged gauge row never reaches keepScroll's all-descendants scroll read
+  usageHtml = html;
+  keepScroll(usageEl, () => { usageEl.innerHTML = html; });      // the gauges scroll sideways when the window is narrow
+}
+
+const vendorTag = (v) => v === "claude" ? "CC" : v === "codex" ? "CX" : String(v || "?").toUpperCase();
+const parseWhen = (value) => {
+  if (typeof value === "number") return value < 1e12 ? value * 1000 : value;
+  const raw = String(value || "").replace(/\s+ET\s+\[WH clock\].*$/, "");
+  const t = new Date(raw).getTime(); return Number.isNaN(t) ? null : t;
+};
+function agentHourTotals(s) {
+  const arcs = (s.arcs || []).filter((a) => a && (!room.arc || a.arc === room.arc));
+  const byVendor = {CC: 0, CX: 0};
+  for (const a of arcs) {
+    byVendor.CC += Number(a.agent_hours?.claude) || 0;
+    byVendor.CX += Number(a.agent_hours?.codex) || 0;
+  }
+  const now = Date.now();
+  for (const r of roster.mergeRows(s.roster || [])) {
+    if (r.origin !== "room" || !r.session_id || (room.arc && r.arc !== room.arc)
+        || ["vacant", "detached", "stopped", "retired"].includes(r.state)) continue;
+    const started = parseWhen(r.spawned_at), vendor = vendorTag(r.vendor);
+    if (started != null && vendor in byVendor) byVendor[vendor] += Math.max(0, now - started) / 3.6e6;
+  }
+  return byVendor;
+}
+function paintBuildTelemetry(s = room.state || {}) {
+  const slot = document.getElementById("buildTelemetry");
+  // The Steward window's slot is the Steward card in place of the Build Board (orch#217); every other room paints the board below.
+  const steward = inStewardWindow();
+  slot.classList.toggle("steward-card", steward);
+  slot.toggleAttribute("data-open-build", !steward);
+  for (const [name, value] of [["role", "button"], ["tabindex", "0"], ["aria-label", "Open build items"]]) { if (steward) slot.removeAttribute(name); else slot.setAttribute(name, value); }
+  if (steward) { const html = activeRooms.stewardCardsHtml(); if (slot.innerHTML !== html) slot.innerHTML = html; return; }
+  const b = board.summary(s.board, room.arc || "");
+  slot.innerHTML =
+    '<span class="telemetry-heading"><span class="telemetry-kicker">Build Board</span><strong>' + b.open + ' open</strong></span>' +
+    '<span class="build-telemetry-viz">' + [["built", "Built", b.built], ["tobuild", "Next", b.open], ["deferred", "Deferred", b.deferred]].map(([key, label, count]) => '<button type="button" class="build-telemetry-stat ' + key + '" data-build-section="' + key + '" aria-label="Open the build board at ' + label + '"><strong>' + count + '</strong><em>' + label + '</em></button>').join("") + '</span>';
+}
+// P39-5: the compact masthead's Agents chip. The chair's name already carries its [CC]/[CX] tag, so the short form keeps the tag and shortens
+// the rest from the real ids: letter + digits ("ENGI2" -> "E2"), a short segment as is ("QC_A" -> "QC"), else letter + next consonant ("REVW" -> "Rv").
+// A collision grows the colliding chips' prefixes until they differ, else they show the whole name.
+function shortAgentNames(names) {
+  const split = (n) => { const m = /^(.*?)\s*(\[[A-Za-z]{2}\])?$/.exec(String(n).trim()); return [m[1], m[2] || ""]; };
+  const stem = (base, len) => {
+    const seg = base.split("_")[0], d = /^([A-Za-z]+)(\d+)$/.exec(seg);
+    if (d) return d[1][0].toUpperCase() + d[2];
+    if (seg.length <= 2) return seg.toUpperCase();
+    const cons = (seg.slice(1).match(/[^aeiou]/i) || [seg[1]])[0].toLowerCase();
+    return len <= 2 ? seg[0].toUpperCase() + cons : seg[0].toUpperCase() + seg.slice(1, len).toLowerCase();
+  };
+  const parts = names.map(split);
+  return parts.map(([base, tag], i) => {
+    for (let len = 2; len <= base.length; len++) {
+      const mine = stem(base, len);
+      if (!parts.some(([b], j) => j !== i && stem(b, len) === mine && b !== base)) return mine + (tag ? " " + tag : "");
+    }
+    return base + (tag ? " " + tag : "");
+  });
+}
+let statsHtml = null;
+function paintStats(s) {
+  const agentHoursByVendor = agentHourTotals(s);
+  const agentHours = Object.values(agentHoursByVendor).reduce((sum, h) => sum + h, 0);
+  const active = dashboardRoster(s);
+  const spread = new Map();
+  for (const r of active) {
+    const role = r.role || r.seat || "OTHER", key = `${role}|${vendorTag(r.vendor)}`;
+    spread.set(key, (spread.get(key) || 0) + 1);
+  }
+  // display_name is the owner's free text, so the runtime tag comes from the vendor unless the name already carries one (once, never twice).
+  const agentNames = active.map((r) => { const n = r.display_name || r.seat_label || r.instance || "?", v = vendorTag(r.vendor); return /\[(CC|CX)\]/.test(n) || (v !== "CC" && v !== "CX") ? n : n + " [" + v + "]"; }), agentShorts = shortAgentNames(agentNames);
+  const agentNodes = active.map((r, i) => {
+    const role = r.role || r.seat || "OTHER", vendor = vendorTag(r.vendor), color = tiles.roleColor(ws, role), name = agentNames[i];
+    return '<i class="agent-node" aria-label="' + esc(name) + '" style="--agent-color:' + esc(color) + '" title="' + esc([name, r.seat_label ? r.chair : "", ...(r.seat_roles?.length ? r.seat_roles : [role]).map((x) => ROLE_NAMES[x] || x), vendor].filter(Boolean).join(" · ")) + '"><em class="a-full">' + esc(name) + '</em><em class="a-short" aria-hidden="true">' + esc(agentShorts[i]) + '</em></i>';
+  }).join("");
+  const openItems = selectedDeskItems(s);
+  const testRows = selectedRows(s.tests), red = testRows.filter((r) => !(r.ok === true && !r.error)).length;
+  const hours = agentHours == null ? "…" : agentHours < 100 ? agentHours.toFixed(1) : Math.round(agentHours).toString();
+  const hourEntries = Object.entries(agentHoursByVendor), hourMax = Math.max(1, ...hourEntries.map(([, h]) => h));
+  const hourBars = hourEntries.map(([vendor, h]) => '<span class="hour-row"><b>' + esc(vendor === "CC" ? "Claude" : vendor === "CX" ? "Codex" : vendor) + '</b><i><u style="width:' + Math.max(3, h / hourMax * 100) + '%"></u></i><em>' + (h < 100 ? h.toFixed(1) : Math.round(h)) + 'h</em></span>').join("");
+  const html = inStewardWindow() ? "" :      // P38-9: the Steward window has no Agents, Decision Desk or Agent Hours card in this strip
+    '<div class="telemetry-card desk-card ' + (dueCount(openItems) ? "attention" : "") + '" role="button" tabindex="0" data-go="desk" title="' + esc(dueTitle(openItems)) + '"><span class="telemetry-heading"><span class="telemetry-kicker">Decision Desk</span><strong>' + dueLabel(openItems) + ' open</strong></span><span class="desk-peek">' + esc(openItems[0]?.text || "Nothing is waiting on you.") + '</span></div>' +
+    '<div class="telemetry-card agents-card" role="button" tabindex="0" data-go="workroom"><span class="telemetry-heading"><span class="telemetry-kicker">Agents</span><strong>' + active.length + ' windows</strong></span><span class="agent-matrix">' + (agentNodes || '<span class="empty-mini">No active agents</span>') + '</span></div>' +
+    '<div class="telemetry-card hours-card" role="button" tabindex="0" data-go="roster" title="Completed generation hours plus elapsed time for chairs currently in the room"><span class="telemetry-heading"><span class="telemetry-kicker">Agent Hours</span><strong>' + hours + 'h</strong></span><span class="hour-bars">' + hourBars + '</span></div>';
+  if (html !== statsHtml) { statsHtml = html; document.getElementById("stats").innerHTML = html; }      // G97: an unchanged strip is not rebuilt (480 layout invalidations in 15 s, 69 from here)
+  document.getElementById("navAskCount").textContent = dueCount(openItems) || permRead()?.due === null ? dueLabel(openItems) : "";
+  document.getElementById("navTestCount").textContent = red || "";
+}
+
+function paintSelectedArc(s = room.state || {}) {
+  if (recentArc !== room.arc) {
+    recentArc = room.arc; recentEvents = []; ++recentStamp;
+    quickBroadcast.result = ""; quickBroadcast.bad = false;
+  }
+  document.getElementById("footerArc").textContent = room.arc || "every arc";
+  paintArcIdentity(s); paintUsage(s); paintBuildTelemetry(s);
+  paintStats(s); paintTeam(s);
+  if (!typingInControl()) paintControl(s, true);
+  leftInfo.paint(); reconcileAgentModal(s); openEmbeddedAgent(s); loadRecent(s);
+  if (buildModal.root && !buildModal.root.hidden) paintBuildModal(s);
+}
+// ---- Settings > Roles: the frozen table is read-only; unsaved limits stay in this page until Save.
+const roleCards = document.getElementById("roleCards"), roleLimits = {};
+function paintRoles(s = room.state || {}) {
+  const cfg = s.config;
+  if (!cfg) { roleCards.innerHTML = '<p class="note">The room config is not loaded yet.</p>'; return; }
+  for (const role of cfg.role_keys || []) {
+    const old = roleCards.querySelector(`[data-role="${role}"]`);
+    if (old && old.contains(document.activeElement)) continue;          // never repaint under the owner's cursor
+    const html = roles.card(role, cfg, esc, (ws.colors || {})[role], roleLimits[role]);
+    if (old) old.outerHTML = html; else roleCards.insertAdjacentHTML("beforeend", html);
+  }
+}
+function limitsRefresh(el) {          // one card's limits edit, re-checked in place: its error and Save's state
+  const role = el.dataset.role, k = Object.fromEntries([...el.querySelectorAll("[data-limit]")].map((f) => [f.dataset.limit, f.value]));
+  const live = roles.liveLimits(room.state?.config, role), bad = roles.checkLimits(k), box = el.querySelector(".role-limits");
+  roleLimits[role] = k;
+  box.querySelector(".role-err")?.remove();
+  if (bad) box.querySelector("[data-limits-save]").insertAdjacentHTML("beforebegin", `<small class="role-err">${esc(bad)}</small>`);
+  box.querySelector("[data-limits-save]").disabled = !!bad || (!!live && roles.LIMITS.every(([f]) => k[f].trim() === live[f]));
+}
+roleCards.addEventListener("input", (e) => {
+  if (e.target.closest("[data-limit]")) { limitsRefresh(e.target.closest(".role-card")); return; }
+});
+roleCards.addEventListener("click", async (e) => {
+  const el = e.target.closest(".role-card"); if (!el) return;
+  const role = el.dataset.role, cfg = room.state?.config;
+  if (e.target.closest("[data-clear-override]")) { delete ws.colors[role]; save(); paintRoles(); return; }
+  if (e.target.closest("[data-limits-save]")) {        // oc#182: live, no Desk; the card shows what the room publishes back
+    const out = el.querySelector(".role-limits-result");
+    e.target.disabled = true;
+    try {
+      const r = await api.post("/api/roles/limits", roles.limitsBody(role, roleLimits[role] || roles.liveLimits(cfg, role)));
+      delete roleLimits[role];
+      const res = roles.limitsResult(r);
+      out.className = `note role-limits-result result ${res.tone}`; out.textContent = res.text;
+    } catch (err) {
+      out.className = "note role-limits-result result warn"; out.textContent = "Not saved: " + err.message; e.target.disabled = false;
+    }
+    return;
+  }
+});
+
+// ---- Settings > Silence wake (P12-4): the inputs follow the room's state until the owner edits them; Save paints the echo.
+const silenceMin = document.getElementById("silenceMin"), silenceOn = document.getElementById("silenceOn");
+const silenceSave = document.getElementById("silenceSave"), silenceResult = document.getElementById("silenceResult");
+let silenceDirty = false;
+function paintSilence(s = room.state || {}, force = false) {
+  const v = s.silence;
+  if (v && (force || !silenceDirty)) { silenceMin.value = v.minutes; silenceOn.checked = v.enabled; silenceDirty = false; }
+  silenceResult.textContent = silence.status(v); silenceResult.className = "note" + (v?.source === "error" ? " bad" : "");
+}
+for (const el of [silenceMin, silenceOn]) el.addEventListener("input", () => { silenceDirty = true; });
+silenceSave.addEventListener("click", async () => {
+  const req = silence.request(silenceMin.value, silenceOn.checked);
+  if (!req.ok) { silenceResult.textContent = req.why; silenceResult.className = "note bad"; return; }
+  silenceSave.disabled = true;
+  try {
+    const echo = await api.post("/api/silence", req.body);
+    if (!silence.confirmed(echo, req.body)) throw new Error("the room's echo does not match what was saved; do not assume it changed");
+    if (room.state) room.state.silence = echo;
+    paintSilence(room.state, true);
+  } catch (err) { silenceResult.textContent = "Not saved: " + err.message; silenceResult.className = "note bad"; }
+  finally { silenceSave.disabled = false; }
+});
+
+// ---- Settings > Response voice (P40-1): the pick follows the room's state until the owner edits it; Save paints the echo.
+const voicePick = document.getElementById("voicePick"), voiceSave = document.getElementById("voiceSave");
+const voiceResult = document.getElementById("voiceResult");
+let voiceDirty = false, voiceNotice = "";      // voiceNotice: what the last save did to the seated OC, kept across state repaints
+function paintVoice(s = room.state || {}, force = false, extra = voiceNotice) {
+  const v = s.voice;
+  if (v && !voicePick.options.length) for (const o of v.options || []) voicePick.add(new Option(o.label, o.key));
+  if (v && (force || !voiceDirty)) { voicePick.value = v.voice; voiceDirty = false; }
+  voiceResult.textContent = [voice.status(v), extra].filter(Boolean).join(" "); voiceResult.className = "note" + (v?.source === "error" ? " bad" : "");
+}
+voicePick.addEventListener("input", () => { voiceDirty = true; voiceNotice = ""; });
+voiceSave.addEventListener("click", async () => {
+  const req = voice.request(voicePick.value, room.state?.voice?.options);
+  if (!req.ok) { voiceResult.textContent = req.why; voiceResult.className = "note bad"; return; }
+  voiceSave.disabled = true;
+  try {
+    const echo = await api.post("/api/voice", req.body);
+    if (!voice.confirmed(echo, req.body)) throw new Error("the room's echo does not match what was saved; do not assume it changed");
+    if (room.state) room.state.voice = echo;
+    voiceNotice = voice.noticeLine(echo);
+    paintVoice(room.state, true);
+  } catch (err) { voiceResult.textContent = "Not saved: " + err.message; voiceResult.className = "note bad"; }
+  finally { voiceSave.disabled = false; }
+});
+
+// ---- Room mode slider (P11-5): the room's `mode` paints it; a click counts only when the room's echo is the stored mode.
+const modeSlider = document.getElementById("modeSlider"), modeNote = document.getElementById("modeNote");
+function paintMode(s = room.state || {}) {
+  const v = s.mode;
+  for (const b of modeSlider.querySelectorAll(".mode-opt")) {
+    const on = v?.mode === b.dataset.mode;
+    b.setAttribute("aria-checked", on ? "true" : "false"); b.tabIndex = on || (!v && b.dataset.mode === "live") ? 0 : -1;
+    b.classList.toggle("on", on);
+  }
+  modeSlider.title = modePanel.status(v);
+  modeNote.textContent = v?.source === "error" ? modePanel.status(v) : "";
+}
+// P49-8: shown only when the room's review is LIMITED (no default Codex build pinned). The state field is the daemon's snapshot at start,
+// not a check of any launch, so the title says so; full review paints nothing.
+const reviewMode = document.getElementById("reviewMode");
+function paintReviewMode(s = room.state || {}) {
+  const limited = s.review_mode === "limited";
+  reviewMode.textContent = limited ? "Review: LIMITED" : "";
+  reviewMode.title = limited ? "Same-vendor review on a different underlying model, as of daemon start" : "";
+}
+async function pickMode(id) {
+  const req = modePanel.request(id);
+  if (!req.ok) return;
+  modeSlider.classList.add("busy");
+  try {
+    const echo = await api.post("/api/mode", req.body);
+    if (!modePanel.confirmed(echo, req.body)) throw new Error("the room's echo does not match; do not assume it changed");
+    if (room.state) room.state.mode = echo;
+    paintMode(room.state);
+  } catch (err) { modeNote.textContent = "Mode not changed: " + err.message; }    // stays up: no repaint on a failed POST
+  finally { modeSlider.classList.remove("busy"); }
+}
+modeSlider.addEventListener("click", (e) => { const b = e.target.closest(".mode-opt"); if (b) pickMode(b.dataset.mode); });
+modeSlider.addEventListener("keydown", (e) => {
+  const to = modePanel.focusNext(document.activeElement?.dataset?.mode, e.key);
+  if (to) { e.preventDefault(); modeSlider.querySelector(`[data-mode="${to}"]`).focus(); }
+});
+
+// ---- Settings > Guests (oc#202): the list is the room's GET /api/guests; a write counts only when its echo matches.
+const guestList = document.getElementById("guestList"), guestName = document.getElementById("guestName");
+const guestAdd = document.getElementById("guestAdd"), guestRefresh = document.getElementById("guestRefresh");
+const guestResult = document.getElementById("guestResult");
+const guestNote = (text, bad) => { guestResult.textContent = text; guestResult.className = "note" + (bad ? " bad" : ""); };
+const GUEST_LABEL = {invite: "Copy join prompt", unseat: "Unseat", reseat: "Reseat", revoke: "Revoke for good"};
+function guestRow(g) {
+  const row = document.createElement("div"), text = document.createElement("span");
+  row.className = "setting-row"; text.textContent = guests.line(g); row.append(text);
+  for (const op of guests.actions(g)) {          // P46-38: live -> join prompt, Unseat, Revoke; unseated -> Reseat, Revoke
+    const b = document.createElement("button");
+    b.className = "quiet"; b.textContent = GUEST_LABEL[op];
+    if (op === "invite") b.dataset.invite = g.name; else { b.dataset.guest = g.name; b.dataset.op = op; }
+    row.append(b);
+  }
+  return row;
+}
+async function loadGuests() {
+  try {
+    const out = await api.get("/api/guests");
+    if (!Array.isArray(out?.guests)) throw new Error("the room's answer has no guest list");
+    const empty = document.createElement("div"); empty.className = "note"; empty.textContent = "No guests yet.";
+    guestList.replaceChildren(...(out.guests.length ? out.guests.map(guestRow) : [empty]));
+  } catch (err) { guestNote("Guests unreadable: " + err.message, true); }
+}
+async function guestWrite(op, name) {
+  if (guestAdd.disabled) return;                  // a write is in flight: Enter and a second click both stop here
+  const req = guests.request(op, name);
+  if (!req.ok) { guestNote(req.why, true); return; }
+  guestAdd.disabled = true;                       // a second click while this one is in flight would race it
+  try {
+    const echo = await api.post("/api/guests", req.body);
+    if (!guests.confirmed(echo, req.body)) throw new Error("the room's echo does not match what was asked; do not assume it changed");
+    guestNote(guests.done(op, req.body.name));
+    if (op === "add") guestName.value = "";
+  } catch (err) { guestNote(`Not ${guests.failedVerb[op]}: ${err.message}`, true); }
+  finally { guestAdd.disabled = false; }
+  await loadGuests();
+}
+// P23-110: Copy join prompt, one path for the Settings row and the Roster card (guests.invite: the guard and the note are shared).
+const copyJoinPrompt = (name) => guests.invite(name, {post: (path, body) => api.post(path, body), clipboard: (t) => navigator.clipboard.writeText(t),
+                                                      changed: () => paintTeam(undefined, true)});
+async function settingsInvite(name) {
+  const r = await copyJoinPrompt(name);
+  if (r) guestNote(r.ok ? guests.joinNote(name, r.prompt, r.copied) : r.text, !r.ok);      // the Settings line keeps the prompt, as before
+  await loadGuests();
+}
+guestAdd.addEventListener("click", () => guestWrite("add", guestName.value));
+guestName.addEventListener("keydown", (e) => { if (e.key === "Enter") guestWrite("add", guestName.value); });
+guestRefresh.addEventListener("click", loadGuests);
+// Unseat and Reseat are reversible: one click. A revoke is permanent (a revoked name is never reused), so its button arms first and the second click sends it.
+guestList.addEventListener("click", (e) => {
+  const inv = e.target.closest("button[data-invite]");
+  if (inv) { settingsInvite(inv.dataset.invite); return; }
+  const b = e.target.closest("button[data-guest]"); if (!b) return;
+  if (b.dataset.op !== "revoke") { guestWrite(b.dataset.op, b.dataset.guest); return; }
+  if (b.dataset.armed) { clearTimeout(Number(b.dataset.armed)); guestWrite("revoke", b.dataset.guest); return; }
+  b.textContent = "Click again to revoke for good";
+  b.dataset.armed = String(setTimeout(() => { b.textContent = GUEST_LABEL.revoke; delete b.dataset.armed; }, 4000));
+});
+// ---- Settings > Phone (P20-1): the list and the door are the room's GET /api/remote; a write counts only when its echo matches.
+const phoneList = document.getElementById("phoneList"), phoneName = document.getElementById("phoneName"), phoneAdd = document.getElementById("phoneAdd");
+const phoneNote = (text, bad) => { const el = document.getElementById("phoneResult"); el.textContent = text; el.className = "note" + (bad ? " bad" : ""); };
+function phoneRow(d) {
+  const row = document.createElement("div"), text = document.createElement("span"), b = document.createElement("button");
+  row.className = "setting-row"; text.textContent = phone.line(d); b.className = "quiet"; b.textContent = "Revoke"; b.dataset.phone = d.name;
+  row.append(text, b); return row;
+}
+async function loadPhones() {
+  try {
+    const out = await api.get("/api/remote");
+    if (!Array.isArray(out?.devices)) throw new Error("the room's answer has no device list");
+    document.getElementById("phoneDoor").textContent = phone.door(out);
+    const empty = document.createElement("div"); empty.className = "note"; empty.textContent = "No phones yet.";
+    phoneList.replaceChildren(...(out.devices.length ? out.devices.map(phoneRow) : [empty]));
+  } catch (err) { phoneNote("Phones unreadable: " + err.message, true); }
+}
+async function phoneWrite(op, name) {
+  if (phoneAdd.disabled) return;
+  const req = phone.request(op, name);
+  if (!req.ok) { phoneNote(req.why, true); return; }
+  phoneAdd.disabled = true;
+  let shown = null;
+  try {
+    const echo = await api.post("/api/remote", req.body);
+    if (!phone.confirmed(echo, req.body)) throw new Error("the room's echo does not match what was asked; do not assume it changed");
+    shown = op === "add" ? phone.minted(req.body.name, echo.token) : `Revoked ${req.body.name}.`;
+    if (op === "add") phoneName.value = "";
+  } catch (err) { phoneNote(`Not ${{add: "added", revoke: "revoked"}[op]}: ${err.message}`, true); }
+  finally { phoneAdd.disabled = false; }
+  await loadPhones();
+  if (shown) phoneNote(shown);                    // after the reload, so the one-time token is not wiped by it
+}
+const phonePort = document.getElementById("phonePort"), phonePortSave = document.getElementById("phonePortSave"), phonePortOff = document.getElementById("phonePortOff");
+async function phonePortWrite(value) {                // the door's own setting: a save or a clear, counted only when the echo reads back equal
+  if (phonePortSave.disabled) return;
+  const req = phone.portRequest(value);
+  if (!req.ok) { phoneNote(req.why, true); return; }
+  phonePortSave.disabled = phonePortOff.disabled = true;
+  let shown = null;
+  try {
+    const echo = await api.post("/api/remote", req.body);
+    if (!phone.confirmed(echo, req.body)) throw new Error("the room's echo does not match what was asked; do not assume it changed");
+    shown = phone.portSaved(echo.port);
+    if (req.body.port === null) phonePort.value = "";
+  } catch (err) { phoneNote(`Port not ${req.body.port === null ? "cleared" : "saved"}: ${err.message}`, true); }
+  finally { phonePortSave.disabled = phonePortOff.disabled = false; }
+  await loadPhones();
+  if (shown) phoneNote(shown);
+}
+phonePortSave.addEventListener("click", () => phonePortWrite(phonePort.value));
+phonePortOff.addEventListener("click", () => phonePortWrite(null));
+phonePort.addEventListener("keydown", (e) => { if (e.key === "Enter") phonePortWrite(phonePort.value); });
+phoneAdd.addEventListener("click", () => phoneWrite("add", phoneName.value));
+phoneName.addEventListener("keydown", (e) => { if (e.key === "Enter") phoneWrite("add", phoneName.value); });
+document.getElementById("phoneRefresh").addEventListener("click", loadPhones);
+phoneList.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-phone]"); if (!b) return;
+  if (b.dataset.armed) { clearTimeout(Number(b.dataset.armed)); phoneWrite("revoke", b.dataset.phone); return; }
+  b.textContent = "Click again to revoke";
+  b.dataset.armed = String(setTimeout(() => { b.textContent = "Revoke"; delete b.dataset.armed; }, 4000));
+});
+document.addEventListener("click", (e) => { if (e.target.closest('[data-go="settings"]')) { loadGuests(); loadPhones(); } });
+// oc#223: the Roster card shows the live guests after the seats; a failed read is said in the card, never an empty list.
+async function loadCardGuests() {
+  const was = JSON.stringify([cardGuests, cardGuestsErr]);
+  try {
+    const out = await api.get("/api/guests");
+    if (!Array.isArray(out?.guests)) throw new Error("the room's answer has no guest list");
+    cardGuests = out.guests; cardGuestsErr = null;
+  } catch (err) { cardGuestsErr = err.message; }
+  if (JSON.stringify([cardGuests, cardGuestsErr]) !== was) paintTeam();      // the tick repaints only on a change: a focused control stays focused
+}
+setInterval(() => room.whenFree(loadCardGuests), 5000);
+loadCardGuests();
+if (document.body.dataset.view === "settings") loadGuests();
+
+room.on("state", (s) => {
+  teamStamp = Date.now(); paintRoles(s); paintSilence(s); paintVoice(s); paintMode(s); paintReviewMode(s);
+  switchWorkspace();
+  banner.classList.remove("show");
+  paintSelectedArc(s);
+});
+room.on("roster", () => {
+  const s = room.state || {};
+  teamStamp = Date.now(); paintStats(s); paintTeam(s); leftInfo.paint(); reconcileAgentModal(s); openEmbeddedAgent(s);
+});
+room.on("desk", () => {
+  const s = room.state || {};
+  paintStats(s); if (!typingInControl()) paintControl(s, true);
+});
+room.on("permdue", () => {          // the Desk panel's permission read changed what is due
+  const s = room.state || {};
+  paintStats(s); if (!typingInControl()) paintControl(s, true);
+});
+room.on("tests", () => {
+  const s = room.state || {};
+  paintStats(s); if (!typingInControl()) paintControl(s, true);
+});
+room.on("usage", () => paintUsage(room.state || {}));
+room.on("append", (e) => {
+  if (room.arc && e.arc && e.arc !== room.arc) return;
+  recentEvents = [...recentEvents.filter((x) => x.id !== e.id), e].slice(-2000);
+  // P23-67: appends land in bursts, and each one rewrote both cards whole. Now one repaint per frame, built from the state
+  // at that frame, with the typing guard read when it runs; Control's focusout and pointerup repaint what typing held back.
+  // An append dispatched under a selection is the copy's flush (room.emit holds every other), and it paints under it. A
+  // selection made after the append, before the frame, holds the paint like any other update (room.whenFree).
+  appendFlushed ||= selecting();
+  if (!appendFrame) appendFrame = requestAnimationFrame(() => {
+    const flushed = appendFlushed; appendFrame = 0; appendFlushed = false;
+    if (flushed || !selecting()) paintAppended(); else room.whenFree(paintAppended);
+  });
+});
+function paintAppended() { paintTeam(undefined, true); if (!typingInControl()) paintControl(undefined, true); }
+room.on("status", (st) => {
+  conn.textContent = st.fixtures ? "fixtures" : st.connected && st.hasState ? "live" : st.connected ? "loading" : "offline";
+  conn.className = "pill " + (st.connected || st.fixtures ? "ok" : "bad");
+  bootEl.textContent = st.bootId ? "boot " + shortId(st.bootId) : "";
+  if (st.error) { banner.textContent = "OFFLINE — " + st.error; banner.classList.add("show"); }
+});
+room.on("reset", (nb) => { banner.textContent = "DAEMON RESTARTED · boot " + shortId(nb) + " · refreshing"; banner.classList.add("show"); });
+room.on("error", (e) => { banner.textContent = e.message; banner.classList.add("show"); });
+const paintClock = () => { const el = document.getElementById("clock"), t = fmtTime(new Date()); if (el.textContent !== t) el.textContent = t; };
+paintClock();
+setInterval(paintClock, 1000);
+setInterval(() => { if (document.visibilityState !== "hidden" && room.state) { paintStats(room.state); paintUsage(room.state); topbar.refresh(); pushControl.refresh(); pushLog.refresh(); } }, 60000);
+const refreshTopline = () => { if (document.visibilityState !== "hidden" && room.started) room.refetchState(); };
+setInterval(refreshTopline, 60000);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState !== "hidden") refreshTopline(); });
+
+// The theme is the owner's stored choice, dark until they pick light; the system's light setting is not followed.
+document.documentElement.dataset.theme = store.get("theme", "dark");
+document.getElementById("theme").addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  store.set("theme", next);
+});
+
+applyScale();
+buildDashboard();
+showView(activeView);
+room.start();
+</script>
+</body>
+</html>

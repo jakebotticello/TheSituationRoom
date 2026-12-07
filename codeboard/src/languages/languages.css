@@ -1,0 +1,16 @@
+/* Painted with room.css's own tokens, like the shell. */
+.cb-lsp { padding: .5rem .6rem; font-size: .92em; }
+.cb-lsp header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.cb-lsp h2 { margin: 0; font-size: 1em; }
+.cb-lsp header div { min-width: 0; overflow-wrap: anywhere; }
+.cb-lsp dl { margin: .4rem 0; }
+.cb-lsp dl div { display: flex; gap: .5rem; }
+.cb-lsp dt { flex: 0 0 6rem; font-weight: 600; }
+.cb-lsp dd { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.cb-lsp div[data-state="failed"] dd { color: var(--bad); }
+.cb-lsp-row, .cb-lsp-symbol { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.cb-lsp-row { margin-bottom: .4rem; }
+.cb-lsp .cb-lsp-symbol button { width: auto; }
+.cb-lsp .cb-lsp-symbol .cb-lsp-link { flex: 1 1 10rem; }
+.cb-lsp-link span { color: var(--muted); font-size: .88em; }
+.cb-lsp-answer pre { margin: 0 0 .4rem; padding: .5rem; max-height: 14rem; overflow: auto; background: var(--panel2); white-space: pre-wrap; }

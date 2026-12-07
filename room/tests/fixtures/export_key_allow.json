@@ -1,0 +1,36 @@
+{
+"symbol": {
+  "room/codex.py": {"_{w}": 4, "self._{w}": 1, "{W}": 9, "{W}_TOOLS": 2},
+  "room/librarian.py": {"find_{w}": 2, "spawn.find_{w}": 2},
+  "room/spawn.py": {"find_{w}": 3, "{w}": 12}
+},
+"protocol": {
+  "room/rules.py": {"mcp__{w}-canon__": 1},
+  "room/tests/test_spawn.py": {"{w}-canon": 2},
+  "room/tests/test_{w}_rule.py": {"mcp__{w}-canon__": 1, "room.tests.test_{w}_rule": 1}
+},
+"event": {
+  "room/codex.py": {"\"{w}\"": 1},
+  "room/tests/test_codex.py": {"\"{w}\"": 1}
+},
+"fixture": {
+  "room/tests/fake_codex_app_server.py": {"ELICIT_{W}": 2},
+  "room/tests/test_codex.py": {"ELICIT_{W}": 3}
+},
+"testname": {
+  "room/tests/test_agent_flag.py": {"{w}": 1},
+  "room/tests/test_canon_anchor.py": {"test_anchor_set_refusals_match_{w}_and_register_nothing": 1, "test_anchor_sets_match_{w}_and_replacing_one_is_announced_once": 1, "test_anchors_match_{w}_through_withheld_resent_changed_and_parts": 1},
+  "room/tests/test_canon_boot.py": {"test_a_part_after_no_part_one_names_its_own_sid_like_{w}": 1, "test_boot_matches_{w}_part_by_part": 1, "test_the_declaration_arguments_are_recorded_and_the_payload_opens_with_{w}s_block": 1},
+  "room/tests/test_canon_decls.py": {"test_undeclare_text_matches_{w}_but_for_its_reverse_hint": 1},
+  "room/tests/test_canon_serve.py": {"test_every_read_tool_matches_{w}_byte_for_byte": 1, "test_tool_list_matches_what_fastmcp_gave_{w}_clients": 1},
+  "room/tests/test_chrome_flag.py": {"{w}": 1},
+  "room/tests/test_codex.py": {"codex.{W}": 3, "test_a_known_{w}_read_is_judged_as_the_claude_tool_and_runs": 1, "test_a_missing_{w}_names_where_to_enable_it": 1, "{Wn}Gate": 1},
+  "room/tests/test_native_mail.py": {"{W}": 2, "{w}": 1},
+  "room/tests/test_spawn.py": {"spawn.find_{w}": 2, "{W}": 8, "{w}": 3},
+  "room/tests/test_stream.py": {"{w}": 1},
+  "room/tests/test_{w}_rule.py": {"test_the_old_{w}_canon_name_is_denied_whole_for_every_chair": 1}
+},
+"path": {
+  "room/tests/test_{w}_rule.py": {"test_{w}_rule.py": 1}
+}
+}

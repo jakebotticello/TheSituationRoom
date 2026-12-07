@@ -1,0 +1,20 @@
+# The_Repo_Standard.md §1 — verbatim in every repo
+_scratch/
+trash/
+jc-reports/
+# legacy names - keep these lines so a stray recreation stays untracked
+# (a trailing # is NOT a comment in .gitignore; it becomes part of the pattern)
+scratch/
+poop/
+
+node_modules/
+vendor/
+__pycache__/
+# the room's durable log and runtime state - never committed, never in _scratch
+state/
+.env
+.env.*
+*.log
+secrets/
+launcher/TSaR.exe
+launcher/tsar.ico

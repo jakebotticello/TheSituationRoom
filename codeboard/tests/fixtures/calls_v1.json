@@ -1,0 +1,115 @@
+{
+  "calls": [
+    {"call": "board.list", "args": {"query": "loader"}, "result": {"boards": [
+      {"id": "board-min", "title": "Notes", "targetKind": "plan", "version": 2, "updatedAt": "2026-12-04T08:00:00Z", "updatedBy": {"kind": "chair", "id": "engi1"}, "unread": true, "trashed": false, "relations": {"version": 1, "parent": "board-plan", "dependsOn": [], "children": []}}
+    ]}},
+    {"call": "board.get", "args": {"boardId": "board-min", "version": 1}, "result": {
+      "record": {"boardId": "board-min", "version": 1, "previousVersion": 0, "actor": {"kind": "human", "id": "jake"}, "at": "2026-12-04T07:55:00Z", "event": "room:10",
+        "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "m1", "kind": "markdown", "text": "Hello"}], "lenses": []}},
+      "latest": 2, "relations": {"version": 1, "dependsOn": ["board-base"], "children": []},
+      "leases": [{"boardId": "board-min", "blockId": "m1", "holder": {"kind": "human", "id": "jake"}, "expiresAt": "2026-12-04T08:00:30Z"}], "trashed": false}},
+    {"call": "board.create", "args": {"requestId": "req-1", "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "m1", "kind": "markdown", "text": "Hello"}], "lenses": []}},
+     "result": {"requestId": "req-1", "boardId": "board-min", "version": 1, "previousVersion": 0, "event": "room:10", "replayed": false, "changed": ["board-min"], "quotes": [],
+      "stored": {"boardId": "board-min", "version": 1, "previousVersion": 0, "actor": {"kind": "human", "id": "jake"}, "at": "2026-12-04T07:55:00Z", "event": "room:10",
+        "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "m1", "kind": "markdown", "text": "Hello"}], "lenses": []}}}},
+    {"call": "board.mutate", "args": {"requestId": "req-2", "boardId": "board-min", "expectedVersion": 1, "ops": [
+      {"op": "insert", "block": {"id": "peek", "kind": "code_peek", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 11, "pin": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "quote": {"first": "def load(path):", "last": "    return path.read_text()"}}}}
+    ]}, "result": {"requestId": "req-2", "boardId": "board-min", "version": 2, "previousVersion": 1, "event": "room:11", "replayed": false, "changed": ["peek"],
+      "quotes": [{"owner": "peek", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 11, "pin": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}, "pin": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "first": "def load(path):", "last": "    return path.read_text()"}],
+      "stored": {"boardId": "board-min", "version": 2, "previousVersion": 1, "actor": {"kind": "chair", "id": "engi1"}, "at": "2026-12-04T08:00:00Z", "event": "room:11",
+        "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "m1", "kind": "markdown", "text": "Hello"}, {"id": "peek", "kind": "code_peek", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 11, "pin": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}], "lenses": []}}}},
+    {"call": "board.history", "args": {"boardId": "board-min", "limit": 20}, "result": {"versions": [
+      {"version": 2, "previousVersion": 1, "actor": {"kind": "chair", "id": "engi1"}, "at": "2026-12-04T08:00:00Z", "event": "room:11", "changed": ["peek"]},
+      {"version": 1, "previousVersion": 0, "actor": {"kind": "human", "id": "jake"}, "at": "2026-12-04T07:55:00Z", "event": "room:10", "changed": ["board-min"]}
+    ]}},
+    {"call": "board.restore", "args": {"requestId": "req-3", "boardId": "board-min", "version": 1, "expectedVersion": 2},
+     "result": {"requestId": "req-3", "boardId": "board-min", "version": 3, "previousVersion": 2, "event": "room:12", "replayed": false, "changed": ["board-min"], "quotes": [],
+      "stored": {"boardId": "board-min", "version": 3, "previousVersion": 2, "actor": {"kind": "human", "id": "jake"}, "at": "2026-12-04T08:01:00Z", "event": "room:12",
+        "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "m1", "kind": "markdown", "text": "Hello"}], "lenses": []}}}},
+    {"call": "board.trash", "args": {"requestId": "req-4", "boardId": "board-min", "expectedVersion": 3},
+     "result": {"requestId": "req-4", "boardId": "board-min", "version": 3, "previousVersion": 3, "event": "room:13", "replayed": false, "changed": [], "quotes": [],
+      "stored": {"boardId": "board-min", "version": 3, "previousVersion": 2, "actor": {"kind": "human", "id": "jake"}, "at": "2026-12-04T08:01:00Z", "event": "room:12",
+        "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "m1", "kind": "markdown", "text": "Hello"}], "lenses": []}}}},
+    {"call": "board.untrash", "args": {"requestId": "req-5", "boardId": "board-min", "expectedVersion": 3},
+     "result": {"requestId": "req-5", "boardId": "board-min", "version": 3, "previousVersion": 3, "event": "room:14", "replayed": false, "changed": [], "quotes": [],
+      "stored": {"boardId": "board-min", "version": 3, "previousVersion": 2, "actor": {"kind": "human", "id": "jake"}, "at": "2026-12-04T08:01:00Z", "event": "room:12",
+        "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "m1", "kind": "markdown", "text": "Hello"}], "lenses": []}}}},
+    {"call": "board.relate", "args": {"requestId": "req-6", "boardId": "board-min", "expectedRelationsVersion": 0, "parent": null, "dependsOn": ["board-base"]},
+     "result": {"requestId": "req-6", "event": "room:15", "replayed": false, "boardId": "board-min", "relations": {"version": 1, "dependsOn": ["board-base"], "children": []}}},
+    {"call": "lease.acquire", "args": {"boardId": "board-min", "blockId": "m1"}, "result": {"lease": {"boardId": "board-min", "blockId": "m1", "holder": {"kind": "human", "id": "jake"}, "expiresAt": "2026-12-04T08:00:30Z"}}},
+    {"call": "lease.release", "args": {"boardId": "board-min", "blockId": "m1"}, "result": {"released": true}},
+    {"call": "viewed.get", "args": {"boardId": "board-min", "version": 3, "comparison": {"base": {"repo": "demo", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}},
+     "result": {"marks": [{"path": "src/loader.py", "hunk": "h1"}]}},
+    {"call": "viewed.set", "args": {"requestId": "req-7", "boardId": "board-min", "version": 3, "comparison": {"base": {"repo": "demo", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}, "marks": [{"path": "src/store.py"}], "viewed": true},
+     "result": {"requestId": "req-7", "event": "room:16", "replayed": false, "marks": [{"path": "src/loader.py", "hunk": "h1"}, {"path": "src/store.py"}]}},
+    {"call": "asset.put", "args": {"requestId": "req-8", "name": "dot.png", "mediaType": "image/png", "base64": "iVBORw0KGgo="},
+     "result": {"requestId": "req-8", "event": "room:17", "replayed": false, "asset": {"id": "asset1", "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "size": 8, "mediaType": "image/png", "name": "dot.png"}}},
+    {"call": "asset.get", "args": {"assetId": "asset1"}, "result": {"asset": {"id": "asset1", "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "size": 8, "mediaType": "image/png", "name": "dot.png"}, "base64": "iVBORw0KGgo="}},
+    {"call": "target.resolve", "args": {"requestId": "req-9", "request": {"kind": "snapshot", "includeUntracked": ["src/new.py"]}, "boardId": "board-min", "version": 3},
+     "result": {"target": {"kind": "snapshot", "snapshot": "snap1"}, "pins": {"base": {"repo": "demo", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "head": {"repo": "demo", "snapshot": "snap1"}},
+      "report": [{"owner": "peek", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 11}, "status": "moved", "suggested": {"path": "src/loader.py", "side": "head", "startLine": 14, "endLine": 15}}], "notes": []}},
+    {"call": "source.tree", "args": {"rev": {"repo": "demo", "snapshot": "snap1"}, "path": "src"},
+     "result": {"rev": {"repo": "demo", "snapshot": "snap1"}, "entries": [{"path": "src/loader.py", "type": "file", "size": 120}, {"path": "src/blocks", "type": "dir"}], "truncated": false}},
+    {"call": "source.read", "args": {"rev": {"repo": "demo", "snapshot": "snap1"}, "path": "src/loader.py", "startLine": 10, "endLine": 11},
+     "result": {"rev": {"repo": "demo", "snapshot": "snap1"}, "path": "src/loader.py", "status": "ok", "startLine": 10, "endLine": 11, "totalLines": 40, "language": "python", "text": "def load(path):\n    return path.read_text()\n"}},
+    {"call": "source.search", "args": {"rev": {"repo": "demo", "snapshot": "snap1"}, "query": "def load", "limit": 50},
+     "result": {"rev": {"repo": "demo", "snapshot": "snap1"}, "matches": [{"path": "src/loader.py", "line": 10, "text": "def load(path):"}], "truncated": false}},
+    {"call": "compare.raw", "args": {"base": {"repo": "demo", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+     "result": {"base": {"repo": "demo", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "files": [
+       {"path": "src/loader.py", "status": "modified", "binary": false, "tooLarge": false, "hunks": [{"id": "h1", "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 2, "lines": ["-def read_all():", "+def load(path):", "+    return path.read_text()"]}]},
+       {"path": "assets/dot.png", "oldPath": "dot.png", "status": "renamed", "binary": true, "tooLarge": false, "hunks": []}
+     ], "truncated": false}},
+    {"call": "compare.structural", "args": {"base": {"repo": "demo", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "paths": ["src/loader.py", "src/odd.zz"]},
+     "result": {"base": {"repo": "demo", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "files": [
+       {"path": "src/loader.py", "language": "python", "mode": "structural", "hunks": ["h1"], "units": [{"id": "u-load", "kind": "function", "name": "load", "change": "added", "hunks": ["h1"], "head": {"path": "src/loader.py", "side": "head", "startLine": 1, "endLine": 2}, "summary": {"label": "pseudocode", "text": "read the file"}, "calls": ["read_text"]}]},
+       {"path": "src/odd.zz", "mode": "raw", "reason": "unsupported language", "hunks": ["h2"], "units": []}
+     ], "groups": [{"id": "g1", "label": "Loading", "unitIds": ["u-load"]}], "truncated": false}},
+    {"call": "map.overview", "args": {}, "result": {"document": {"schema": 1, "id": "board-overview", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Overview", "target": {"kind": "plan"}, "pins": {"head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+      "blocks": [{"id": "map", "kind": "software_map", "elements": [{"id": "src", "label": "src", "level": "component", "provenance": "discovered", "coverage": "partial", "refs": [{"path": "src/loader.py", "side": "head", "startLine": 1, "endLine": 1}]}], "relations": []}], "lenses": []},
+      "coverage": {"status": "partial", "notes": ["JSON files were listed, not parsed"]}}},
+    {"call": "lsp.status", "args": {"rev": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+     "result": {"servers": [{"language": "python", "state": "ready", "mismatch": "the server reads the current checkout"}, {"language": "typescript", "state": "unavailable", "detail": "not installed"}]}},
+    {"call": "lsp.query", "args": {"rev": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, "path": "src/loader.py", "query": "definition", "line": 1, "column": 5},
+     "result": {"status": "ok", "locations": [{"path": "src/loader.py", "startLine": 1, "startColumn": 5, "endLine": 1, "endColumn": 9}], "symbols": []}},
+    {"call": "activity.focus", "args": {"boardId": "board-min", "surface": "board", "blockId": "m1"},
+     "result": {"activity": {"boardId": "board-min", "actor": {"kind": "chair", "id": "engi1"}, "surface": "board", "blockId": "m1", "at": "2026-12-04T08:00:00Z", "expiresAt": "2026-12-04T08:01:00Z"}}},
+    {"call": "activity.list", "args": {"boardId": "board-min"}, "result": {"activities": [], "edits": [{"blockId": "peek", "actor": {"kind": "chair", "id": "engi1"}, "version": 2, "at": "2026-12-04T08:00:00Z"}]}},
+    {"call": "ask.send", "args": {"requestId": "req-10", "boardId": "board-min", "version": 2, "to": "orch", "text": "Why one read?", "context": {"blockId": "peek", "ref": {"path": "src/loader.py", "side": "head", "startLine": 10, "endLine": 11, "pin": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}},
+     "result": {"requestId": "req-10", "event": "room:18", "replayed": false, "destination": "orch", "discussion": {"id": "disc1", "boardId": "board-min", "version": 2, "context": {"blockId": "peek"}, "to": "orch", "event": "room:18", "text": "Why one read?", "at": "2026-12-04T08:02:00Z", "replies": []}}},
+    {"call": "ask.list", "args": {"boardId": "board-min"}, "result": {"discussions": [{"id": "disc1", "boardId": "board-min", "version": 2, "context": {"blockId": "peek"}, "to": "orch", "event": "room:18", "text": "Why one read?", "at": "2026-12-04T08:02:00Z", "replies": [{"event": "room:19", "from": "orch", "text": "The file is small.", "at": "2026-12-04T08:03:00Z"}]}]}},
+    {"call": "transfer.export", "args": {"boardId": "board-min", "version": 3}, "result": {"package": {"name": "notes.codeboard.zip", "mediaType": "application/zip", "base64": "UEsFBg=="}, "missing": []}},
+    {"call": "transfer.import", "args": {"requestId": "req-11", "base64": "UEsFBg=="},
+     "result": {"missing": ["asset asset9"], "receipt": {"requestId": "req-11", "boardId": "board-min", "version": 1, "previousVersion": 0, "event": "room:20", "replayed": false, "changed": ["board-min"], "quotes": [],
+      "stored": {"boardId": "board-min", "version": 1, "previousVersion": 0, "actor": {"kind": "human", "id": "jake"}, "at": "2026-12-04T08:04:00Z", "event": "room:20",
+        "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "m1", "kind": "markdown", "text": "Hello"}], "lenses": []}}}}},
+    {"call": "share.publish", "args": {"requestId": "req-12", "boardId": "board-min", "version": 3}, "result": {"requestId": "req-12", "event": "room:21", "replayed": false, "share": {"id": "share1", "boardId": "board-min", "version": 3, "at": "2026-12-04T08:05:00Z", "revoked": false}}},
+    {"call": "share.list", "args": {"boardId": "board-min"}, "result": {"shares": [{"id": "share1", "boardId": "board-min", "version": 3, "at": "2026-12-04T08:05:00Z", "revoked": false}]}},
+    {"call": "share.revoke", "args": {"requestId": "req-13", "shareId": "share1"}, "result": {"requestId": "req-13", "event": "room:22", "replayed": false, "share": {"id": "share1", "boardId": "board-min", "version": 3, "at": "2026-12-04T08:05:00Z", "revoked": true}}}
+  ],
+  "refused": [
+    {"call": "board.delete", "args": {}, "problems": null, "detail": "unknown call 'board.delete'"},
+    {"call": "board.get", "args": {"boardId": "board-min", "latest": true}, "problems": ["args: unknown field 'latest'"]},
+    {"call": "board.mutate", "args": {"requestId": "req-2", "boardId": "board-min", "ops": []}, "problems": ["args: missing field 'expectedVersion'"]},
+    {"call": "source.read", "args": {"rev": {"repo": "demo", "snapshot": "snap1"}, "path": "C:/Windows/win.ini"}, "problems": ["args.path: not a project-relative path"]},
+    {"call": "source.read", "args": {"rev": {"repo": "demo"}, "path": "src/loader.py"}, "problems": ["args.rev: needs exactly one of commit|snapshot"]},
+    {"call": "board.create", "args": {"requestId": "req-1", "document": {"schema": 1, "id": "board-min", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Notes", "target": {"kind": "plan"}, "pins": {}, "blocks": [{"id": "peek", "kind": "code_peek", "ref": {"path": "src/loader.py", "side": "head", "startLine": 1, "endLine": 2}}], "lenses": []}}, "problems": ["args.document.blocks[0].ref: no pin for side 'head'"]}
+  ],
+  "twoWriters": {
+    "note": "Both read the relations at version 0. The store applies the first and refuses the second.",
+    "first": {"requestId": "req-6", "boardId": "board-min", "expectedRelationsVersion": 0, "parent": null, "dependsOn": ["board-base"]},
+    "firstRelations": {"version": 1, "dependsOn": ["board-base"], "children": []},
+    "second": {"requestId": "req-14", "boardId": "board-min", "expectedRelationsVersion": 0, "parent": "board-plan", "dependsOn": []},
+    "secondError": {"error": "conflict", "detail": "relations of 'board-min' are at version 1", "currentVersion": 1}
+  },
+  "headOnly": {
+    "request": {"kind": "commits", "head": "loader"},
+    "result": {"target": {"kind": "commits", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "headRef": "loader"}, "pins": {"head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}, "report": [], "notes": []},
+    "document": {"schema": 1, "id": "board-head", "project": {"arc": "HARNESS_demo", "repo": "demo"}, "title": "Read the loader", "target": {"kind": "commits", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "headRef": "loader"}, "pins": {"head": {"repo": "demo", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+      "blocks": [{"id": "peek", "kind": "code_peek", "ref": {"path": "src/loader.py", "side": "head", "startLine": 1, "endLine": 2}}], "lenses": []}
+  },
+  "errors": [
+    {"error": "conflict", "detail": "board 'board-min' is at version 3", "currentVersion": 3},
+    {"error": "leased", "detail": "block 'm1' is being edited", "holder": {"kind": "human", "id": "jake"}},
+    {"error": "unavailable", "detail": "no remote provider is configured for pull requests"}
+  ]
+}

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TSaR switchboard · Projects</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/switchboard.css">
+</head>
+<body>
+<header><h1>Switchboard · Projects</h1></header>
+<main>
+  <div id="page-error" class="msg warn" role="alert"></div>
+  <section class="card" id="preview-card" hidden>
+    <h2>Set up TSaR</h2>
+    <div id="preview-body" aria-live="polite"></div>
+  </section>
+  <section class="card">
+    <table><thead><tr><th>Room</th><th>Status</th><th>Name and canon foundation</th><th>Actions</th></tr></thead><tbody id="rows"></tbody></table>
+  </section>
+  <section class="card">
+    <h2>Create a room</h2>
+    <form id="create-form">
+      <fieldset class="grp"><legend>Project type</legend>
+        <div class="modes" role="radiogroup" aria-label="Project type">
+          <label class="mode"><input type="radio" name="repo_mode" value="new"> New Repo</label>
+          <label class="mode"><input type="radio" name="repo_mode" value="existing" checked> Existing Repo</label>
+        </div>
+        <p class="dim" id="mode-note">Existing Repo: the folder is your local Git project root; the room uses it and creates the private GitHub remote.</p>
+      </fieldset>
+      <fieldset class="grp"><legend>Room and folder</legend>
+        <div class="fields">
+          <label class="field"><span>Display name</span><input name="display_name" required></label>
+          <label class="field"><span id="folder-label">Project folder (absolute path of the Git root)</span><input name="project_dir" required></label>
+          <label class="field" id="canon-field"><span>Canon foundation (optional)</span><input name="canon_foundation"></label>
+          <label class="field"><span>Arc (optional)</span><input name="arc"></label>
+        </div>
+      </fieldset>
+      <fieldset class="grp"><legend>GitHub and identity</legend>
+        <p class="dim">Fill these in to create the remote GitHub repo. On an existing repo the repo name, Git name and Git email can be left blank; they are read from the folder's own origin and Git settings when available, and Create names any it cannot read.</p>
+        <div class="fields">
+          <label class="field"><span>Select GitHub SSH key for the repo</span><select name="account" id="account-pick" required><option value="">Loading accounts…</option></select></label>
+          <label class="field"><span>GitHub repo name</span><input name="repo"></label>
+          <label class="field"><span>Git name</span><input name="git_name"></label>
+          <label class="field"><span>Git email</span><input name="git_email" type="email"></label>
+        </div>
+        <div id="account-note" class="msg" aria-live="polite"></div>
+      </fieldset>
+      <fieldset class="grp"><legend>Seats</legend>
+        <label class="seat"><input type="checkbox" name="roster" value="DESK" checked> DESK</label>
+        <div class="subseats" id="desk-subseats">
+          <label class="seat"><input type="checkbox" name="desk_grants" value="configs" checked> DESK may edit configs</label>
+          <label class="seat"><input type="checkbox" name="desk_grants" value="delete" checked> DESK may delete</label>
+        </div>
+        <label class="seat"><input type="checkbox" name="roster" value="REVW" checked> REVW</label>
+        <label class="seat"><input type="checkbox" name="roster" value="VAL" checked> VAL</label>
+        <label class="seat"><input type="checkbox" name="roster" value="QCA" checked> QCA</label>
+        <div class="fields">
+          <label class="field"><span>Guest name (optional)</span><input name="guest"></label>
+          <label class="field"><span>Guest thread (optional)</span><input name="guest_thread"></label>
+        </div>
+        <label class="seat"><input type="checkbox" name="start_now" checked> Start the room now</label>
+      </fieldset>
+      <p class="dim">The GitHub repo is created PRIVATE and empty.</p>
+      <div id="gh-account" class="msg" aria-live="polite">Checking the GitHub account…</div>
+      <button type="button" id="gh-recheck">Check account again</button>
+      <button disabled>Create</button>
+    </form>
+  </section>
+  <section class="card" id="creates-card" hidden>
+    <h2>Create progress</h2>
+    <div id="creates"></div>
+  </section>
+  <p class="dim">A room's theme and its own name are changed in that room's cockpit.</p>
+</main>
+<script type="module" src="/switchboard.mjs"></script>
+</body>
+</html>

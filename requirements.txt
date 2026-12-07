@@ -1,0 +1,4 @@
+# The room daemon's third-party packages. Everything else it imports is the standard library (read from the imports, P49-4).
+# frame/ and pushbroker/ keep their own requirements.txt; the frame has its own venv.
+tzdata                                     # the IANA zone data Windows Python lacks: room.config binds ET = ZoneInfo("America/New_York") at import
+pywin32>=308; sys_platform == "win32"      # the push pipe (pushbroker/ipc.py imports it when the daemon connects; same pin as pushbroker/requirements.txt)

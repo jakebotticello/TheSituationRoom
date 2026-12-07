@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Situation Room · Steward</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/switchboard.css">
+</head>
+<body class="console">
+<!-- The Steward page (orch#66): the way into the Steward agent's window and the Steward's two settings. Served by the Steward like the console, so it needs no room. -->
+<aside class="rail" aria-label="Navigation">
+  <nav>
+    <a class="rail-item" href="/console">Console</a>
+    <a class="rail-item" href="/console#projects">Projects</a>
+    <a class="rail-item" href="/steward">Steward</a>
+  </nav>
+</aside>
+<div class="stage">
+  <main class="steward-grid">
+    <section class="card" id="agent-card"><h2>Steward agent</h2><p class="dim">Loading…</p></section>
+    <section class="card" id="steward-seat"><h2>Steward seat</h2><p class="dim">Loading…</p></section>
+    <section class="card" id="steward-settings"><h2>Steward settings</h2><p class="dim">Loading…</p></section>
+    <section class="card" id="steward-restart"><h2>Restart the Steward</h2><p class="dim">Loading…</p></section>
+    <section class="card" id="steward-card"><h2>Steward</h2><p class="dim">Loading…</p></section>
+    <section class="card" id="settings-card"><h2>Switchboard flags</h2><p class="dim">Loading…</p></section>
+    <section class="card" id="rooms-card"><h2>Rooms</h2><p class="dim">Loading…</p></section>
+    <section class="card" id="telegram-queue" hidden></section>
+    <p class="dim" id="card-note" hidden>Telegram is off on this Steward, so there is no queue.</p>
+  </main>
+</div>
+<script type="module" src="/steward.mjs"></script>
+</body>
+</html>

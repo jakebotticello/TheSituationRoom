@@ -1,0 +1,92 @@
+# Rules are prefix-based. The most restrictive matching decision wins, and a
+# repo-local copy of this file at <repo>\.codex\rules\default.rules overrides
+# this global floor silently. KEEP EVERY COPY IDENTICAL unless a divergence is
+# deliberate and written down. Nothing in this file is forbidden: a rule here
+# allows or prompts.
+#
+# Posture, as the rules below actually read:
+#   - read-only inspection: allow
+#   - git push:             pushes go through mcp__room__push and the broker, and a shell push asks the room.
+#   - deletion:             prompt, at parity with Claude Code's ask gate.
+
+# Routine review inspection is explicitly allowed outside the sandbox when the
+# native Windows sandbox needs a safe fallback. These commands do not mutate
+# repository or external state.
+prefix_rule(
+    pattern = [["Get-ChildItem", "get-childitem", "gci"]],
+    decision = "allow",
+)
+
+prefix_rule(
+    pattern = [["Get-Item", "get-item", "Test-Path", "test-path", "Resolve-Path", "resolve-path"]],
+    decision = "allow",
+)
+
+prefix_rule(
+    pattern = [["Get-Content", "get-content", "Select-String", "select-string"]],
+    decision = "allow",
+)
+
+prefix_rule(
+    pattern = [["Select-Object", "select-object", "Where-Object", "where-object", "ForEach-Object", "foreach-object", "Sort-Object", "sort-object", "Measure-Object", "measure-object"]],
+    decision = "allow",
+)
+
+prefix_rule(
+    pattern = ["rg"],
+    decision = "allow",
+)
+
+prefix_rule(
+    pattern = ["git", ["status", "diff", "log", "show", "blame", "rev-parse"]],
+    decision = "allow",
+)
+
+prefix_rule(
+    pattern = ["git", "push"],
+    decision = "prompt",
+    justification = "Pushes go through mcp__room__push and the broker, and a shell push asks the room.",
+    match = [
+        "git push",
+        "git push origin main",
+        "git push --force-with-lease origin feature",
+    ],
+    not_match = [
+        "git status",
+        "git pull",
+        "git fetch origin",
+    ],
+)
+
+# POSIX/Git-Bash deletion command.
+prefix_rule(
+    pattern = ["rm"],
+    decision = "prompt",
+    justification = "Deleting files requires explicit approval. Parity with Claude Code's ask gate. [S70 SQ4: was forbidden.]",
+    match = [
+        "rm file.txt",
+        "rm -rf build",
+    ],
+    not_match = [
+        "rmdir-safe build",
+    ],
+)
+
+# Native PowerShell deletion command and its common aliases. Matching aliases
+# individually matters because Codex evaluates the proposed argv, before the
+# PowerShell alias resolves.
+prefix_rule(
+    pattern = [["Remove-Item", "remove-item", "del", "erase", "rd", "rmdir"]],
+    decision = "prompt",
+    justification = "Deleting files requires explicit approval. Parity with Claude Code's ask gate. [S70 SQ4: was forbidden.]",
+    match = [
+        "Remove-Item file.txt",
+        "Remove-Item -Recurse build",
+        "del file.txt",
+        "rmdir build",
+    ],
+    not_match = [
+        "Get-Item file.txt",
+        "Get-ChildItem build",
+    ],
+)
