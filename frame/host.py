@@ -737,6 +737,8 @@ class Frame:
         self.hwnd = window.native.Handle.ToInt64()
         startup.record("gui_started", hwnd=self.hwnd)
         icon_file = pathlib.Path(__file__).resolve().parents[1] / "launcher" / "tsar.ico"
+        if not icon_file.is_file():          # launcher/tsar.ico is built locally and never exported; a distro clone tracks this copy
+            icon_file = icon_file.parents[1] / "distro" / "preview" / "tsar.ico"
         for kind, size in enumerate((16, 32)):
             icon = u32.LoadImageW(None, str(icon_file), IMAGE_ICON, size, size, LR_LOADFROMFILE)
             if icon:
