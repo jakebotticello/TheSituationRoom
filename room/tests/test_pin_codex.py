@@ -127,7 +127,8 @@ class Pin(unittest.TestCase):
                 pin_codex.find_exe(self.runner(npm_root=self.dir / "empty"))
 
     def test_a_readback_that_disagrees_fails_loudly_and_says_the_file_may_have_changed(self):
-        with mock.patch.object(pin_codex, "_held", return_value=None):
+        refused = machine_config.MachineConfigError("wrote codex_pin but the reader holds None")      # what set_key raises on a bad read-back
+        with mock.patch.object(pin_codex.machine_config, "set_key", side_effect=refused):
             with self.assertRaisesRegex(pin_codex.PinCodexError, "may have changed"):
                 self.pin()
 

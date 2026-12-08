@@ -10,7 +10,7 @@ import types
 import unittest
 from unittest import mock
 
-from room import create_flow, trust_step
+from room import create_flow, roomconfig, roster_seed, trust_step
 from room.create_flow import Step, StepError
 
 ROOT = "C:/projects/personal/newroom"
@@ -18,7 +18,8 @@ KEY = "hasTrustDialogAccepted"
 IMPORTS = "hasClaudeMdExternalIncludesApproved"      # the external-@import prompt's key (public issue reports; the live walk is the proof)
 BOTH = [KEY, IMPORTS]
 CHROME = "hasCompletedClaudeInChromeOnboarding"      # top level: the Claude in Chrome intro (owner D2 room:1283400)
-ECHOED = BOTH + [CHROME]
+ONBOARD = "hasCompletedOnboarding"      # top level: the first-run screen; added only when absent
+ECHOED = BOTH + [CHROME, ONBOARD]
 SECRET = "SENTINEL-ACCOUNT-VALUE"
 OLD = {"projects": {"C:/p/other": {KEY: False, "allowedTools": ["x"]}}, "oauthAccount": {"emailAddress": SECRET, "n": 1}, "numStartups": 7}
 
@@ -56,17 +57,27 @@ class Writer(Base):
         after = self.get()
         self.assertEqual(after["projects"][ROOT], {KEY: True, IMPORTS: True})
         self.assertIs(after.pop(CHROME), True)
+        self.assertIs(after.pop(ONBOARD), True)
         del after["projects"][ROOT]
         self.assertEqual(after, OLD)
         self.assertNotIn(SECRET, json.dumps(got))
         self.only_the_file()
 
     def test_a_file_that_already_holds_every_key_true_is_left_byte_for_byte_and_reads_already(self):
-        self.put({"projects": {ROOT: {KEY: True, IMPORTS: True}}, CHROME: True})
+        self.put({"projects": {ROOT: {KEY: True, IMPORTS: True}}, CHROME: True, ONBOARD: True})
         before = self.path.read_bytes()
         self.assertEqual(trust_step.trust(ROOT, self.path), {"trust": "already", "keys": ECHOED})
         self.assertEqual(self.path.read_bytes(), before)
         self.only_the_file()
+
+    def test_an_onboarding_value_the_person_already_has_is_kept_false_included_and_reads_trusted(self):
+        self.put({"projects": {}, ONBOARD: False})
+        self.assertEqual(trust_step.trust(ROOT, self.path)["trust"], "set")
+        self.assertIs(self.get()[ONBOARD], False)
+        self.assertIs(trust_step.read_trusted(ROOT, self.path), True)
+        before = self.path.read_bytes()
+        self.assertEqual(trust_step.trust(ROOT, self.path)["trust"], "already")
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_a_trusted_project_with_the_chrome_intro_key_absent_or_false_reads_untrusted_then_gets_it_and_nothing_else_moves(self):
         for label, flag in (("absent", {}), ("false", {CHROME: False})):
@@ -77,14 +88,14 @@ class Writer(Base):
                 self.assertEqual(trust_step.trust(ROOT, self.path), {"trust": "set", "keys": ECHOED})
                 after = self.get()
                 self.assertIs(after[CHROME], True)
-                self.assertEqual(after, {**old, CHROME: True})
+                self.assertEqual(after, {**old, CHROME: True, ONBOARD: True})
                 self.assertIs(trust_step.read_trusted(ROOT, self.path), True)
                 self.only_the_file()
 
     def test_an_entry_with_only_the_trust_key_true_gets_the_import_key_and_keeps_its_other_fields(self):
         self.put({"projects": {ROOT: {KEY: True, "mcpServers": {"a": 1}}}})
         self.assertEqual(trust_step.trust(ROOT, self.path)["trust"], "set")
-        self.assertEqual(self.get(), {"projects": {ROOT: {KEY: True, IMPORTS: True, "mcpServers": {"a": 1}}}, CHROME: True})
+        self.assertEqual(self.get(), {"projects": {ROOT: {KEY: True, IMPORTS: True, "mcpServers": {"a": 1}}}, CHROME: True, ONBOARD: True})
 
     def test_the_keys_are_exactly_these_two_and_no_warning_shown_key_is_written(self):
         self.assertEqual(list(trust_step.KEYS), BOTH)
@@ -95,12 +106,12 @@ class Writer(Base):
     def test_an_existing_entry_for_the_folder_keeps_its_other_fields_and_a_false_key_becomes_true(self):
         self.put({"projects": {ROOT: {KEY: False, "mcpServers": {"a": 1}}}})
         trust_step.trust(ROOT, self.path)
-        self.assertEqual(self.get(), {"projects": {ROOT: {KEY: True, IMPORTS: True, "mcpServers": {"a": 1}}}, CHROME: True})
+        self.assertEqual(self.get(), {"projects": {ROOT: {KEY: True, IMPORTS: True, "mcpServers": {"a": 1}}}, CHROME: True, ONBOARD: True})
 
     def test_a_file_with_no_projects_key_gets_one(self):
         self.put({"numStartups": 1})
         trust_step.trust(ROOT, self.path)
-        self.assertEqual(self.get(), {"numStartups": 1, "projects": {ROOT: {KEY: True, IMPORTS: True}}, CHROME: True})
+        self.assertEqual(self.get(), {"numStartups": 1, "projects": {ROOT: {KEY: True, IMPORTS: True}}, CHROME: True, ONBOARD: True})
 
     def test_a_missing_file_is_a_named_refusal_and_is_never_created(self):
         self.refused("is missing")
@@ -425,6 +436,51 @@ class Flow(Base):
         self.store.save(record)
         flow.advance()
         self.assertEqual((self.step(flow)["state"], self.get()["projects"][self.root][KEY]), ("done", True))
+
+    def seeded(self, *vendors, raw=None):
+        """A flow whose registry row points at a room home with a roster seed: the OC on vendors[0], one ENG per further vendor, or `raw` text."""
+        home = self.dir / "home"
+        home.mkdir(exist_ok=True)
+        if raw is None:
+            cfg = roomconfig.current()
+            chairs = roster_seed.build(str(self.project), [], cfg, oc_vendor=vendors[0])
+            chairs.update({f"eng{n}": roomconfig.Chair(vendor=v, workspace=None, roles=("ENG",)) for n, v in enumerate(vendors[1:], 2)})
+            roster_seed.write(home, chairs, str(self.project), cfg)
+        else:
+            (home / roster_seed.SEED_FILE).write_text(raw, encoding="utf-8")
+        flow = self.flow(names=("scaffold", "registry", "trust"))
+        record = flow.record()
+        record["steps"][1].update(state="done", applied={"entry": {"room_home": str(home), "project_dir": str(self.project)}})
+        self.store.save(record)
+        return flow
+
+    def test_a_room_with_no_claude_seat_is_skipped_and_the_claude_file_is_not_touched(self):
+        """A Codex-only PC has no ~/.claude.json, and the missing-file refusal stopped its room at trust."""
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    self.put()
+                before = self.path.read_bytes() if present else None
+                flow = self.seeded("codex", "codex")
+                flow.advance()
+                step = self.step(flow)
+                self.assertEqual(step["state"], "skipped")
+                self.assertIn("no seat of this room runs on Claude", step["reason"])
+                self.assertEqual(self.path.read_bytes() if self.path.exists() else None, before)
+
+    def test_one_claude_seat_or_a_roster_that_will_not_read_keeps_the_trust_step_and_its_refusal(self):
+        for label, vendors, raw in (("claude OC", ("claude",), None), ("codex OC, one Claude seat", ("codex", "claude"), None),
+                                    ("unreadable seed", (), "{nope")):
+            with self.subTest(label):
+                self.path.unlink(missing_ok=True)
+                flow = self.seeded(*vendors, raw=raw)
+                flow.advance()
+                step = self.step(flow)
+                self.assertEqual((step["state"], step["echo"]), ("failed", {"status": 409}))
+                self.assertIn("is missing", step["reason"])
+                self.put()
+                flow.advance(resume=True)
+                self.assertEqual(self.step(flow)["state"], "done")
 
     def test_a_failed_scaffold_never_reaches_trust_and_the_file_is_not_read(self):
         flow = self.flow(state="failed")

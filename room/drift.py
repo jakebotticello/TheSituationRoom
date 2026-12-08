@@ -189,10 +189,11 @@ def section(result):
 # ---- the reviewers: one text-only call, no tools, the prompt on stdin ------------------------------------------------
 def reviewer_for(chair):
     """The other vendor from the author's (owner room:90863, note room:91019), and its model. LIMITED review (models.review_mode, P49-8, no
-    default Codex build pinned): claude on an underlying model other than the one the author would run on claude."""
+    default Codex build pinned): the machine's one selected vendor, else claude, on an underlying model other than the one the author would run on it."""
     cfg = roomconfig.current()
     if models.review_mode() == "limited":
-        return "claude", models.reviewer_model("claude", cfg.model_of(chair, "claude") or models.fallback("claude"))
+        vendor = models.selected_vendor() or "claude"
+        return vendor, models.reviewer_model(vendor, cfg.model_of(chair, vendor) or models.fallback(vendor))
     vendor = "codex" if chair in cfg.vendor_chairs("claude") else "claude"
     return vendor, config.DRIFT_MODELS[vendor]
 

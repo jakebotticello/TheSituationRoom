@@ -341,23 +341,18 @@ class Bundled(Seed):
         self.assertIs(done["auto_start"], True)
         self.assertIs(bundled_room.load()["auto_start"], True)
 
-    def test_preview_takes_each_preference_and_both_needs_its_first(self):
-        for preference, first, want in (("codex", None, "codex"), ("both", "codex", "codex"), ("both", "claude", "claude")):
-            with self.subTest(preference=preference, first=first):
+    def test_preview_takes_each_preference_derives_its_first_and_records_the_selection_as_vendors(self):
+        for preference, want in (("claude", "claude"), ("codex", "codex"), ("both", "claude")):       # Claude when selected, Codex only for Codex alone
+            with self.subTest(preference=preference):
                 self.setUp()
-                done = init.run(str(self.universal), str(self.product), DOCS, preview=True, preference=preference, first=first)
-                self.assertEqual((done["preference"], done["first"]), (preference, want))
-        self.setUp()
-        with self.assertRaises(init.InitError) as caught:
-            init.run(str(self.universal), str(self.product), DOCS, preview=True, preference="both")
-        self.assertIn("--first", str(caught.exception))
-        self.assertEqual(self.present(), [])                                                 # refused before any write
+                done = init.run(str(self.universal), str(self.product), DOCS, preview=True, preference=preference)
+                self.assertEqual((done["preference"], done["first"], done["vendors"]), (preference, want, preference))
+                self.assertEqual(machine_config.load()["vendors"], preference)                      # the config holds what the echo says
 
-    def test_a_first_that_is_not_selected_or_an_unknown_provider_refuses_before_any_write(self):
-        for preference, first in (("claude", "codex"), ("gemini", None), ("both", "gemini")):
-            with self.subTest(preference=preference, first=first), self.assertRaises(init.InitError):
-                init.run(str(self.universal), str(self.product), DOCS, preview=True, preference=preference, first=first)
-            self.assertEqual(self.present(), [])
+    def test_an_unknown_provider_refuses_before_any_write(self):
+        with self.assertRaises(init.InitError):
+            init.run(str(self.universal), str(self.product), DOCS, preview=True, preference="gemini")
+        self.assertEqual(self.present(), [])
 
     def test_the_provider_flags_without_preview_are_refused(self):
         with self.assertRaises(init.InitError) as caught:
@@ -368,6 +363,7 @@ class Bundled(Seed):
         done = self.run_bundled()
         self.assertFalse({"roster", "preference", "first"} & set(done))
         self.assertFalse({"roster", "preference", "first"} & set(bundled_room.load()))
+        self.assertNotIn("vendors", machine_config.load())                                           # a machine with no selection behaves as before
 
     def test_the_cli_takes_preview_alone_and_writes_the_eighth_file(self):
         argv = ["--universal", str(self.universal), "--universal-docs", *DOCS, "--product-root", str(self.product), "--preview"]

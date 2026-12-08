@@ -6,14 +6,13 @@ room.init seeds a fresh machine only and refuses a seeded one, so this is the wa
 before the install that carries P49-23, so its rooms do not flip to the UTC default).
 
 It refuses, by name and before any write: a name the reader's shape rule or this Python's zone data does not accept (machine_config.check_known_zone),
-a machine config that is absent (run `python -m room.init` first) or that the strict reader refuses. It changes ONLY time_zone, keeps every other key
-and its order, writes a temp file the reader must accept, replaces the file in one os.replace, then re-reads it and prints the key the reader holds. A
-mismatch on that read-back is an error, never a success. A running room or Steward keeps the zone it read at boot; the answer says so, and that
+a machine config that is absent (run `python -m room.init` first) or that the strict reader refuses. It changes ONLY time_zone, through
+machine_config.set_key (every other key and its order kept, one os.replace, read back), and prints the key the reader holds. A mismatch on that
+read-back is an error, never a success. A running room or Steward keeps the zone it read at boot; the answer says so, and that
 stamps already written carry a label, not an offset, so they read in the new zone.
 """
 import argparse
 import json
-import os
 import pathlib
 import sys
 
@@ -33,19 +32,11 @@ def run(name, file=None):
         raise SetZoneError(f"time_zone {exc}") from None
     if not where.is_file():
         raise SetZoneError(f"{machine_config.FILE} is missing at {where}; this sets one key on a seeded machine: run `python -m room.init` first")
-    document = machine_config.load(where)
-    was = document.get(machine_config.ZONE_KEY, machine_config.DEFAULT_ZONE)
-    temp = where.with_name(f".{where.name}.{os.getpid()}.tmp")
+    was = machine_config.load(where).get(machine_config.ZONE_KEY, machine_config.DEFAULT_ZONE)     # a file the reader refuses stops here, unwritten
     try:
-        with open(temp, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps({**document, machine_config.ZONE_KEY: zone}, indent=2) + "\n")
-        machine_config.load(temp)                        # the reader must accept what is about to replace the file
-        os.replace(temp, where)
-    finally:
-        temp.unlink(missing_ok=True)
-    held = machine_config.load(where).get(machine_config.ZONE_KEY)
-    if held != zone:
-        raise SetZoneError(f"wrote {zone} to {where} but the reader holds {held!r}")
+        held = machine_config.set_key(machine_config.ZONE_KEY, zone, where)
+    except machine_config.MachineConfigError as exc:
+        raise SetZoneError(str(exc)) from None
     return {"action": "set", "file": str(where), "time_zone": held, "was": was,
             "note": "a running room or Steward keeps its zone until restarted; stamps already written read in the new zone"}
 

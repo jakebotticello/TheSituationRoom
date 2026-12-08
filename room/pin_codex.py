@@ -4,7 +4,7 @@
 
 A fresh machine has no pin, so no Codex seat boots and review runs LIMITED (models.review_mode). This finds the codex.exe (--exe, else the one
 under `npm root -g`\\@openai), checks it answers `--version`, hashes it, generates its protocol schema and hashes that, and writes
-{exe, exe_sha256, schema_sha256} through the same temp-validate / os.replace / read-back as room.set_zone. The other keys are kept as they are.
+{exe, exe_sha256, schema_sha256} through machine_config.set_key (temp-validate, os.replace, read-back). The other keys are kept as they are.
 
 Every PREFLIGHT refusal writes nothing and names why: no machine config, no exe or several, a build that does not answer --version, a failed
 schema generation, a pin the reader would refuse, or a DIFFERENT pin already set (--replace). The same pin again is echoed and the file is not
@@ -93,11 +93,6 @@ def _same(left, right):
     return fold(left) == fold(right)
 
 
-def _held(where):
-    """The pin the reader holds in `where`, or None. The read-back goes through here, so a test can make it disagree."""
-    return machine_config.load(where).get(machine_config.CODEX_PIN_KEY)
-
-
 def verify(file=None, runner=subprocess.run):
     """Does the machine config's pin still name the build on this machine? Pure reads: nothing is written. -> the pin when whole; PinCodexError
     names what is off (no pin, the exe gone, either hash differs). Generating the schema takes seconds: a caller that asks often caches the answer."""
@@ -137,17 +132,10 @@ def run(exe=None, replace=False, file=None, runner=subprocess.run):
         return {"action": "unchanged", **echo, "codex_pin": was}
     if was and not replace:
         raise PinCodexError(f"a different pin is already set ({was['exe']}); pass --replace to change it")
-    temp = where.with_name(f".{where.name}.{os.getpid()}.tmp")
     try:
-        with open(temp, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps({**document, machine_config.CODEX_PIN_KEY: pin}, indent=2) + "\n")
-        machine_config.load(temp)                        # the reader must accept what is about to replace the file
-        os.replace(temp, where)
-    finally:
-        temp.unlink(missing_ok=True)
-    held = _held(where)
-    if held is None or not _same(held, pin):
-        raise PinCodexError(f"wrote the pin to {where} but the reader holds {held!r}: the file may have changed; check it before restarting anything")
+        held = machine_config.set_key(machine_config.CODEX_PIN_KEY, pin, where)
+    except machine_config.MachineConfigError as exc:
+        raise PinCodexError(f"{exc}: the file may have changed; check it before restarting anything") from None
     return {"action": "replaced" if was else "set", **echo, "codex_pin": held}
 
 

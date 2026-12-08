@@ -296,12 +296,48 @@ class RecordedExe(Machine):
         (folder / "claude.exe").unlink()
         self.assertIsNone(setup.vendor_exe("claude", self.local))
 
-    def test_codex_status_and_login_stay_unmeasured_even_with_the_package_installed(self):
+    def test_codex_probe_runs_the_recorded_exe_and_reads_only_the_exit_code_and_its_two_known_lines(self):
         self.install("codex")
+        exe = str(setup.vendor_exe("codex", self.local))
+        cases = [((0, "Logged in using ChatGPT"), "signed_in"),
+                 ((0, "API key configured - sk-...abcd\nnotice about API keys"), "signed_in"),
+                 ((0, "warning: config note\nLogged in using access token"), "signed_in"),
+                 ((1, "Not logged in"), "signed_out"),
+                 ((1, "warning: config note\nNot logged in\n"), "signed_out"),
+                 ((0, ""), "failed"), ((0, "hello"), "failed"),                      # exit 0 without a logged-in line is never signed_in
+                 ((0, "Not logged in"), "failed"), ((1, ""), "failed"),
+                 ((1, "Error checking login status: boom"), "failed"),               # exit 1 is also what an error exits with
+                 ((1, "Not logged in via something else"), "failed"),                # the line must be exactly the signed-out one
+                 ((2, "Not logged in"), "failed"), ((101, "Logged in using ChatGPT"), "failed")]
+        for result, expected in cases:
+            with self.subTest(result=result):
+                self.runs.clear()
+                self.assertEqual(setup.probe("codex", self.status(result), self.local), expected)
+                self.assertEqual(self.runs, [[exe, "login", "status"]])
+
+    def test_codex_with_no_recorded_cli_is_missing_and_a_hung_one_is_failed_and_nothing_else_is_asked(self):
+        self.assertEqual(setup.probe("codex", self.status((0, "Logged in using ChatGPT")), self.local), "missing_cli")
+        self.assertEqual(self.runs, [])
+        self.install("codex")
+        def hangs(argv, timeout=None, cwd=None):
+            raise subprocess.TimeoutExpired(argv, timeout)
+        self.assertEqual(setup.probe("codex", hangs, self.local), "failed")
+
+    def test_codex_login_opens_the_browser_flow_through_the_recorded_exe_with_no_vendor_env(self):
+        with self.assertRaises(setup.Failed):
+            setup.start_login("codex", lambda argv, **kw: self.runs.append(argv), self.local)      # nothing recorded: it will not start
+        self.assertEqual(self.runs, [])
+        self.install("codex")
+        calls = []
+        setup.start_login("codex", lambda argv, **kw: calls.append((argv, kw)), self.local)
+        (argv, kw), = calls
+        self.assertEqual((argv, kw["env"]), ([str(setup.vendor_exe("codex", self.local)), "login"], None))
+
+    def test_a_provider_with_no_status_command_is_still_a_named_refusal(self):
         with self.assertRaises(setup.Refusal):
-            setup.probe("codex", self.status((0, "")), self.local)
+            setup.probe("gemini", self.status((0, "")), self.local)
         with self.assertRaises(setup.Refusal):
-            setup.start_login("codex", lambda argv, **kw: None, self.local)
+            setup.start_login("gemini", lambda argv, **kw: None, self.local)
 
 
 class Signature(unittest.TestCase):
@@ -354,7 +390,7 @@ class Signature(unittest.TestCase):
             seen.update(argv=list(argv), env=env)
             return 0, "Valid\nCN=\"Anthropic, PBC\""
 
-        path = pathlib.Path("C:/Users/Jo Smith's profile/TSaR/vendors/claude/x/claude.exe")
+        path = pathlib.Path("C:/Users/user Smith's profile/TSaR/vendors/claude/x/claude.exe")
         with mock.patch.object(setup, "run_command", fake):
             self.assertEqual(setup._signature(path), ("Valid", 'CN="Anthropic, PBC"'))
         self.assertEqual(seen["env"][setup.SIGNED_PATH_VAR], str(path))

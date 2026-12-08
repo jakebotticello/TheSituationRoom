@@ -6,6 +6,7 @@
                                                      Codex build, {exe, exe_sha256, schema_sha256}, all three or refused) and `projects_root`
                                                      (P49-21: the one folder every chair may reach; absent means only the room's own project)
                                                      and `time_zone` (P49-23: the machine's working zone, an IANA name; absent means UTC)
+                                                     and `vendors` (public distro: claude, codex or both, what the person selected; absent means today's behaviour)
 
     path()   the file: ROOM_MACHINE_CONFIG when set (a test or scratch profile), else beside rooms.json
     load()   -> {key: value}; {} when the file is absent, so every caller keeps its own default
@@ -37,7 +38,9 @@ ZONE_KEY = "time_zone"                          # optional (P49-23): the machine
 DEFAULT_ZONE = "UTC"                            # a machine that names no zone reads and stamps UTC; it needs no zone data (config binds timezone.utc)
 ZONE_NAME = re.compile(r"UTC|[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)+")    # SHAPE only: whether the zone exists is a ZoneInfo lookup (preflight, set_zone), which a tzdata-less load must not need
 REQUIRED = (*PATH_KEYS, DOCS_KEY)               # the keys a launch point needs present (require()); load() never demands them
-KEYS = (*REQUIRED, GH_KEY, CODEX_HOME_KEY, CODEX_PIN_KEY, PROJECTS_ROOT_KEY, ZONE_KEY)
+VENDORS_KEY = "vendors"                         # optional (public distro): the coding vendor(s) the person selected, claude, codex or both; absent means today's two-vendor behaviour
+VENDOR_CHOICES = ("claude", "codex", "both")
+KEYS = (*REQUIRED, GH_KEY, CODEX_HOME_KEY, CODEX_PIN_KEY, PROJECTS_ROOT_KEY, ZONE_KEY, VENDORS_KEY)
 DOC_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.md")      # a plain file name: no folder, no separator, no space
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")    # a GitHub login; never starts with "-": it goes into gh's argv and must not read as a flag
 SHA256 = re.compile(r"[0-9A-Fa-f]{64}")
@@ -111,8 +114,14 @@ def check_pin(value):
     return value
 
 
+def check_vendors(value):
+    if value not in VENDOR_CHOICES:
+        raise ValueError(f"must be one of {list(VENDOR_CHOICES)}")
+    return value
+
+
 CHECKS = {**dict.fromkeys(PATH_KEYS, check_path), DOCS_KEY: check_docs, GH_KEY: check_login, CODEX_HOME_KEY: check_path, CODEX_PIN_KEY: check_pin,
-          PROJECTS_ROOT_KEY: check_path, ZONE_KEY: check_zone}
+          PROJECTS_ROOT_KEY: check_path, ZONE_KEY: check_zone, VENDORS_KEY: check_vendors}
 
 
 def load(file=None):
@@ -138,6 +147,33 @@ def load(file=None):
         except ValueError as exc:
             raise MachineConfigError(f"{FILE} at {file}: {key} {exc}") from None
     return document
+
+
+def set_key(key, value, file=None):
+    """The one writer for a key of an existing config.json (bundled_room.widen, room.set_zone, room.pin_codex). -> the value the reader holds after the write.
+    Refuses by name, before any write, a key this code does not know, a value its check refuses, and an absent or unreadable file. Keeps every other
+    key and its order, replaces the file in one os.replace after the reader has accepted the temp file, and treats a different read-back as an error."""
+    if key not in KEYS:
+        raise MachineConfigError(f"{key!r} is not a {FILE} key; it takes {sorted(KEYS)}")
+    try:
+        CHECKS[key](value)
+    except ValueError as exc:
+        raise MachineConfigError(f"{FILE}: {key} {exc}") from None
+    where = pathlib.Path(file) if file else path()
+    document = load(where)
+    if not where.is_file():
+        raise MachineConfigError(f"{FILE} is missing at {where}; run `python -m room.init` first")
+    temp = where.with_name(f".{where.name}.{os.getpid()}.tmp")
+    try:
+        temp.write_text(json.dumps({**document, key: value}, indent=2) + "\n", encoding="utf-8", newline="\n")
+        load(temp)
+        os.replace(temp, where)
+    finally:
+        temp.unlink(missing_ok=True)
+    held = load(where).get(key)
+    if held != value:
+        raise MachineConfigError(f"wrote {key} to {where} but the reader holds {held!r}")
+    return held
 
 
 def require(file=None):

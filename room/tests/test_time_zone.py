@@ -76,7 +76,7 @@ class SetZone(unittest.TestCase):
         def lying(file=None):
             calls.append(file)
             out = real(file)
-            return {**out, "time_zone": "UTC"} if len(calls) == 3 else out        # the third read is the read-back
+            return {**out, "time_zone": "UTC"} if len(calls) == 4 else out        # the fourth read is the writer's read-back
         with mock.patch.object(set_zone.machine_config, "load", lying):
             with self.assertRaises(set_zone.SetZoneError) as caught:
                 set_zone.run("America/Chicago", self.file)

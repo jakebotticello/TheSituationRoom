@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from room import canon, card_step, create_flow, starter_card
+from room import canon, card_step, create_flow, roomconfig, roster_seed, starter_card
 from room.tests import universal_fixture
 from room.tests.universal_fixture import set_up as setUpModule, tear_down as tearDownModule
 
@@ -264,6 +264,79 @@ class CardStepTests(unittest.TestCase):
         self.assertEqual(card_step.state_of(self.flow.record()), "stale")           # a step done earlier does not keep Verify green
         (self.uni / "OWNER-RULES.md").unlink()
         self.assertEqual(card_step.state_of(self.flow.record()), "unknown")
+
+    def seed(self, *roster):
+        """A real roster seed in a room home on the registry row: the OC plus `roster`."""
+        home = self.root / "home"
+        home.mkdir(exist_ok=True)
+        cfg = roomconfig.current()
+        roster_seed.write(str(home), roster_seed.build(str(self.project), list(roster), cfg), str(self.project), cfg)
+        self.row["room_home"] = str(home)
+
+    def seat_list(self, seats):
+        """The room answers `state` with `seats`; every other call keeps the default sent-ask answer."""
+        sent_ok = self.reply
+
+        def call(room_id, endpoint, body=None, receipt_id=None):
+            if endpoint == "state":
+                return 200, {"data": {"seats": seats}}, "r"
+            self.sent.append((room_id, endpoint, body, receipt_id))
+            return sent_ok(receipt_id)
+        self.flow.steps["card"].call = call
+
+    def test_a_room_with_no_reviewer_skips_the_card_with_no_write_and_no_ask_and_verify_accepts_it(self):
+        self.seed()
+        self.seat_list({"orch": {"roles": ["OC"]}})
+        self.flow.advance()
+        step = self.step()
+        self.assertEqual((step["state"], step["reason"], step["echo"]), ("skipped", card_step.NO_REVIEWER_WHY, {"skip": card_step.NO_REVIEWER}))
+        self.assertEqual((self.sent, self.card.exists()), ([], False))
+        self.assertEqual(card_step.state_of(self.flow.record()), card_step.NO_REVIEWER)
+
+    def test_a_record_already_waiting_on_a_review_is_skipped_when_judged_again_and_its_card_is_left(self):
+        self.flow.advance()                                       # no room home yet: no proof, so it waits as it did before the skip existed
+        self.assertEqual((self.step()["state"], len(self.sent)), ("waiting", 1))
+        written = self.card.read_bytes()
+        self.seed()
+        self.seat_list({"orch": {"roles": ["OC"]}})
+        self.flow.advance()                                       # the watch's advance, no resume
+        step = self.step()
+        self.assertEqual((step["state"], step["echo"]["skip"], step["echo"]["state"]), ("skipped", card_step.NO_REVIEWER, "starter"))
+        self.assertEqual((self.card.read_bytes(), len(self.sent)), (written, 1))
+        self.assertEqual(card_step.state_of(self.flow.record()), card_step.NO_REVIEWER)
+
+    def test_a_record_waiting_on_an_unconfirmed_ask_is_skipped_by_a_resume_without_asking_again(self):
+        def lost(receipt):
+            raise card_step.steward_link.StewardLinkError("timeout", "no answer")
+        self.reply = lost
+        self.flow.advance()                                       # applied is not kept for an unconfirmed ask, so a Resume reaches apply
+        self.assertEqual((self.step()["state"], self.step()["applied"], len(self.sent)), ("waiting", None, 1))
+        self.seed()
+        self.seat_list({"orch": {"roles": ["OC"]}})
+        self.flow.advance(resume=True)
+        self.assertEqual((self.step()["state"], self.step()["echo"]["skip"], len(self.sent)), ("skipped", card_step.NO_REVIEWER, 1))
+
+    def test_a_configured_reviewer_or_no_proof_of_none_keeps_the_review_gate(self):
+        alone = {"orch": {"roles": ["OC"]}}
+        cases = {"seeded with a reviewer, gone from the seat list": (("REV",), alone),
+                 "a reviewer added after the seed, not running": ((), {**alone, "revw": {"roles": ["REV"]}}),
+                 "seat list not built": ((), {"unknown": "seats could not be built"}),
+                 "a seat with no readable roles": ((), {**alone, "x": {}}),
+                 "no OC in the list": ((), {})}
+        for name, (roster, seats) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.seed(*roster)
+                self.seat_list(seats)
+                self.flow.advance()
+                self.assertEqual((self.step()["state"], len(self.sent)), ("waiting", 1))
+        with self.subTest("an unreadable seed"):
+            self.setUp()
+            self.seed()
+            (pathlib.Path(self.row["room_home"]) / roster_seed.SEED_FILE).write_text("{", encoding="utf-8")
+            self.seat_list(alone)
+            self.flow.advance()
+            self.assertEqual((self.step()["state"], len(self.sent)), ("waiting", 1))
 
     def test_relative_names_the_card_under_the_project_or_from_its_anchors_folder(self):
         self.assertEqual(card_step.relative(str(self.card), str(self.project)), REL)

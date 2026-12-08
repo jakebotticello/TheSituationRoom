@@ -86,6 +86,20 @@ class Boot(unittest.TestCase):
         self.assert_claude_pair(cfg, models.fallback("claude"))
         self.assertEqual(cfg.model_of("revw"), config.DRIFT_MODELS["claude"])
 
+    def test_a_one_vendor_machine_seeds_both_steward_chairs_on_it_pin_or_not_and_both_or_no_key_is_as_before(self):
+        """The public distro's vendors setting: Codex alone seats a Codex STEW (no Remote Control) and a Codex REV on another underlying
+        model, with no Claude chair; Claude alone the limited Claude pair, even with a Codex build pinned. `both` keeps the full split."""
+        for vendors in ("codex", "claude", "both"):
+            with self.subTest(vendors=vendors), mock.patch.object(config, "VENDORS", vendors):
+                self.seats.unlink(missing_ok=True)
+                cfg = self.boot("steward")
+                stew, rev = cfg.chairs["stew"], cfg.chairs["revw"]
+                if vendors == "both":
+                    self.assertEqual((stew.vendor, rev.vendor), ("codex", "claude"))
+                    continue
+                self.assertEqual((stew.vendor, rev.vendor, stew.remote_control), (vendors, vendors, vendors == "claude"))
+                self.assertNotEqual(models.base_of(vendors, cfg.model_of("stew")), models.base_of(vendors, cfg.model_of("revw")))
+
     def test_the_limited_reviewer_is_picked_against_the_stew_model_this_boots_config_names(self):
         """revw3 1230014: the seed runs before freeze, so roomconfig.current() holds nothing of this boot. A STEW role model that is
         not the fallback must steer the reviewer: sonnet on both seats would be the pair the boot then refuses."""

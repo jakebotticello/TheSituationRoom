@@ -32,7 +32,7 @@ from .approve import Approvals, cap_input
 from .board import import_files as import_boards
 from .desk import import_dirty_relay
 from .relay import RelayScanner, config_arcs
-from .roster import build_roster, enrich_room_rows, load_declarations, own_rows
+from .roster import build_roster, claude_needed, enrich_room_rows, load_declarations, own_rows
 from .rules import Rules
 from .seating import Seating
 from .seats import annotate as annotate_seats, declared as declared_instances
@@ -394,7 +394,7 @@ def _boot(port, stop, held, started, started_at):
     def roster_pass():
         # oc _666: each drawn row's context and headroom, and the usage windows, from the occupants' own sources.
         handles = context.handles_of(occ.get("o"), seating.chairs)
-        agents = build_roster(store)
+        agents = build_roster(store) if config.dev_room() or claude_needed(roomconfig.current().chairs, occ.get("o")) else []
         if not config.dev_room():
             agents = own_rows(agents, seating, occ.get("o"))
         rows = context.annotate(annotate_seats(seating.merge(agents), store), handles)

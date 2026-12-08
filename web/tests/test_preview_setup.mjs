@@ -3,7 +3,7 @@
 // each state offers its one action, the page navigates only on a transition it witnessed, and the bundled create's own Start is hidden while setup waits. No DOM.
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {asStatus, hideStart, isPolled, makePreviewClient, providerRow, Refused, setupView, shouldNavigate} from "../switchboard/preview.mjs";
+import {asStatus, autoConnect, hideStart, isPolled, makePreviewClient, needsCard, providerRow, Refused, setupView, shouldNavigate, startMoved} from "../switchboard/preview.mjs";
 
 const reply = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
 const status = (over = {}) => ({create_id: "a".repeat(32), room_id: null, preference: "claude", first_provider: "claude", requested: ["claude"],
@@ -48,7 +48,7 @@ const rejects = async (promise, type, pattern) => { try { await promise; } catch
 // each provider state offers its one action
 { const row = (state, over = {}) => providerRow(status({providers: {claude: {state}}, ...over}), "claude");
   assert.deepEqual(row("missing_cli").action, {act: "connect", label: "Install and connect Claude"});     // Connect owns the install
-  assert.equal(row("pin_mismatch").action.act, "connect");
+  assert.deepEqual([row("pin_mismatch").action, /Run Setup again/.test(row("pin_mismatch").text)], [null, true]);      // Setup's repair, not a button
   assert.deepEqual([row("installing").text, row("installing").action], ["Installing Claude…", null]);
   assert.deepEqual(row("signed_out").action, {act: "connect", label: "Connect Claude"});
   assert.equal(row("connecting").action.label, "Try the sign-in again");
@@ -73,9 +73,32 @@ const rejects = async (promise, type, pattern) => { try { await promise; } catch
   assert.match(failed.headline, /did not start: the create writer refused/);
   assert.equal(setupView(status({state: "preparing"})).headline, "Getting your TSaR room ready…"); }
 
+// first open: the first provider connects by itself, once, from the states Connect can start from, and only while nothing was pressed or started
+{ for (const state of ["missing_cli", "signed_out", "ready"]) assert.equal(autoConnect(status({providers: {claude: {state}}, state})), "claude", state);
+  for (const state of ["installing", "connecting", "pin_mismatch", "failed"]) assert.equal(autoConnect(status({providers: {claude: {state}}, state})), null, state);
+  assert.equal(autoConnect(status({intent: true})), null);                               // the person pressed Connect
+  assert.equal(autoConnect(status({auto: true})), null);                                 // the server already claimed the attempt
+  assert.equal(autoConnect(status({activation: "started", state: "running"})), null);    // a start was made
+  const both = status({preference: "both", requested: ["claude", "codex"], providers: {claude: {state: "ready"}, codex: {state: "signed_out"}}});
+  assert.equal(autoConnect(both), "claude"); }                                           // the first provider only; the second is the person's Connect
+{ const b = board({"POST /api/preview/setup/connect": (body) => reply(200, status({auto: true, intent: true, connected: body.provider}))});
+  const client = makePreviewClient({fetchFn: b.fetchFn});
+  await client.connect("claude", true); await client.connect("claude");
+  assert.deepEqual([b.seen[0].body, b.seen[1].body], [{provider: "claude", auto: true}, {provider: "claude"}]); }   // auto rides only on the automatic call
+
 // polling stops at running; navigation only on a transition this page saw
 assert.equal(isPolled(status()), true);
-assert.equal(isPolled(status({state: "running"})), false);
+assert.equal(isPolled(status({state: "running", providers: {claude: {state: "ready"}}})), false);
+// Both: running is not the end while the second provider is not signed in; it is once both are
+{ const both = (codex) => status({preference: "both", requested: ["claude", "codex"], state: "running", activation: "started", intent: true,
+    providers: {claude: {state: "ready"}, codex: {state: codex}}});
+  assert.equal(isPolled(both("signed_out")), true);
+  assert.equal(isPolled(both("ready")), false);
+  assert.deepEqual(setupView(both("signed_out")).rows.map((r) => [r.provider, r.action?.act ?? null]), [["claude", null], ["codex", "connect"]]); }
+// Both asks no provider-first question: the disclosure names Claude as the start and Codex as optional later
+{ const view = setupView(status({preference: "both", requested: ["claude", "codex"], providers: {claude: {state: "signed_out"}, codex: {state: "signed_out"}}}));
+  assert.match(view.disclosure, /once Claude connects\. Connect Codex whenever you like/);
+  assert.doesNotMatch(view.disclosure + view.headline, /choose|which/i); }
 { const running = status({state: "running", activation: "started", navigate: true, room_id: "tsar"});
   assert.equal(shouldNavigate(null, running), false);                            // opened onto a running room: stay on Projects
   assert.equal(shouldNavigate(status({state: "starting"}), running), true);
@@ -88,11 +111,33 @@ assert.equal(hideStart(status({activation: "claimed"})), false);
 assert.equal(hideStart(status({activation: "failed"})), false);
 assert.equal(hideStart(null), false);
 
+// the bundled create is read again on each change of activation, the first answer included, and never on a poll that changes nothing
+assert.deepEqual([startMoved(null, status()), startMoved(status(), status({activation: "claimed"})), startMoved(status({activation: "claimed"}), status({activation: "started"}))], [true, true, true]);
+assert.deepEqual([startMoved(status(), status({intent: true})), startMoved(status(), null)], [false, false]);
+// either order of the two loads is covered, by a read alone: the page resumes a create only from the person's button
+{ const page = readFileSync(new URL("../switchboard/switchboard.mjs", import.meta.url), "utf8");
+  assert.match(page, /if \(bundledId && previewLib\.startMoved\(before, next\)\) follow\(bundledId\);/);
+  assert.match(page, /if \(id\) \{ bundledId = id; track\(id\); \}/);
+  assert.equal(page.match(/client\.resume\(/g).length, 1); }
+
 // the page loads the card by a dynamic import, serves the card's markup, and never sends the person's Start while setup waits
 { const here = new URL("../switchboard/", import.meta.url);
-  assert.match(readFileSync(new URL("switchboard.mjs", here), "utf8"), /import\("\.\/preview\.mjs"\)/);
-  const html = readFileSync(new URL("index.html", here), "utf8");
-  assert.match(html, /<section class="card" id="preview-card" hidden>/);
-  assert.match(html, /id="preview-body"/); }
+  const page = readFileSync(new URL("switchboard.mjs", here), "utf8");
+  assert.match(page, /import\("\.\/preview\.mjs"\)/);
+  assert.match(page, /previewLib\.autoConnect\(next\)/);                                // the page asks the pure rule ...
+  assert.match(page, /previewClient\.connect\(auto, true\)/);                           // ... and makes the one automatic call, with the flag the server claims on
+  // both pages run this module, so both carry the card and every element it binds at load: one missing one throws and the rest never runs
+  const bound = [...page.matchAll(/\$\("([\w-]+)"\)\.addEventListener/g)].map((found) => found[1]);
+  assert.ok(bound.includes("preview-body"));
+  for (const file of ["index.html", "console.html"]) {
+    const html = readFileSync(new URL(file, here), "utf8");
+    assert.match(html, /<section class="card" id="preview-card" hidden>/, file);
+    for (const id of bound) assert.ok(html.includes(`id="${id}"`), `${file}: ${id}`);
+  }
+  assert.match(page, /dataset\.stewardReady = "1";[^\n]*\r?\n\}\s*$/);                  // the ready mark is the last thing the page does
+  assert.match(page, /location\.pathname === "\/console" && !location\.hash && previewLib\.needsCard\(next\)\) location\.hash = "projects"/); }
+// the console turns to the card until a start has been made
+assert.deepEqual(["none", "claimed", "failed", "started"].map((activation) => needsCard(status({activation}))), [true, true, true, false]);
+assert.equal(needsCard(null), false);
 
 console.log("preview setup: ok");

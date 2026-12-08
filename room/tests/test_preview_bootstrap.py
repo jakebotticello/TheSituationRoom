@@ -7,6 +7,7 @@ and the fake answers them from a dict of what the "machine" holds. The vendor CL
 bootstrap.VENDOR_CLI), so these tests pin the classification rule, not a measured vendor output.
 """
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -26,24 +27,42 @@ class Machine:
 
     def __init__(self, base, status=SIGNED):
         self.base, self.ref, self.ports, self.status, self.calls, self.now = base, None, set(), status, [], 0.0
+        self.codex_status = (0, "Logged in using ChatGPT")        # `codex login status`: exit 0 and a line on stderr when logged in (read from its source)
         self.local = base / "local" / "TSaR"
         self.install_code = 0
+        self.pin_code = 0
+        self.room_up, self.restart_code, self.status_text, self.status_code, self.stop_done, self.widen_code = False, 0, None, 0, False, 0      # the bundled room's lifecycle owner, and the widen writer
+        self.register_room = True                                # the host registers the bundled room on the clone when the install starts it
+        self.restarts = []
+        self.ancestor = False                                    # whether the installed ref is part of the clone's history
+        self.envs = []                                           # the env each room.* child was given
         self.installed = []
         self.python = base / "python.exe"
         self.python.write_text("", encoding="utf-8")
+        self.git = base / "tools" / "git.exe"                    # the recorded absolute git: every git call must name this file
+        self.git.parent.mkdir()
+        self.git.write_text("", encoding="utf-8")
 
     def machine_file(self, name, doc):
         path = self.local / "machine" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(doc), encoding="utf-8")
 
-    def runner(self, argv, timeout=None, cwd=None):
+    def runner(self, argv, timeout=None, cwd=None, env=None):
         self.calls.append(list(argv))
         tail = argv[1:]
-        if argv[0] == "git":
+        if tail[:1] == ["-m"] and tail[1] in ("room.install", "room.init", "room.pin_codex", "room.vendor_mcp", "room.bundled_room", "room.room_tasks"):
+            self.envs.append(env)
+        if argv[0] == str(self.git):
+            if "merge-base" in argv:
+                return (0 if self.ancestor else 1), ""
+            if "--git-path" in argv:
+                return 0, ".git/info/exclude"
             return 0, SHA
+        if argv[0] == "git":
+            raise AssertionError(f"a bare git was run: {argv}")
         if argv[0] == "where.exe":
-            return (0 if argv[1] == "git" else 1), argv[1]               # git is on the PATH of the fake machine; nothing else is
+            return 1, argv[1]
         if tail[:2] == ["-m", "room.install"] and "--status" in tail:
             return 0, json.dumps({"current": {"ref": self.ref, "error": None}, "installed": []})
         if tail[:2] == ["-m", "room.install"]:
@@ -53,19 +72,50 @@ class Machine:
             self.ports.add(bootstrap.HOST_PORT)
             trigger = json.loads((self.local / "machine" / "bundled_room.json").read_text(encoding="utf-8"))
             self.machine_file("bundled_room.json", {**trigger, "state": "seeded"})
+            if self.register_room:
+                self.machine_file("rooms.json", {"version": 1, "rooms": {"tsar": {"project_dir": str(self.base / "clone")}}})
             return 0, json.dumps({"action": "installed", "sha": SHA})
+        if tail[:2] == ["-m", "room.bundled_room"] and tail[2] == "widen":
+            if self.widen_code:
+                return self.widen_code, "refused"
+            config = json.loads((self.local / "machine" / "config.json").read_text(encoding="utf-8"))
+            trigger = json.loads((self.local / "machine" / "bundled_room.json").read_text(encoding="utf-8"))
+            if tail[3] not in (trigger["preference"], "both"):                                # the writer refuses before any write
+                return 1, "bundled_room: this narrows or swaps the selection, which setup never does"
+            self.machine_file("config.json", {**config, "vendors": tail[3]})                  # the writer's order: config first, then the seed
+            self.machine_file("bundled_room.json", {**trigger, "preference": tail[3]})
+            return 0, json.dumps({"action": "widened"})
+        if tail[:2] == ["-m", "room.room_tasks"]:
+            if tail[2] == "status":                              # the owner's RoomState object (room_tasks.ps1): up, occupied, error, task_state
+                owner = {"id": tail[3], "up": self.room_up, "occupied": self.room_up, "error": None, "task_state": "Running" if self.room_up else "Missing"}
+                return self.status_code, self.status_text if self.status_text is not None else json.dumps(owner)
+            self.restarts.append(tail[3])
+            if self.restart_code:
+                self.room_up = self.room_up and not self.stop_done           # a restart whose stop completed and whose start failed leaves the room down
+                return self.restart_code, "restart failed"
+            self.room_up = True
+            return 0, json.dumps({"id": tail[3], "up": True})
         if tail[:2] == ["-m", "room.init"]:
             product = tail[tail.index("--product-root") + 1]
-            first, preference = tail[tail.index("--first") + 1], tail[tail.index("--provider") + 1]
-            self.machine_file("config.json", {"product_root": product})
+            preference = tail[tail.index("--provider") + 1]
+            first = "codex" if preference == "codex" else "claude"              # what room.init derives (bundled_room.first_for)
+            self.machine_file("config.json", {"product_root": product, "vendors": preference})
             self.machine_file("bundled_room.json", {"version": 1, "state": "pending", "create_id": None, "reason": None, "roster": [],
                                                     "preference": preference, "first": first})
             return 0, json.dumps({"action": "seeded"})
+        if tail[:2] == ["-m", "room.pin_codex"]:
+            if self.pin_code:
+                return self.pin_code, "schema generation failed"
+            config = json.loads((self.local / "machine" / "config.json").read_text(encoding="utf-8"))
+            self.machine_file("config.json", {**config, "codex_pin": {"exe": tail[tail.index("--exe") + 1], "exe_sha256": "A" * 64, "schema_sha256": "B" * 64}})
+            return 0, json.dumps({"action": "set"})
         if tail[:2] == ["-m", "room.vendor_mcp"]:
             vendor = tail[2].lstrip("-")
             return 0, json.dumps({vendor: "unchanged"})
         if argv[1:3] == ["auth", "status"] and argv[0] == str(self.exe("claude")):
             return self.status
+        if argv[1:3] == ["login", "status"] and argv[0] == str(self.exe("codex")):
+            return self.codex_status
         raise AssertionError(f"unexpected command {argv}")
 
     def exe(self, provider):
@@ -87,7 +137,7 @@ class Machine:
 
     def ctx(self, **kw):
         base = dict(product_root=str(self.base / "clone"), python=str(self.python), runtime_cache=str(self.base / "cache"), universal=str(self.base / "u"),
-                    universal_docs=("A.md", "B.md"), local=self.local, runner=self.runner, popen=self.popen, install=self.install_cli,
+                    universal_docs=("A.md", "B.md"), git=str(self.git), local=self.local, runner=self.runner, popen=self.popen, install=self.install_cli,
                     listening=lambda port: port in self.ports,
                     clock=lambda: self.now, sleep=self.sleep, auth_wait_s=10.0, host_wait_s=4.0, poll_s=2.0)
         return bootstrap.Ctx(**{**base, **kw})
@@ -115,8 +165,8 @@ class FreshRun(Base):
         ctx = self.machine.ctx()
         report = bootstrap.run(ctx)
         self.assertEqual(report.code, 0)
-        self.assertEqual(list(report.rows), ["check", "deps", "seed", "install", "host"])
-        self.assertEqual(self.machine.stage_results(report), {"check": "skipped", "deps": "skipped", "seed": "done", "install": "done", "host": "skipped"})
+        self.assertEqual(list(report.rows), ["check", "deps", "seed", "install", "host", "room"])
+        self.assertEqual(self.machine.stage_results(report), {"check": "skipped", "deps": "skipped", "seed": "done", "install": "done", "host": "skipped", "room": "skipped"})
         self.assertFalse([c for c in self.machine.calls if c[1:2] == ["auth"]])
         self.assertEqual(self.machine.installed, [])                                  # the vendor CLI is the app's to install, never the default run's
         row = self.state(ctx)["stages"]["install"]
@@ -125,7 +175,7 @@ class FreshRun(Base):
     def test_with_auth_the_run_continues_into_auth_and_connect_for_the_first_provider(self):
         report = bootstrap.run(self.machine.ctx(), auth=True)
         self.assertEqual(report.code, 0)
-        self.assertEqual(list(report.rows), ["check", "deps", "seed", "install", "host", "cli:claude", "auth:claude", "connect:claude"])
+        self.assertEqual(list(report.rows), ["check", "deps", "seed", "install", "host", "room", "cli:claude", "auth:claude", "connect:claude"])
         self.assertEqual((report.rows["cli:claude"]["result"], report.rows["auth:claude"]["result"], report.rows["connect:claude"]["result"]),
                          ("done", "skipped", "done"))
         self.assertEqual(self.machine.installed, ["claude"])
@@ -140,17 +190,19 @@ class FreshRun(Base):
         ctx = self.machine.ctx()
         bootstrap.run(ctx)
         init = next(c for c in self.machine.calls if c[1:3] == ["-m", "room.init"])
-        self.assertEqual(init[init.index("--preview"):], ["--preview", "--provider", "claude", "--first", "claude"])
+        self.assertEqual(init[init.index("--preview"):], ["--preview", "--provider", "claude"])
         install = next(c for c in self.machine.calls if c[1:3] == ["-m", "room.install"] and "--status" not in c)
-        self.assertEqual(install[3:], ["main", "--runtime-cache", str(self.machine.base / "cache"), "--start-host"])
+        self.assertEqual(install[3:], [SHA, "--runtime-cache", str(self.machine.base / "cache"), "--start-host", "--force-host"])      # the resolved commit, never a moving name
 
-    def test_a_second_run_changes_nothing(self):
+    def test_a_second_run_reseeds_nothing_and_applies_the_install_again_with_the_host_forced(self):
         bootstrap.run(self.machine.ctx())
-        before = len([c for c in self.machine.calls if "--runtime-cache" in c or "room.init" in c])
+        seeds = len([c for c in self.machine.calls if "room.init" in c])
         report = bootstrap.run(self.machine.ctx())
         self.assertEqual(self.machine.stage_results(report)["seed"], "skipped")
-        self.assertEqual(self.machine.stage_results(report)["install"], "skipped")
-        self.assertEqual(len([c for c in self.machine.calls if "--runtime-cache" in c or "room.init" in c]), before)
+        self.assertEqual(self.machine.stage_results(report)["install"], "done")           # never "skipped": a stale host is only fixed by applying it
+        self.assertEqual(len([c for c in self.machine.calls if "room.init" in c]), seeds)
+        installs = [c for c in self.machine.calls if c[1:3] == ["-m", "room.install"] and "--status" not in c]
+        self.assertEqual((len(installs), all("--force-host" in c for c in installs)), (2, True))
 
 
 class Conflicts(Base):
@@ -163,11 +215,11 @@ class Conflicts(Base):
         self.assertFalse([c for c in self.machine.calls if c[1:3] == ["-m", "room.init"]])
         self.assertEqual(self.state(ctx)["stages"]["check"]["result"], "refused")
 
-    def test_a_different_installed_version_is_refused_and_not_replaced(self):
+    def test_an_installed_version_that_is_not_part_of_this_clone_is_refused_and_not_replaced(self):
         self.machine.ref = OTHER
         report = bootstrap.run(self.machine.ctx())
         self.assertEqual(report.code, 1)
-        self.assertIn("already installed", report.rows["check"]["detail"])
+        self.assertIn("not an earlier version of this clone", report.rows["check"]["detail"])
         self.assertFalse([c for c in self.machine.calls if "--runtime-cache" in c])
 
     def test_a_machine_seeded_for_something_else_or_partly_seeded_is_refused(self):
@@ -180,11 +232,16 @@ class Conflicts(Base):
         self.assertIn("seeded for something else", report.rows["seed"]["detail"])
         self.assertFalse([c for c in self.machine.calls if c[1:3] == ["-m", "room.init"]])
 
-    def test_a_different_provider_choice_than_the_seed_holds_is_a_refusal_not_a_rewrite(self):
-        bootstrap.run(self.machine.ctx())
-        report = bootstrap.run(self.machine.ctx(providers=("claude", "codex"), oc_vendor="codex"))
-        self.assertEqual(report.code, 1)
-        self.assertIn("seeded for something else", report.rows["seed"]["detail"])
+    def test_narrowing_and_a_swap_are_named_refusals_and_change_nothing(self):
+        for held, wanted in ((("claude", "codex"), ("claude",)), (("claude", "codex"), ("codex",)), (("claude",), ("codex",)), (("codex",), ("claude",))):
+            with self.subTest(held=held, wanted=wanted):
+                self.setUp()
+                bootstrap.run(self.machine.ctx(providers=held))
+                before = {name: (self.machine.local / "machine" / name).read_bytes() for name in ("config.json", "bundled_room.json")}
+                report = bootstrap.run(self.machine.ctx(providers=wanted))
+                self.assertEqual((report.code, list(report.rows)[-1]), (1, "seed"))
+                self.assertIn("narrows or swaps the selection", report.rows["seed"]["detail"])          # the writer's own words: setup keeps no copy of the rule
+                self.assertEqual({name: (self.machine.local / "machine" / name).read_bytes() for name in before}, before)
 
     def test_the_state_file_is_a_report_never_an_input(self):
         ctx = self.machine.ctx()
@@ -205,14 +262,48 @@ class Failures(Base):
         report = bootstrap.run(self.machine.ctx())
         self.assertEqual(report.code, 2)
         self.assertEqual(list(report.rows)[-1], "install")
-        self.assertIn("previous version is untouched", report.rows["install"]["hint"])
+        detail = report.rows["install"]["detail"]
+        self.assertIn(f"requested {SHA[:8]}, selected none, host not answering", detail)         # read back from room.install --status, not assumed
+        for claim in ("untouched", "did not select"):
+            self.assertNotIn(claim, detail + report.rows["install"]["hint"])
+
+    def test_a_failure_after_the_new_version_was_selected_reports_the_selection_it_left(self):
+        real = self.machine.runner
+
+        def selects_then_fails(argv, timeout=None, cwd=None, env=None):
+            if argv[1:3] == ["-m", "room.install"] and "--status" not in argv:
+                real(argv, timeout, cwd, env)                    # the new version is selected and the host listens, then the steward move fails
+                return 1, "steward move failed"
+            return real(argv, timeout, cwd, env)
+
+        report = bootstrap.run(self.machine.ctx(runner=selects_then_fails))
+        self.assertEqual(report.code, 2)
+        self.assertIn(f"requested {SHA[:8]}, selected {SHA[:8]}, host answering", report.rows["install"]["detail"])
+
+    def test_an_unreadable_status_after_a_failed_install_says_the_selection_is_unconfirmed(self):
+        real = self.machine.runner
+
+        def no_status(argv, timeout=None, cwd=None, env=None):
+            out = real(argv, timeout, cwd, env)
+            if argv[1:3] == ["-m", "room.install"] and "--status" not in argv:
+                tried.append(argv)
+            if tried and argv[1:3] == ["-m", "room.install"] and "--status" in argv:
+                return 1, "not json"                              # the read-back after the failed install
+            return out
+
+        tried = []
+
+        self.machine.install_code = 1
+        report = bootstrap.run(self.machine.ctx(runner=no_status))
+        self.assertEqual(report.code, 2)
+        self.assertIn("selection is unconfirmed", report.rows["install"]["detail"])
 
     def test_a_host_that_never_comes_up_fails_after_its_bound(self):
         self.machine.ports.clear()
         real = self.machine.runner
 
-        def no_listener(argv, timeout=None, cwd=None):
-            out = real(argv, timeout, cwd)
+        def no_listener(argv, timeout=None, cwd=None, env=None):
+            out = real(argv, timeout, cwd, env)
             self.machine.ports.clear()
             return out
 
@@ -278,10 +369,10 @@ class SignIn(Base):
         self.assertEqual(bootstrap.probe("claude", self.machine.runner, self.machine.local), "signed_in")        # a bare state word, none of the body
 
     def test_a_cli_missing_at_the_auth_stage_is_a_failed_step_with_an_install_hint(self):
-        def absent(argv, timeout=None, cwd=None):
+        def absent(argv, timeout=None, cwd=None, env=None):
             if argv[1:3] == ["auth", "status"]:
                 raise FileNotFoundError("no claude")
-            return self.machine.runner(argv, timeout, cwd)
+            return self.machine.runner(argv, timeout, cwd, env)
 
         report = bootstrap.run(self.machine.ctx(runner=absent), auth=True)
         self.assertEqual((report.code, report.rows["auth:claude"]["result"]), (2, "failed"))
@@ -301,7 +392,9 @@ class SignIn(Base):
         self.assertEqual(calls, [[str(self.machine.exe("claude")), "auth", "login"]])
         with self.assertRaises(bootstrap.Failed):
             bootstrap.start_login("claude", broken, self.machine.local)
-        with self.assertRaises(bootstrap.Refusal):
+        with self.assertRaises(bootstrap.Refusal):                                       # a provider with no sign-in command at all
+            bootstrap.start_login("gemini", broken, self.machine.local)
+        with self.assertRaises(bootstrap.Failed):                                        # Codex has one now; with no recorded CLI it will not start
             bootstrap.start_login("codex", broken, self.machine.local)
 
     def test_a_failed_cli_install_is_exit_two_with_its_hint_and_stops_before_sign_in(self):
@@ -329,30 +422,269 @@ class SignIn(Base):
     def test_a_refused_vendor_entry_is_a_named_refusal(self):
         real = self.machine.runner
 
-        def refuses(argv, timeout=None, cwd=None):
-            return (0, json.dumps({"claude": "refused: a different entry"})) if "room.vendor_mcp" in argv else real(argv, timeout, cwd)
+        def refuses(argv, timeout=None, cwd=None, env=None):
+            return (0, json.dumps({"claude": "refused: a different entry"})) if "room.vendor_mcp" in argv else real(argv, timeout, cwd, env)
 
         report = bootstrap.run(self.machine.ctx(runner=refuses), auth=True)
         self.assertEqual((report.code, report.rows["connect:claude"]["result"]), (1, "refused"))
 
 
 class Providers(Base):
-    def test_both_runs_auth_and_connect_for_the_first_provider_only(self):
+    def test_both_runs_auth_and_connect_for_claude_only_and_pins_codex_before_the_host(self):
         report = bootstrap.run(self.machine.ctx(providers=("claude", "codex")), auth=True)
-        self.assertEqual([n for n in report.rows if ":" in n], ["cli:claude", "auth:claude", "connect:claude"])
+        self.assertEqual([n for n in report.rows if ":" in n], ["cli:codex", "pin:codex", "cli:claude", "auth:claude", "connect:claude"])
+        self.assertEqual(list(report.rows)[:7], ["check", "deps", "seed", "cli:codex", "pin:codex", "install", "host"])
 
-    def test_a_codex_first_run_refuses_by_name_until_its_status_command_is_measured(self):
+    def test_a_codex_first_run_reads_codex_status_through_its_recorded_exe_and_connects_it(self):
         report = bootstrap.run(self.machine.ctx(providers=("codex",)), auth=True)
-        self.assertEqual(report.code, 1)
-        self.assertIn("not measured", report.rows["auth:codex"]["detail"])
+        self.assertEqual(report.code, 0)
+        self.assertEqual(list(report.rows), ["check", "deps", "seed", "cli:codex", "pin:codex", "install", "host", "room", "auth:codex", "connect:codex"])
+        self.assertIn([str(self.machine.exe("codex")), "login", "status"], self.machine.calls)
         init = next(c for c in self.machine.calls if c[1:3] == ["-m", "room.init"])
-        self.assertEqual(init[init.index("--provider"):], ["--provider", "codex", "--first", "codex"])
+        self.assertEqual(init[init.index("--provider"):], ["--provider", "codex"])
+        self.assertEqual(list(report.rows).count("cli:codex"), 1)                       # the auth branch adds no second cli stage for a pinned provider
 
-    def test_the_preference_is_the_selection_and_a_first_outside_it_is_refused(self):
+    def test_the_preference_is_the_selection_and_the_first_provider_is_derived_from_it(self):
         self.assertEqual([self.machine.ctx(providers=p).preference for p in (("claude",), ("codex",), ("codex", "claude"))], ["claude", "codex", "both"])
-        for kw in ({"providers": ("claude",), "oc_vendor": "codex"}, {"providers": ()}, {"providers": ("gemini",)}, {"providers": ("claude", "claude")}):
+        self.assertEqual([self.machine.ctx(providers=p).oc_vendor for p in (("claude",), ("codex",), ("codex", "claude"), ("claude", "codex"))],
+                         ["claude", "codex", "claude", "claude"])                        # Codex only for a Codex-only selection, never first by position
+        for kw in ({"providers": ()}, {"providers": ("gemini",)}, {"providers": ("claude", "claude")}):
             with self.subTest(kw=kw), self.assertRaises(bootstrap.Refusal):
                 self.machine.ctx(**kw)
+
+
+class CodexPin(Base):
+    def test_a_codex_run_installs_then_pins_the_recorded_exe_before_install_and_the_host(self):
+        ctx = self.machine.ctx(providers=("codex",))
+        report = bootstrap.run(ctx)
+        self.assertEqual((report.code, list(report.rows)), (0, ["check", "deps", "seed", "cli:codex", "pin:codex", "install", "host", "room"]))
+        self.assertEqual(self.machine.installed, ["codex"])
+        pin = next(c for c in self.machine.calls if c[1:3] == ["-m", "room.pin_codex"])
+        self.assertEqual(pin[3:], ["--exe", str(self.machine.exe("codex"))])              # the recorded exe, no --replace
+        order = [c[1:3] for c in self.machine.calls if c[1:3] in (["-m", "room.pin_codex"], ["-m", "room.install"]) and "--status" not in c]
+        self.assertEqual(order[:2], [["-m", "room.pin_codex"], ["-m", "room.install"]])   # the pin is written before the host can start
+        self.assertFalse([c for c in self.machine.calls if c[1:2] == ["auth"]])
+
+    def test_claude_only_has_no_cli_or_pin_stage(self):
+        report = bootstrap.run(self.machine.ctx())
+        self.assertFalse([n for n in report.rows if ":" in n])
+        self.assertFalse([c for c in self.machine.calls if "room.pin_codex" in c])
+
+    def test_a_second_run_with_the_pin_in_place_pins_nothing_again(self):
+        bootstrap.run(self.machine.ctx(providers=("codex",)))
+        before = len(self.machine.installed)
+        report = bootstrap.run(self.machine.ctx(providers=("codex",)))
+        self.assertEqual(self.machine.stage_results(report)["pin:codex"], "skipped")
+        self.assertEqual(len([c for c in self.machine.calls if "room.pin_codex" in c]), 1)
+        self.assertEqual(len(self.machine.installed), before)                             # the recorded CLI is present: install_step is not asked again
+
+    def test_a_different_pin_already_set_is_a_named_refusal_and_nothing_is_replaced(self):
+        bootstrap.run(self.machine.ctx(providers=("codex",)))
+        config = json.loads((self.machine.local / "machine" / "config.json").read_text(encoding="utf-8"))
+        self.machine.machine_file("config.json", {**config, "codex_pin": {**config["codex_pin"], "exe": str(self.machine.base / "other" / "codex.exe")}})
+        report = bootstrap.run(self.machine.ctx(providers=("codex",)))
+        self.assertEqual((report.code, report.rows["pin:codex"]["result"]), (1, "refused"))
+        self.assertIn("different build", report.rows["pin:codex"]["detail"])
+        self.assertNotIn("install", report.rows)
+
+    def test_a_failed_pin_is_exit_two_and_the_host_is_never_started(self):
+        self.machine.pin_code = 1
+        report = bootstrap.run(self.machine.ctx(providers=("codex",)))
+        self.assertEqual((report.code, list(report.rows)[-1]), (2, "pin:codex"))
+        self.assertFalse([c for c in self.machine.calls if c[1:3] == ["-m", "room.install"] and "--status" not in c])
+
+
+class Update(Base):
+    def test_an_older_installed_version_in_this_clones_history_is_updated(self):
+        self.machine.ref, self.machine.ancestor = OTHER, True
+        self.machine.ports.add(bootstrap.HOST_PORT)
+        self.machine.machine_file("config.json", {"product_root": str(self.machine.base / "clone"), "vendors": "claude"})
+        self.machine.machine_file("bundled_room.json", {"version": 1, "state": "seeded", "create_id": "ab" * 16, "reason": None, "roster": [],
+                                                        "preference": "claude", "first": "claude"})
+        report = bootstrap.run(self.machine.ctx())
+        self.assertEqual((report.code, self.machine.stage_results(report)),
+                         (0, {"check": "skipped", "deps": "skipped", "seed": "skipped", "install": "done", "host": "skipped", "room": "skipped"}))
+        install = next(c for c in self.machine.calls if c[1:3] == ["-m", "room.install"] and "--status" not in c)
+        self.assertEqual(install[3], SHA)
+        self.assertIn("merge-base", next(c for c in self.machine.calls if c[0] == str(self.machine.git) and "merge-base" in c))
+        self.assertEqual(self.machine.ref, SHA)
+        trigger = json.loads((self.machine.local / "machine" / "bundled_room.json").read_text(encoding="utf-8"))
+        self.assertEqual(trigger["create_id"], "ab" * 16)                                 # the seed is never redone
+
+    def test_the_same_version_runs_the_install_again_whether_its_host_is_running_or_stopped(self):
+        bootstrap.run(self.machine.ctx())
+        for host_running in (True, False):
+            with self.subTest(host_running=host_running):
+                self.machine.ports.clear()
+                self.machine.ports.update({bootstrap.HOST_PORT} if host_running else set())
+                report = bootstrap.run(self.machine.ctx())
+                self.assertEqual((report.code, self.machine.stage_results(report)["install"]), (0, "done"))
+
+    def test_the_sample_rooms_files_are_excluded_in_the_clone_adding_only_the_missing_lines(self):
+        exclude = self.machine.base / "clone" / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True)
+        exclude.write_text("# mine\n/CLAUDE.md", encoding="utf-8")                        # the person's own line, and no final newline
+        bootstrap.run(self.machine.ctx())
+        bootstrap.run(self.machine.ctx())
+        self.assertEqual(exclude.read_text(encoding="utf-8").splitlines(), ["# mine", *bootstrap.ROOM_FILES])
+
+    def test_every_git_call_and_every_room_child_uses_the_recorded_git(self):
+        bootstrap.run(self.machine.ctx(providers=("claude", "codex")), auth=True)
+        self.assertTrue([c for c in self.machine.calls if c[0] == str(self.machine.git)])
+        self.assertFalse([c for c in self.machine.calls if c[0] == "git"])               # the fake raises on a bare git; none was run
+        folder = str(self.machine.git.parent)
+        self.assertTrue(self.machine.envs and all(env["PATH"].split(os.pathsep)[0] == folder for env in self.machine.envs))
+
+
+class Widening(Base):
+    """Claude -> Both and Codex -> Both are the one change a seeded machine takes, through the widen writer; the rest of the seed stays."""
+
+    def seed_held(self, providers):
+        ctx = self.machine.ctx(providers=providers)
+        bootstrap.run(ctx)
+        trigger = json.loads((self.machine.local / "machine" / "bundled_room.json").read_text(encoding="utf-8"))
+        self.machine.machine_file("bundled_room.json", {**trigger, "create_id": "ab" * 16})            # a seeded room that was created
+        return trigger["first"]
+
+    def held(self):
+        read = lambda name: json.loads((self.machine.local / "machine" / name).read_text(encoding="utf-8"))
+        return read("bundled_room.json"), read("config.json")
+
+    def widen_calls(self):
+        return [c for c in self.machine.calls if c[1:4] == ["-m", "room.bundled_room", "widen"]]
+
+    def test_claude_to_both_and_codex_to_both_widen_and_keep_first_create_and_the_one_seed(self):
+        for held, first in ((("claude",), "claude"), (("codex",), "codex")):
+            with self.subTest(held=held):
+                self.setUp()
+                self.assertEqual(self.seed_held(held), first)
+                report = bootstrap.run(self.machine.ctx(providers=("claude", "codex")))
+                self.assertEqual((report.code, report.rows["seed"]["result"]), (0, "done"))
+                self.assertEqual([c[4] for c in self.widen_calls()], ["both"])
+                trigger, config = self.held()
+                self.assertEqual((trigger["preference"], trigger["first"], trigger["create_id"], config["vendors"]), ("both", first, "ab" * 16, "both"))
+                self.assertEqual(len([c for c in self.machine.calls if c[1:3] == ["-m", "room.init"]]), 1)       # never reseeded
+
+    def test_an_unchanged_rerun_after_codex_to_both_accepts_the_kept_first_and_widens_nothing_more(self):
+        self.seed_held(("codex",))
+        bootstrap.run(self.machine.ctx(providers=("claude", "codex")))
+        report = bootstrap.run(self.machine.ctx(providers=("claude", "codex")))
+        self.assertEqual((report.code, report.rows["seed"]["result"]), (0, "skipped"))
+        self.assertEqual(len(self.widen_calls()), 1)
+        self.assertEqual(self.machine.ctx(providers=("claude", "codex")).oc_vendor, "codex")      # the chair stays on Codex though Claude is selected
+
+    def test_a_machine_seeded_before_the_vendors_setting_takes_it_by_the_same_writer(self):
+        self.seed_held(("claude",))
+        config = self.held()[1]
+        del config["vendors"]
+        self.machine.machine_file("config.json", config)
+        report = bootstrap.run(self.machine.ctx())
+        self.assertEqual((report.code, report.rows["seed"]["result"], [c[4] for c in self.widen_calls()]), (0, "done", ["claude"]))
+        self.assertEqual(self.held()[1]["vendors"], "claude")
+
+    def test_a_widen_the_last_run_left_half_done_is_finished(self):
+        """The writer puts `vendors` in the config first, then the preference in the seed: config both over a single seed is that gap."""
+        self.seed_held(("claude",))
+        self.machine.machine_file("config.json", {**self.held()[1], "vendors": "both"})
+        report = bootstrap.run(self.machine.ctx(providers=("claude", "codex")))
+        self.assertEqual((report.code, [c[4] for c in self.widen_calls()]), (0, ["both"]))
+        self.assertEqual((self.held()[0]["preference"], self.held()[1]["vendors"]), ("both", "both"))
+
+    def test_a_vendors_setting_that_matches_neither_the_seed_nor_the_wanted_both_is_foreign_and_refused(self):
+        for providers, vendors in ((("claude", "codex"), "codex"), (("claude",), "both"), (("claude",), "codex")):
+            with self.subTest(providers=providers, vendors=vendors):
+                self.setUp()
+                self.seed_held(("claude",))
+                self.machine.machine_file("config.json", {**self.held()[1], "vendors": vendors})
+                report = bootstrap.run(self.machine.ctx(providers=providers))
+                self.assertEqual((report.code, list(report.rows)[-1]), (1, "seed"))
+                self.assertIn("vendors setting", report.rows["seed"]["detail"])
+                self.assertFalse(self.widen_calls())
+
+    def test_a_widen_the_writer_refuses_is_a_named_refusal_and_stops_before_the_install(self):
+        self.seed_held(("claude",))
+        self.machine.widen_code = 1
+        report = bootstrap.run(self.machine.ctx(providers=("claude", "codex")))
+        self.assertEqual((report.code, list(report.rows)[-1]), (1, "seed"))
+        self.assertIn("widen refused", report.rows["seed"]["detail"])
+
+
+class RoomRefresh(Base):
+    """After the host, a bundled room its lifecycle owner proves RUNNING is restarted so it reads the current machine config; a stopped one stays stopped."""
+
+    def test_a_running_room_is_restarted_through_its_owner_after_the_install_and_the_host(self):
+        bootstrap.run(self.machine.ctx())
+        self.machine.room_up = True
+        self.machine.calls.clear()
+        report = bootstrap.run(self.machine.ctx())
+        self.assertEqual((report.code, report.rows["room"]["result"], self.machine.restarts), (0, "done", ["tsar"]))
+        kinds = [c[2] for c in self.machine.calls if c[1] == "-m" and c[2] in ("room.install", "room.room_tasks") and "--status" not in c]
+        self.assertEqual(kinds, ["room.install", "room.room_tasks", "room.room_tasks"])            # install, then status, then restart
+
+    def test_a_stopped_room_stays_stopped_and_so_does_a_machine_with_no_registered_room(self):
+        bootstrap.run(self.machine.ctx())
+        report = bootstrap.run(self.machine.ctx())
+        self.assertEqual((report.rows["room"]["result"], self.machine.restarts), ("skipped", []))
+        self.machine.register_room = False
+        self.machine.machine_file("rooms.json", {"version": 1, "rooms": {"other": {"project_dir": str(self.machine.base / "elsewhere")}}})
+        self.machine.room_up = True
+        self.machine.calls.clear()
+        report = bootstrap.run(self.machine.ctx())
+        self.assertEqual((report.rows["room"]["result"], self.machine.restarts), ("skipped", []))
+        self.assertFalse([c for c in self.machine.calls if "room.room_tasks" in c])
+
+    def test_a_status_that_cannot_be_read_fails_by_name_and_restarts_nothing(self):
+        bootstrap.run(self.machine.ctx())
+        for text in ("not json", json.dumps({"id": "tsar"}), json.dumps({"up": "yes"}), ""):
+            with self.subTest(text=text):
+                self.machine.status_text = text
+                report = bootstrap.run(self.machine.ctx())
+                self.assertEqual((report.code, list(report.rows)[-1], report.rows["room"]["result"]), (2, "room", "failed"))
+                self.assertEqual(self.machine.restarts, [])
+
+    def test_an_owner_answer_that_is_not_a_clean_stopped_or_running_fails_by_name_and_restarts_nothing(self):
+        """The owner's real RoomState can exit 0 with an error, a port held by another room or several listeners, or a Running task with nothing answering."""
+        bootstrap.run(self.machine.ctx())
+        wrong = {"id": "tsar", "up": False, "occupied": True, "error": "port 8790 reports room_id 'other', expected 'tsar'", "task_state": "Ready"}
+        cases = ({**wrong}, {**wrong, "error": "port 8790 has multiple listeners"}, {**wrong, "error": "port 8790 answered without a readable room identity: x"},
+                 {**wrong, "error": None}, {"id": "tsar", "up": False, "occupied": False, "error": None, "task_state": "Running"},
+                 {"id": "tsar", "up": True, "occupied": True, "error": "port 8790 has multiple listeners", "task_state": "Running"})
+        for owner in cases:
+            with self.subTest(owner=owner):
+                self.machine.status_text = json.dumps(owner)
+                report = bootstrap.run(self.machine.ctx())
+                self.assertEqual((report.code, list(report.rows)[-1], report.rows["room"]["result"]), (2, "room", "failed"))
+                self.assertEqual(self.machine.restarts, [])
+        self.machine.status_text, self.machine.status_code = json.dumps({"id": "tsar", "up": True, "occupied": True, "error": None, "task_state": "Running"}), 1
+        self.assertEqual(bootstrap.run(self.machine.ctx()).code, 2)             # a valid object with a non-zero exit is not trusted either
+        self.assertEqual(self.machine.restarts, [])
+
+    def test_a_clean_stopped_answer_is_a_stopped_room_whatever_its_task_state(self):
+        bootstrap.run(self.machine.ctx())
+        for task in ("Missing", "Ready", "Disabled"):
+            with self.subTest(task=task):
+                self.machine.status_text = json.dumps({"id": "tsar", "up": False, "occupied": False, "error": None, "task_state": task})
+                report = bootstrap.run(self.machine.ctx())
+                self.assertEqual((report.code, report.rows["room"]["result"], self.machine.restarts), (0, "skipped", []))
+
+    def test_a_restart_whose_stop_succeeded_and_start_failed_is_a_named_failure_and_the_stopped_room_is_never_started(self):
+        bootstrap.run(self.machine.ctx())
+        self.machine.room_up, self.machine.restart_code, self.machine.stop_done = True, 1, True
+        report = bootstrap.run(self.machine.ctx())
+        row = report.rows["room"]
+        self.assertEqual((report.code, row["result"], self.machine.room_up), (2, "failed", False))
+        self.assertIn("cockpit", row["hint"])
+        self.assertIn("may now be stopped", row["detail"])
+        for claim in ("untouched", "run setup again", "retries", "repair"):
+            self.assertNotIn(claim, row["detail"] + row["hint"])
+        report = bootstrap.run(self.machine.ctx())                        # the person's stopped room stays stopped: nothing starts it
+        self.assertEqual((report.code, report.rows["room"]["result"], self.machine.restarts), (0, "skipped", ["tsar"]))
+
+    def test_widening_a_running_room_restarts_it_so_it_reads_the_new_selection(self):
+        bootstrap.run(self.machine.ctx())
+        self.machine.room_up = True
+        report = bootstrap.run(self.machine.ctx(providers=("claude", "codex")))
+        self.assertEqual((report.code, self.machine.restarts), (0, ["tsar"]))
 
 
 class Cli(Base):
@@ -367,6 +699,14 @@ class Cli(Base):
                 self.assertEqual(bootstrap.main(argv), 0)
                 self.assertEqual(bootstrap.main([*argv, "--with-auth"]), 0)
         self.assertEqual(parsed, [(None, False), (None, True)])
+
+    def test_git_is_a_recorded_file_and_the_oc_vendor_flag_is_gone(self):
+        argv = ["run", "--product-root", str(self.machine.base), "--runtime-cache", "c", "--universal", "u", "--universal-docs", "A.md"]
+        with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(self.machine.base)}), mock.patch.object(bootstrap, "run", lambda ctx, only=None, auth=False: bootstrap.Report()):
+            self.assertEqual(bootstrap.main([*argv, "--git", str(self.machine.base / "no" / "git.exe")]), 1)      # not a file: a named refusal
+            self.assertEqual(bootstrap.main([*argv, "--git", str(self.machine.git)]), 0)
+            with self.assertRaises(SystemExit):
+                bootstrap.main([*argv, "--oc-vendor", "claude"])                                                   # the first provider is derived, never passed
 
 
 if __name__ == "__main__":

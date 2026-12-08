@@ -49,6 +49,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
+from . import os_tls
 from .codeboard_language_catalog import Unavailable, read_manifest
 
 MANIFEST = Path(__file__).resolve().parents[1] / "codeboard" / "runtime-manifest.json"
@@ -114,7 +115,7 @@ def verify(manifest, cache):
             raise CacheError(why)
 
 
-def prepare(manifest, cache, open_url=urllib.request.urlopen):
+def prepare(manifest, cache, open_url=os_tls.urlopen):
     """-> {artifact name: "kept" | "fetched"}."""
     cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True)

@@ -102,6 +102,7 @@ UNIVERSAL_DOCS = tuple(_MACHINE.get("universal_docs", ()))
 # when absent: there is no default build, and room/codex.py refuses to launch one by name until a registered candidate or a pin names it.
 CODEX_HOME = _MACHINE.get("codex_home")
 CODEX_PIN = _MACHINE.get("codex_pin", {})
+VENDORS = _MACHINE.get(machine_config.VENDORS_KEY)      # the vendor(s) the person selected (claude, codex, both), read once; None when absent: today's behaviour (models.selected_vendor)
 # P49-21: the one folder every chair may reach, read once like the root. None when absent: resolve.Roots then takes this room's own tree.
 PROJECTS_ROOT_CFG = _MACHINE.get("projects_root")
 CANON_SOURCES = {

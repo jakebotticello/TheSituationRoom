@@ -143,6 +143,16 @@ def own_rows(agents, seating, occupancy):
     return [row for row in agents if row.get("session_id") in own]
 
 
+def claude_needed(chairs, occupancy):
+    """Whether a pass outside the dev room has a use for `claude agents --json`: a seat configured for Claude, or a Claude successor booting for
+    a seat that is not yet one (the registry takes the new vendor only at promotion). With neither, the list names nothing of this room's, and a
+    Codex-only PC has no claude CLI to ask: that raise cost the whole pass, so no seat row was ever published. Asked every pass: seats change."""
+    if any(c.vendor == "claude" for c in chairs.values()):
+        return True
+    return occupancy is not None and any(getattr(getattr(occupancy.ref(chair, "candidate"), "adapter", None), "vendor", None) == "claude"
+                                         for chair in chairs)
+
+
 def build_roster(store, run=None, clock=time.time):
     """ROSTER ROW list. Raises on an unreadable source (after STALE_MAX_S of serving the last good one); declaration-
     store trouble is reported per row. `run` and `clock` are for tests."""

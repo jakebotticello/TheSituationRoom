@@ -30,12 +30,19 @@ import tempfile
 import urllib.request
 import zlib
 
+from . import os_tls
+
 PROBE_STATES = ("missing_cli", "signed_out", "signed_in", "failed")     # the closed answer of probe(); the app adds its own connecting, pin and ready
+PIN_REQUIRED = ("codex",)      # the providers whose build is pinned in the machine config before any host or room boots; readiness needs the pin too
 # vendor -> (the CLI's signed-in status argv, the argv that opens its official sign-in); the first word is the vendor's name, replaced by the recorded exe.
 # Claude's shapes are from its CLI reference (`claude auth status`: JSON, exit 0 when logged in and 1 when not; read from the docs, never run on this
-# box). Codex is absent: its probe is app-owned, read from the pinned CLI's source or docs, and never run raw by a chair.
-VENDOR_CLI = {"claude": (("claude", "auth", "status"), ("claude", "auth", "login"))}
+# box). Codex's are read from the pinned CLI's own source (rust-v0.174.0, codex-rs/cli/src/login.rs and main.rs; read, never run by a chair):
+# `codex login status` exits 0 for every logged-in mode and 1 for both "Not logged in" and an error, with its words on stderr; `codex login` with no
+# subcommand is the browser flow. The exact words are unmeasured on the candidate, so anything else reads failed, never signed_in.
+VENDOR_CLI = {"claude": (("claude", "auth", "status"), ("claude", "auth", "login")), "codex": (("codex", "login", "status"), ("codex", "login"))}
 AUTH_METHODS = ("claude.ai", "oauth_token", "api_key", "api_key_helper", "third_party")      # `claude auth status` authMethod values besides "none"
+CODEX_SIGNED_IN = ("Logged in using ", "API key configured")      # the first words of `codex login status`'s lines when it exits 0
+CODEX_SIGNED_OUT = "Not logged in"                                # the whole line it prints, with exit 1, when nobody is signed in
 
 # What install_step downloads: read from the vendors' own release files (Claude: manifest.json of 2.1.332, platforms.win32-x64; Codex: the rust-v0.174.0
 # release, codex-package_SHA256SUMS and GitHub's asset digest agree). A new candidate changes this table and nothing else decides a version.
@@ -131,21 +138,8 @@ def vendor_selected(provider, local=None):
     return provider in VENDOR_INSTALL and _folder(provider, local).exists()
 
 
-def probe(provider, runner=run_command, local=None):
-    """-> one of PROBE_STATES, and never the CLI's own text. signed_in only on exit 0 AND a JSON object whose authMethod is one of AUTH_METHODS; exit 1
-    is signed_out; no recorded CLI is missing_cli; anything else (it will not run, another exit code, an exit 0 whose body is not that object)
-    is failed, never signed_in. Raises Refusal for a provider whose status command is not measured."""
-    if provider not in VENDOR_CLI:
-        raise Refusal(f"{provider}: its signed-in status command is not measured yet", "Codex activation is its own item")
-    exe = vendor_exe(provider, local)
-    if exe is None:
-        return "missing_cli"
-    try:
-        code, text = runner([str(exe), *VENDOR_CLI[provider][0][1:]], timeout=PROBE_TIMEOUT_S)
-    except FileNotFoundError:
-        return "missing_cli"
-    except (OSError, subprocess.SubprocessError):
-        return "failed"
+def _read_claude(code, text):
+    """`claude auth status`: exit 1 is signed_out; signed_in only on exit 0 AND a JSON object whose authMethod is one of AUTH_METHODS."""
     if code == 1:
         return "signed_out"
     try:
@@ -156,11 +150,40 @@ def probe(provider, runner=run_command, local=None):
     return "signed_in" if method in AUTH_METHODS else "signed_out" if method == "none" else "failed"
 
 
+def _read_codex(code, text):
+    """`codex login status`: signed_in only on exit 0 AND a line that opens as a logged-in mode does; signed_out only on exit 1 AND the line "Not logged in"
+    (exit 1 is also what an error exits with, and that is failed). The output may carry other lines (warnings, config notes): only these are read."""
+    lines = [line.strip() for line in text.splitlines()]
+    if code == 0 and any(line.startswith(CODEX_SIGNED_IN) for line in lines):
+        return "signed_in"
+    return "signed_out" if code == 1 and CODEX_SIGNED_OUT in lines else "failed"
+
+
+_READERS = {"claude": _read_claude, "codex": _read_codex}
+
+
+def probe(provider, runner=run_command, local=None):
+    """-> one of PROBE_STATES, and never the CLI's own text. The provider's reader judges the exit code and words (_read_claude, _read_codex); no recorded
+    CLI is missing_cli; a CLI that will not run or answers anything else is failed, never signed_in. Raises Refusal for a provider with no status command."""
+    if provider not in VENDOR_CLI:
+        raise Refusal(f"{provider}: it has no signed-in status command", "show the Desk")
+    exe = vendor_exe(provider, local)
+    if exe is None:
+        return "missing_cli"
+    try:
+        code, text = runner([str(exe), *VENDOR_CLI[provider][0][1:]], timeout=PROBE_TIMEOUT_S)
+    except FileNotFoundError:
+        return "missing_cli"
+    except (OSError, subprocess.SubprocessError):
+        return "failed"
+    return _READERS[provider](code, text)
+
+
 def start_login(provider, popen=subprocess.Popen, local=None):
     """Open the vendor's own sign-in and return at once: the person completes it in their browser, and the caller reads the result with probe().
-    Every call is a fresh attempt. Raises Refusal for an unmeasured provider, Failed when there is no recorded CLI or it will not start."""
+    Every call is a fresh attempt. Raises Refusal for a provider with no sign-in command, Failed when there is no recorded CLI or it will not start."""
     if provider not in VENDOR_CLI:
-        raise Refusal(f"{provider}: its sign-in command is not measured yet", "Codex activation is its own item")
+        raise Refusal(f"{provider}: it has no sign-in command", "show the Desk")
     exe = vendor_exe(provider, local)
     if exe is None:
         raise Failed(f"{provider}'s sign-in would not start (no installed command line)", "install its command line first")
@@ -171,7 +194,7 @@ def start_login(provider, popen=subprocess.Popen, local=None):
         raise Failed(f"{provider}'s sign-in would not start ({type(exc).__name__})", "install its command line first") from None
 
 
-def _fetch(pin, dest, progress, open_url=urllib.request.urlopen):
+def _fetch(pin, dest, progress, open_url=os_tls.urlopen):
     """Stream the pinned URL into `dest`, never past the pinned size. Only the transport failing is a Failed here; what arrived is judged by _verify."""
     request = urllib.request.Request(pin["url"], headers={"User-Agent": "tsar-preview-setup"})
     try:

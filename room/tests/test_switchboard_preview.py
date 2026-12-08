@@ -43,7 +43,13 @@ class Base(unittest.TestCase):
         self.resume_view = {"outcome": "waiting", "steps": []}
         self.resume_raises = None
         self.deps = po.Deps(probe=lambda p: self.probes[p], start_login=self.logins.append, install_step=self.installs.append,
-                            read_seed=lambda: self.seed, pin_ready=lambda p: self.pins[p], resume=self.resume, errors=(FakeError,))
+                            read_seed=lambda: self.seed, pin_ready=lambda p: self.pins[p], resume=self.resume, register=self.register,
+                            errors=(FakeError,))
+        self.registered, self.register_answer = [], "written"
+
+    def register(self, provider):
+        self.registered.append((provider, len(self.resumes)))      # how many starts had run when it was written
+        return self.register_answer
 
     def resume(self, server, create_id):
         self.resumes.append(create_id)
@@ -138,15 +144,72 @@ class Connect(Base):
         out = po.connect_core(None, "claude", self.deps)
         self.assertEqual((self.installs, self.logins, out["intent"], out["state"], self.resumes), (["claude"], ["claude"], True, "connecting", []))
 
-    def test_a_cli_off_its_pin_is_installed_too(self):
+    def test_a_pin_setup_did_not_write_refuses_before_any_login_and_is_never_reinstalled(self):
         self.seed = dict(SEED, preference="codex", first="codex")
-        self.probes["codex"], self.pins["codex"] = "signed_in", False
-        def fix(provider):
-            self.installs.append(provider)
-            self.pins["codex"] = True
-        self.deps.install_step = fix
-        out = po.connect_core(None, "codex", self.deps)
-        self.assertEqual((self.installs, self.logins, out["intent"]), (["codex"], [], True))      # signed in and pinned after the step: no login needed
+        for probed in ("signed_in", "signed_out"):                # a signed-in build is pin_mismatch; a signed-out one is caught by the pin check itself
+            self.probes["codex"], self.pins["codex"] = probed, False
+            with self.assertRaises(Refusal) as caught:
+                po.connect_core(None, "codex", self.deps)
+            self.assertEqual((caught.exception.status, "run Setup again" in caught.exception.message, self.installs, self.logins), (409, True, [], []))
+        self.assertFalse(po.state_path().exists())
+
+    def test_a_pinned_codex_connects_beside_a_signed_in_claude(self):
+        self.seed = dict(SEED, preference="both", first="claude")
+        po.connect_core(None, "codex", self.deps)
+        self.probes["claude"] = "signed_in"
+        po.connect_core(None, "claude", self.deps)                   # signed in, so no login; and no pin check stops it
+        self.assertEqual(self.logins, ["codex"])
+
+    def test_an_automatic_connect_claims_first_and_opens_one_login_however_often_it_is_asked(self):
+        first = po.connect_core(None, "claude", self.deps, auto=True)
+        self.assertEqual((first["connected"], first["auto"], first["intent"], self.logins), ("claude", True, True, ["claude"]))
+        again = po.connect_core(None, "claude", self.deps, auto=True)           # a refresh, a second page or a restarted host
+        self.assertEqual((again["connected"], self.logins, again["intent"]), (None, ["claude"], True))
+
+    def test_an_automatic_connect_that_fails_stays_claimed_and_a_plain_connect_retries(self):
+        self.probes["claude"] = "missing_cli"
+        def boom(provider):
+            raise FakeError("not built yet")
+        self.deps.install_step = boom
+        with self.assertRaises(Refusal):
+            po.connect_core(None, "claude", self.deps, auto=True)
+        self.assertEqual((po.status_core(self.deps)["auto"], self.state()["intent"], self.logins), (True, None, []))
+        self.assertEqual(po.connect_core(None, "claude", self.deps, auto=True)["connected"], None)     # no second automatic attempt
+        self.probes["claude"] = "signed_out"
+        self.assertEqual(po.connect_core(None, "claude", self.deps)["connected"], "claude")           # the person's retry is a plain Connect
+        self.assertEqual(self.logins, ["claude"])
+
+    def test_an_automatic_connect_for_a_signed_in_first_provider_records_the_intent_without_a_login(self):
+        self.probes["claude"] = "signed_in"
+        out = po.connect_core(None, "claude", self.deps, auto=True)
+        self.assertEqual((self.logins, out["intent"], out["state"]), ([], True, "ready"))
+
+    def test_an_automatic_connect_is_for_the_first_provider_only(self):
+        self.seed = dict(SEED, preference="both", first="claude")
+        with self.assertRaises(Refusal) as caught:
+            po.connect_core(None, "codex", self.deps, auto=True)
+        self.assertEqual((caught.exception.status, self.logins, po.status_core(self.deps)["auto"]), (400, [], False))
+
+    def test_an_automatic_connect_does_nothing_after_the_person_pressed_connect_or_the_room_started(self):
+        po.connect_core(None, "claude", self.deps)
+        self.assertEqual(po.connect_core(None, "claude", self.deps, auto=True)["connected"], None)
+        self.assertEqual((self.logins, po.status_core(self.deps)["auto"]), (["claude"], False))      # nothing was claimed
+        po._edit(CREATE_ID, lambda data: data.update(activation="started", intent=None))
+        self.assertEqual(po.connect_core(None, "claude", self.deps, auto=True)["connected"], None)
+        self.assertEqual(self.logins, ["claude"])
+
+    def test_the_connect_route_takes_auto_as_a_boolean_and_install_takes_nothing_extra(self):
+        def body(text):
+            return mock.Mock(body=text.encode())
+        route = "/api/preview/setup/connect"
+        self.assertEqual(po._provider_body(body('{"provider": "claude", "auto": true}'), route, frozenset({"auto"})), {"provider": "claude", "auto": True})
+        self.assertEqual(po._provider_body(body('{"provider": "claude"}'), route, frozenset({"auto"})), {"provider": "claude"})
+        for bad in ('{"provider": "claude", "auto": "yes"}', '{"provider": "claude", "extra": 1}', '{"auto": true}'):
+            with self.assertRaises(Refusal) as caught:
+                po._provider_body(body(bad), route, frozenset({"auto"}))
+            self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(Refusal):
+            po._provider_body(body('{"provider": "claude", "auto": true}'), "/api/preview/setup/install")
 
     def test_an_install_that_refuses_records_no_intent_and_opens_no_login(self):
         self.probes["claude"] = "missing_cli"
@@ -244,6 +307,28 @@ class Activation(Base):
         self.assertEqual(po.tick(None, self.deps), "started")
         self.assertEqual(po.tick(None, self.deps), "idle")
         self.assertEqual((self.resumes, self.state()["activation"]), ([CREATE_ID], "started"))
+
+    def test_the_canon_entry_is_written_for_the_chairs_provider_and_any_other_signed_in_one_before_the_start(self):
+        self.seed = dict(SEED, preference="both", first="claude")
+        self.intent()
+        self.probes = {"claude": "signed_in", "codex": "signed_out"}
+        self.assertEqual(po.tick(None, self.deps), "started")
+        self.assertEqual(self.registered, [("claude", 0)])
+        po._edit(CREATE_ID, lambda data: data.update(activation="none"))
+        self.probes["codex"] = "signed_in"
+        self.registered.clear()
+        self.assertEqual(po.tick(None, self.deps), "started")
+        self.assertEqual(self.registered, [("claude", 1), ("codex", 1)])
+
+    def test_a_canon_entry_that_is_refused_fails_the_claim_by_name_and_starts_nothing(self):
+        self.intent()
+        self.probes["claude"] = "signed_in"
+        self.register_answer = "refused: Claude already has a different `tsar` entry (its Command differ)"
+        self.assertEqual(po.tick(None, self.deps), "failed")
+        state = self.state()
+        self.assertEqual((self.resumes, state["activation"]), ([], "failed"))
+        self.assertIn("`tsar` canon entry for claude was not registered", state["reason"])
+        self.assertNotIn("Command", state["reason"])                  # the writer's words go to the log, not the page
 
     def test_a_pinned_provider_starts_nothing_until_its_pin_reads(self):
         self.seed = dict(SEED, preference="codex", first="codex")

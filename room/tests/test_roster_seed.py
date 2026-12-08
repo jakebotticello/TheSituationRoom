@@ -89,6 +89,21 @@ class Build(Base):
             roster_seed.check(chairs, str(self.project), self.cfg)
         self.assertEqual(self.build()["revw"].vendor, "codex")
 
+    def test_a_single_vendor_machine_seats_every_role_on_that_vendor_and_both_or_no_key_is_the_default_team(self):
+        """The public distro's vendors setting: one selected vendor is every seat's vendor, the REV included (limited, another underlying model);
+        the OC's vendor is the same selection when the form names none (the ordinary Create path), and an explicit oc_vendor is kept."""
+        default = {n: c.vendor for n, c in self.build().items()}
+        for vendors in ("both", None):
+            with mock.patch.object(config, "VENDORS", vendors):
+                self.assertEqual({n: c.vendor for n, c in self.build().items()}, default)
+        for vendor in ("claude", "codex"):
+            with self.subTest(vendor=vendor), mock.patch.object(config, "VENDORS", vendor):
+                chairs = roster_seed.build(str(self.project), roster_seed.DEFAULT_ROSTER, self.cfg)         # no oc_vendor: the ordinary form's call
+                self.assertEqual({c.vendor for c in chairs.values()}, {vendor})
+                self.assertEqual(chairs["orch"].remote_control, vendor == "claude")
+                self.assertNotEqual(*(dataclasses.replace(self.cfg, chairs=chairs).model_of(n) for n in ("orch", "revw")))
+                roster_seed.check(chairs, str(self.project), self.cfg)
+
     def test_a_role_the_form_drops_is_absent_and_an_eng_is_only_on_request(self):
         self.assertEqual(list(self.build(("DESK",))), ["orch", "desk"])
         self.assertEqual(list(self.build(("desk", "eng", "ENG"))), ["orch", "desk", "engi", "engi2"])        # an alias or a repeat is read as a role
@@ -128,7 +143,7 @@ class OcVendor(Base):
         roster_seed.check(chairs, str(self.project), self.cfg)
 
     def test_only_claude_or_codex_exactly_is_taken(self):
-        for bad in (None, "", "Claude", " codex", "gemini", 3, ["codex"], b"claude", True):
+        for bad in ("", "Claude", " codex", "gemini", 3, ["codex"], b"claude", True):       # None is not here: it is the default, the machine's selected vendor or Claude
             with self.subTest(oc_vendor=bad), self.assertRaisesRegex(RoomConfigError, "oc_vendor"):
                 roster_seed.build(str(self.project), (), self.cfg, (), bad)
 

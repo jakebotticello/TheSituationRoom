@@ -1365,6 +1365,13 @@ class LimitedNewSeatDefaults(Base):
         with mock.patch.object(config, "CODEX_PIN", {}):     # a supplied {} is kept: oc's own base, so the pair is refused, not filled
             self.refused("jake", "add", {"roles": ["REV"], "models": {}}, 409, "LIMITED review")
 
+    def test_a_single_vendor_machine_seats_every_new_chair_on_its_vendor_and_a_supplied_vendor_stays(self):
+        """The public distro's vendors setting: a codex-only machine's QCA (room.toml new_seat claude) is a Codex seat, a claude-only machine's REV
+        (new_seat codex) a Claude one. A supplied vendor is left as sent, so a wrong one is refused by name as before."""
+        for vendors, role, want in (("codex", "QCA", "codex"), ("claude", "REV", "claude")):
+            with self.subTest(vendors=vendors, role=role), mock.patch.object(config, "VENDORS", vendors):
+                self.assertEqual(self.add({"roles": [role]}, {"exe": "C:/codex/codex.exe"})[0], want)
+
     def test_the_owner_is_the_one_on_the_new_seat_s_arc(self):
         """orch2 on PROJECT_B runs Sonnet, so a REV there takes another base; the room arc's REV still pairs with oc."""
         arcid.create("PROJECT_B", "Project B")

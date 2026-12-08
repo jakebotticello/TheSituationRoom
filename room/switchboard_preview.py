@@ -2,7 +2,7 @@
 
     GET  /api/preview/setup          -> the setup status (a pure read: no write, no start, no login)
     POST /api/preview/setup/install  {provider}   -> one provider's dependency step, then the status
-    POST /api/preview/setup/connect  {provider}   -> installs the provider when its CLI is missing or off its pin, opens one official sign-in flow, records the
+    POST /api/preview/setup/connect  {provider}   -> installs the provider when its CLI is missing, opens one official sign-in flow, records the
                                                      person's setup intent, then the status (the page offers Connect alone; install is the same step on its own)
     POST /api/preview/setup/repair   {}           -> re-arms a start that failed, keeping the intent, then the status
 
@@ -11,7 +11,7 @@ route: the person's Connect records an intent, and one owned poller starts the r
 (switchboard_rooms.create_resume_core) only after the seed's first provider reads ready (signed in, and its pin where one is required).
 
 The start is claim-before-start: `activation` moves none -> claimed in one atomic edit of the state file (the only claimant wins), then the
-writer runs, then the claim settles to started or failed. So a refresh, a reopen, a second poller or a duplicate callback cannot make a
+signed-in provider's `tsar` canon entry is registered (room/vendor_mcp; a refusal fails the claim by name) and the writer runs, then the claim settles to started or failed. So a refresh, a reopen, a second poller or a duplicate callback cannot make a
 second start; a claim a crash left half-made runs the writer again, whose own steps read back before they apply (create_flow). A `failed`
 claim is never retried by the poller: the person's Repair re-arms it. A room the person later stops is not started again: a started claim
 is final. `resume_refusal` is the guard create_resume_core asks before it flips start_now, so the page's Resume and the Steward's resume
@@ -25,11 +25,11 @@ import threading
 import time
 
 from . import create_flow, create_steps, jsonstore, registry
+from .preview_setup import PIN_REQUIRED
 from .switchboard_rooms import Refusal, _answer, _body, machine_route
 
 PROVIDERS = ("claude", "codex")
 PREFERENCES = ("claude", "codex", "both")
-PIN_REQUIRED = frozenset({"codex"})              # a provider whose readiness also needs its binary/schema pin
 STATE_FILE = "preview_setup.json"                 # beside the machine registry
 POLL_S, WINDOW_S, LOGIN_WINDOW_S = 5, 1800, 300  # the poller's tick and life, and how long a started sign-in reads connecting
 REASON_CAP = 200
@@ -51,7 +51,8 @@ class Deps:
     read_seed: object             # () -> {create_id, preference, first, ...} | None
     pin_ready: object             # (provider) -> bool
     resume: object                # (server, create_id) -> create_flow.view
-    errors: tuple                 # the bounded errors the three calls above may raise (each carries a .hint)
+    register: object              # (provider) -> "written" | "unchanged" | "refused: <why>": that vendor's `tsar` canon MCP entry
+    errors: tuple                 # the bounded errors the calls above may raise (each carries a .hint)
     clock: object = time.monotonic
 
 
@@ -82,10 +83,15 @@ def pin_ready(provider, verify=None):
     return _PINS[key]
 
 
+def register_canon(provider):
+    from . import vendor_mcp
+    return vendor_mcp.run({provider}, flag=True)[provider]      # flag: the provider already reads signed in
+
+
 def default_deps():
-    from . import preview_setup, switchboard_rooms      # imported here: preview_setup is the installed payload's, switchboard_rooms imports this module back
+    from . import preview_setup, switchboard_rooms      # imported here: switchboard_rooms imports this module back
     return Deps(preview_setup.probe, preview_setup.start_login, preview_setup.install_step, preview_setup.read_seed,
-                pin_ready, switchboard_rooms.create_resume_core,
+                pin_ready, switchboard_rooms.create_resume_core, register_canon,
                 (preview_setup.Refusal, preview_setup.Failed, preview_setup.Waiting, OSError))
 
 
@@ -94,7 +100,7 @@ def state_path():
 
 
 def _fresh(create_id):
-    return {"create_id": create_id, "intent": None, "activation": "none", "reason": None}
+    return {"create_id": create_id, "intent": None, "activation": "none", "reason": None, "auto": None}
 
 
 def _snapshot(create_id):
@@ -132,7 +138,7 @@ def _seed(deps):
         raise Refusal(404, "this install has no preview setup")
     pref, first = seed.get("preference"), seed.get("first")
     requested = PROVIDERS if pref == "both" else (pref,)
-    if pref not in PREFERENCES or first not in requested:
+    if pref not in PREFERENCES or first not in requested:       # first is the OC's vendor, fixed when the seed was made (Claude when Claude was selected then); a later widening keeps it
         raise Refusal(500, "the preview seed reads wrongly: its preference and first provider do not agree")
     return {"create_id": seed.get("create_id"), "preference": pref, "first": first, "requested": requested}
 
@@ -190,7 +196,7 @@ def status_core(deps):
         if state == "ready" and snap["intent"] and poller_alive():
             state = "starting"
     return {"create_id": create_id, "room_id": record["room_id"] if record else None, "preference": seed["preference"], "first_provider": first,
-            "requested": list(seed["requested"]), "providers": providers, "intent": snap["intent"] is not None, "activation": snap["activation"], "state": state,
+            "requested": list(seed["requested"]), "providers": providers, "intent": snap["intent"] is not None, "auto": snap.get("auto") is not None, "activation": snap["activation"], "state": state,
             "reason": reason, "repair": state == "failed" and snap["activation"] != "none", "navigate": state == "running"}
 
 
@@ -220,19 +226,41 @@ def install_core(provider, deps):
     return {"installed": provider, **status_core(deps)}
 
 
-def connect_core(server, provider, deps):
-    """Connect owns the whole provider path: the dependency step when the CLI is missing or off its pin, then one official sign-in flow, then the person's
-    intent and the poller. Nothing starts here: the poller does, once the first provider is ready."""
+def _claim_auto(create_id):
+    """The one automatic Connect of this setup: claimed durably, in one atomic edit, before any install or sign-in, so a refresh, a second cockpit page or a
+    host restart never opens a second sign-in. True only for the caller that claimed it, and only while the person has pressed nothing and nothing started."""
+    won = []
+    def take(data):
+        if data.get("auto") is not None or data["intent"] is not None or data["activation"] != "none":
+            return False
+        data["auto"] = {"ts": time.time()}
+        won.append(True)
+    _edit(create_id, take)
+    return bool(won)
+
+
+def connect_core(server, provider, deps, auto=False):
+    """Connect owns the whole provider path: the dependency step when the CLI is missing, then one official sign-in flow, then the person's intent and the
+    poller. Nothing starts here: the poller does, once the first provider is ready. A pin (Codex) is Setup's, written before the host starts; Connect only checks it.
+    `auto` is the cockpit's first-open Connect for the first provider (Setup's wizard recorded the person's choice): it runs at most once per setup, and a
+    claim that was already taken, an intent already recorded or a start already made answers the status and does nothing. A retry or the second provider is a plain Connect."""
     seed = _seed(deps)
     _need_provider(seed, provider)
     if seed["create_id"] is None:
         raise Refusal(409, "the TSaR room is not seeded yet; try again in a moment")
+    if auto:
+        if provider != seed["first"]:
+            raise Refusal(400, f"an automatic connect is for the first provider, {seed['first']}")
+        if not _claim_auto(seed["create_id"]):
+            return {"connected": None, **status_core(deps)}
     state = provider_state(provider, deps)["state"]
-    if state in ("missing_cli", "pin_mismatch"):               # Connect owns the install too: no separate step for the person
+    if state == "missing_cli":                                 # Connect owns the install too: no separate step for the person
         _install(provider, deps)
         state = provider_state(provider, deps)["state"]
-    if state in ("missing_cli", "failed", "pin_mismatch", "installing"):
+    if state in ("missing_cli", "failed", "installing"):
         raise Refusal(409, f"connect {provider}: it is not ready to connect ({state})")
+    if state == "pin_mismatch" or (provider in PIN_REQUIRED and not deps.pin_ready(provider)):      # Setup pins it before the host starts; an absent pin is Setup's to repair
+        raise Refusal(409, f"connect {provider}: the build TSaR pinned for it does not hold; run Setup again")
     if state != "ready":
         try:
             deps.start_login(provider)
@@ -285,11 +313,34 @@ def _settle(create_id, activation, reason=None):
     _edit(create_id, done)
 
 
+def _register(deps):
+    """A chair's canon is its vendor's user-level `tsar` MCP entry, and nothing else on a fresh machine writes it: write it for the chair's
+    provider, and any other selected one that reads ready, before the Create writer seats anyone. The writer adds only an absent entry and
+    never overwrites. -> None, or the fixed words the claim fails with; the writer's own words (names, never a value) go to the log."""
+    seed = _seed(deps)
+    for provider in seed["requested"]:
+        if provider != seed["first"] and provider_state(provider, deps)["state"] != "ready":
+            continue
+        try:
+            outcome = deps.register(provider)
+        except Exception as exc:
+            outcome = f"refused: {type(exc).__name__}"
+        if outcome not in ("written", "unchanged"):
+            print(f"preview setup: tsar entry for {provider} {outcome[:REASON_CAP]}", flush=True)
+            return f"the `tsar` canon entry for {provider} was not registered, so no chair could start; see the switchboard log, then Repair"
+    return None
+
+
 def _run_claimed(server, deps, create_id):
-    """Run the Create writer for the claimed start: one at a time, and its own steps read back before they apply, so a rerun after a crash is safe."""
+    """Register the canon entry, then run the Create writer for the claimed start: one at a time; the writer's own steps read back before they
+    apply and the entry's writer leaves an equal entry alone, so a rerun after a crash is safe."""
     if not _INFLIGHT.acquire(blocking=False):
         return "busy"
     try:
+        why = _register(deps)
+        if why:
+            _settle(create_id, "failed", why)
+            return "failed"
         try:
             view = deps.resume(server, create_id)
         except Exception as exc:               # a Refusal from the writer, or anything that stopped it: the claim fails by name, the person repairs
@@ -367,11 +418,11 @@ def resume_refusal(create_id, deps=None):
     return "the TSaR room starts once its provider connects; use Connect in setup"
 
 
-def _provider_body(request, route):
-    body = _body(request, route, {"provider"})
-    if not isinstance(body["provider"], str):
-        raise Refusal(400, f"{route} takes a provider name")
-    return body["provider"]
+def _provider_body(request, route, extra=frozenset()):
+    body = _body(request, route, {"provider"} | extra, {"provider"})
+    if not isinstance(body["provider"], str) or not all(isinstance(body[key], bool) for key in extra & set(body)):
+        raise Refusal(400, f"{route} takes a provider name" + (f" and optional true/false {sorted(extra)}" if extra else ""))
+    return body
 
 
 @machine_route
@@ -383,12 +434,13 @@ def setup(request):
 
 @machine_route
 def install(request):
-    return _answer(200, install_core(_provider_body(request, "/api/preview/setup/install"), default_deps()))
+    return _answer(200, install_core(_provider_body(request, "/api/preview/setup/install")["provider"], default_deps()))
 
 
 @machine_route
 def connect(request):
-    return _answer(200, connect_core(request.server, _provider_body(request, "/api/preview/setup/connect"), default_deps()))
+    body = _provider_body(request, "/api/preview/setup/connect", frozenset({"auto"}))
+    return _answer(200, connect_core(request.server, body["provider"], default_deps(), body.get("auto", False)))
 
 
 @machine_route

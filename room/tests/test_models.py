@@ -90,6 +90,14 @@ class ReviewMode(unittest.TestCase):
             with mock.patch.object(config, "CODEX_PIN", pin):
                 self.assertEqual(models.review_mode(), want)
 
+    def test_a_machine_that_selected_one_vendor_is_limited_pin_or_not_and_both_or_no_key_is_as_before(self):
+        pin = {"exe": "C:/codex/codex.exe"}
+        for vendors, one, mode in (("claude", "claude", "limited"), ("codex", "codex", "limited"), ("both", None, "full"), (None, None, "full")):
+            with self.subTest(vendors=vendors), mock.patch.object(config, "CODEX_PIN", pin), mock.patch.object(config, "VENDORS", vendors):
+                self.assertEqual((models.selected_vendor(), models.review_mode()), (one, mode))
+        with mock.patch.object(config, "CODEX_PIN", {}), mock.patch.object(config, "VENDORS", "both"):
+            self.assertEqual(models.review_mode(), "limited")                              # both, nothing pinned yet: today's limited
+
     def test_the_limited_reviewer_is_the_drift_model_unless_the_author_runs_that_base(self):
         self.assertEqual(models.reviewer_model("claude", "claude-opus-5-5[1m]"), config.DRIFT_MODELS["claude"])
         self.assertEqual(models.reviewer_model("claude", "claude-opus-5-5"), config.DRIFT_MODELS["claude"])

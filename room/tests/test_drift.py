@@ -14,7 +14,7 @@ import threading
 import unittest
 from unittest import mock
 
-from room import board, config, drift, ledger, mcp, roomconfig
+from room import board, config, drift, ledger, mcp, models, roomconfig
 from room.occupancy import Principal
 from room.store import Store
 from room.tests import codex_pin, test_requests
@@ -121,6 +121,11 @@ class Limited(unittest.TestCase):
     def test_the_reviewer_is_claude_on_another_base_when_no_codex_build_is_pinned(self):
         with mock.patch.object(config, "CODEX_PIN", {}):
             self.assertEqual(drift.reviewer_for("no_such_chair"), ("claude", config.DRIFT_MODELS["claude"]))      # the author's claude default is opus
+
+    def test_a_codex_only_machine_is_reviewed_by_codex_on_another_base_even_with_a_pin(self):
+        with mock.patch.object(config, "CODEX_PIN", {"exe": "C:/codex/codex.exe"}), mock.patch.object(config, "VENDORS", "codex"):
+            vendor, model = drift.reviewer_for("no_such_chair")
+        self.assertEqual((vendor, model), ("codex", models.reviewer_model("codex", models.fallback("codex"))))
 
     def test_the_heading_is_labelled_limited_only_for_a_limited_review(self):
         head, _ = drift.section({"reviewer": "claude claude-sonnet-5-5", "limited": True, "claims": [self.CLAIM]})

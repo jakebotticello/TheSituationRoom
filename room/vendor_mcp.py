@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tomllib
 
-from . import cli_path, install
+from . import cli_path, install, preview_setup
 
 CLI_TIMEOUT_S = 60
 ABSENT = re.compile(r'no mcp server (?:found|named "tsar")', re.I)       # both measured forms; another server's name never matches
@@ -57,7 +57,8 @@ def _cli(*argv):
     if not exe:
         raise VendorError(f"{argv[0]} is not on PATH: install it and sign in first")
     try:
-        done = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=CLI_TIMEOUT_S, stdin=subprocess.DEVNULL)
+        done = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=CLI_TIMEOUT_S, stdin=subprocess.DEVNULL,
+                              env={**os.environ, **(preview_setup.pinned_vars(exe) or {})})       # a preview's pinned CLI never updates itself
     except (OSError, subprocess.SubprocessError) as exc:
         raise VendorError(f"`{' '.join(argv)}` failed to run: {exc}") from exc
     return done.returncode, ((done.stdout or "") + (done.stderr or "")).strip()

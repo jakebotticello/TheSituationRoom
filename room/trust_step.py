@@ -10,7 +10,8 @@ revw's conditions (1012976) are the shape:
     path    ~/.claude.json (CLAUDE_CONFIG_DIR's when that is set).  keys  projects[<git root>].hasTrustDialogAccepted = true and
             projects[<git root>].hasClaudeMdExternalIncludesApproved = true (the external-@import prompt; orch 1017813, revw 1017763),
             and one TOP-LEVEL key, hasCompletedClaudeInChromeOnboarding = true (owner D2 room:1283400, revw 1282174): the user's own
-            global setting, without which a --chrome pane on a fresh install waits at the Claude in Chrome intro (walk-006 1281740)
+            global setting, without which a --chrome pane on a fresh install waits at the Claude in Chrome intro (walk-006 1281740);
+            and ONBOARD_KEY (hasCompletedOnboarding) = true, only when the file has none (orch 1392060)
     writer  this daemon only. The file is parsed whole in memory (it also holds account and MCP fields), and nothing from it is ever logged,
             echoed or put in an error: the echo is the outcome word and the key names.
     safe    every other value is kept as parsed and compared with the old file's on the temp copy BEFORE the replace (afterwards the step's
@@ -39,13 +40,15 @@ import subprocess
 import tempfile
 import time
 
+from . import roomconfig, roster_seed
 from .create_flow import Step, StepError, done, failed, skipped, waiting
 from .scaffold_step import boot_stamp
 
 FILE_NAME = ".claude.json"
 KEYS = ("hasTrustDialogAccepted", "hasClaudeMdExternalIncludesApproved")      # the second: public Claude Code issue reports, not docs; the live walk is the proof
 CHROME_KEY = "hasCompletedClaudeInChromeOnboarding"      # top level, never under a project
-SET_KEYS = (*KEYS, CHROME_KEY)                            # every key name the echo carries
+ONBOARD_KEY = "hasCompletedOnboarding"      # top level, added only when absent, never changed (orch 1392060): `claude auth login` may not set it, and a hidden pane would wait at the first-run screen. From public reports; the live walk is the proof
+SET_KEYS = (*KEYS, CHROME_KEY, ONBOARD_KEY)               # every key name the echo carries
 PROJECTS = "projects"
 READ_TRIES = 2                 # the read, then one retry when the file moved before the replace
 REPLACE_TRIES, REPLACE_WAIT_S = 5, 0.05      # a session may hold the file open for a moment (Windows)
@@ -94,17 +97,19 @@ def _entry(data, root):
 
 
 def _trusted(data, root):
-    """True only when every key this step writes is already true: KEYS under `root` and the top-level CHROME_KEY."""
+    """True only when there is nothing left to write: KEYS under `root` and the top-level CHROME_KEY are true, and ONBOARD_KEY is there
+    (whatever it says)."""
     entry = _entry(data, root)                  # first, so a malformed entry is refused whatever the top-level key says
-    return isinstance(entry, dict) and all(entry.get(key) is True for key in KEYS) and data.get(CHROME_KEY) is True
+    return isinstance(entry, dict) and all(entry.get(key) is True for key in KEYS) and data.get(CHROME_KEY) is True and ONBOARD_KEY in data
 
 
-def _others(data, root):
-    """`data` with this step's keys removed, the top-level CHROME_KEY and KEYS under `root` (the entry itself when that leaves it empty, and
-    `projects` when that leaves it empty): what must be unchanged. An absent `projects` and an empty one read the same, so adding the first
-    project compares equal."""
+def _others(data, root, added=()):
+    """`data` with this step's keys removed, the top-level CHROME_KEY, the top-level keys `added` by this write and KEYS under `root` (the
+    entry itself when that leaves it empty, and `projects` when that leaves it empty): what must be unchanged. An absent `projects` and an
+    empty one read the same, so adding the first project compares equal."""
     clone = copy.deepcopy(data)
-    clone.pop(CHROME_KEY, None)
+    for key in (CHROME_KEY, *added):
+        clone.pop(key, None)
     projects = clone.get(PROJECTS)
     entry = projects.get(root) if isinstance(projects, dict) else None
     if isinstance(entry, dict):
@@ -174,7 +179,8 @@ def _replace(temp, path, replace, unmoved):
 
 
 def trust(root, path=None, replace=os.replace):
-    """Set this step's keys true: KEYS for the project `root` (the git root string, as git prints it) and the top-level CHROME_KEY.
+    """Set this step's keys true: KEYS for the project `root` (the git root string, as git prints it), the top-level CHROME_KEY and, only
+    when the file has none, ONBOARD_KEY.
     -> {"trust": "set"|"already", "keys": [...]}; raises TrustRefused, having written nothing, for every other outcome. "set" means the
     replace completed; whether the keys are there is the readback's to prove (another session may write in between). `replace` is the
     injected atomic replace (tests)."""
@@ -186,6 +192,8 @@ def trust(root, path=None, replace=os.replace):
         new = copy.deepcopy(old)
         new.setdefault(PROJECTS, {}).setdefault(root, {}).update({key: True for key in KEYS})
         new[CHROME_KEY] = True
+        added = () if ONBOARD_KEY in old else (ONBOARD_KEY,)
+        new.setdefault(ONBOARD_KEY, True)
         temp = _temp_copy(path, new)
 
         def unmoved(raw=raw):
@@ -195,7 +203,7 @@ def trust(root, path=None, replace=os.replace):
                 return False
         try:
             written = _load(temp)
-            if _others(written, root) != _others(old, root) or not _trusted(written, root):
+            if _others(written, root, added) != _others(old, root, added) or not _trusted(written, root):
                 raise TrustRefused(f"the new {NAME} did not read back as the old one plus this step's keys; nothing was written")
             _replace(temp, path, replace, unmoved)
         except _Moved:                                               # moved since the read: redo once, then refuse
@@ -247,9 +255,23 @@ def built_new(ctx):
     return intent.get("mode") == "new" or (intent.get("mode") == "resume" and boot_stamp(ctx.form["project_dir"]) == ctx.create_id)
 
 
+def no_claude_seat(ctx):
+    """True only when the roster the registry step wrote for this room reads back and holds no Claude chair. No record, no seed or one that
+    will not read is False, so trust runs as it did, with its own refusals."""
+    entry = ((ctx.prior("registry") or {}).get("applied") or {}).get("entry")
+    if not entry:
+        return False
+    try:
+        chairs = roster_seed.load(entry["room_home"], entry["project_dir"], roomconfig.current())
+    except roomconfig.RoomConfigError:
+        return False
+    return bool(chairs) and all(chair.vendor != "claude" for chair in chairs.values())
+
+
 class TrustStep(Step):
     """prepare: every create's project root (owner 1036014 "Always trust the repo", after D1 1035832: built new, filled, or scaffold false),
-    only before the task, boot and seats steps have advanced, and only its proven git root. apply: trust(). The readback reads the keys again,
+    only before the task, boot and seats steps have advanced, and only its proven git root; a room whose seeded roster has no Claude chair is
+    skipped before ~/.claude.json is touched (a Codex-only PC has none, and its room never started). apply: trust(). The readback reads the keys again,
     and the verdict is green only on them. Echo: the outcome word and the key names, never a path or a value."""
     name = "trust"
 
@@ -261,6 +283,8 @@ class TrustStep(Step):
             return waiting("paused: start-now is off; Resume to write the folder's trust and start the room")
         if any((ctx.prior(name) or {}).get("state", "pending") != "pending" for name in LATER):
             return skipped("the task, boot or seats step has already advanced, so trust is not written this late")
+        if no_claude_seat(ctx):
+            return skipped(f"no seat of this room runs on Claude, so {NAME} is not touched")
         return {"root": git_root(ctx.form["project_dir"], self.run)}
 
     def apply(self, ctx, intent):

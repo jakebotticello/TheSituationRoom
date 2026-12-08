@@ -185,5 +185,24 @@ class OwnRows(unittest.TestCase):
             self.assertEqual(roster.own_rows(agents, seating, Occ(None)), [])
 
 
+class ClaudeNeeded(unittest.TestCase):
+    """A Codex-only PC has no claude CLI: a room with no use for the list must not ask for it, or the pass raises before it publishes a row."""
+
+    def occupancy(self, vendor):
+        ref = types.SimpleNamespace(adapter=types.SimpleNamespace(vendor=vendor) if vendor else None)
+        return types.SimpleNamespace(ref=lambda chair, role="current": ref if role == "candidate" else None)
+
+    def test_only_a_claude_seat_or_a_booting_claude_successor_needs_the_list(self):
+        codex = {"oc": types.SimpleNamespace(vendor="codex"), "desk": types.SimpleNamespace(vendor="codex")}
+        for occupancy in (None, self.occupancy(None), self.occupancy("codex")):
+            self.assertFalse(roster.claude_needed(codex, occupancy))
+        self.assertTrue(roster.claude_needed(codex, self.occupancy("claude")))
+        self.assertTrue(roster.claude_needed({**codex, "eng": types.SimpleNamespace(vendor="claude")}, None))
+
+    def test_the_roster_pass_asks_for_the_list_only_then_or_in_the_dev_room(self):
+        source = pathlib.Path(roster.__file__).with_name("runtime.py").read_text(encoding="utf-8")
+        self.assertIn('agents = build_roster(store) if config.dev_room() or claude_needed(roomconfig.current().chairs, occ.get("o")) else []', source)
+
+
 if __name__ == "__main__":
     unittest.main()

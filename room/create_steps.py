@@ -92,7 +92,7 @@ class Registry(Step):
         roster = ctx.form.get("roster", list(roster_seed.DEFAULT_ROSTER))               # P46-3: omitted = the default team, [] = the OC alone
         grants = ctx.form.get("desk_grants", [])                                        # Owner D2: the DESK's Configs and Delete grants, as the form's boxes chose; omitted = none
         project = kwargs.get("project_dir")
-        vendor = {"oc_vendor": ctx.form["oc_vendor"]} if "oc_vendor" in ctx.form else {}      # only a form that names one: an ordinary create's intent is as it was
+        vendor = {key: ctx.form[key] for key in ("oc_vendor", "oc_model") if key in ctx.form}      # only a form that names one: an ordinary create's intent is as it was (oc_model is the bundled preview's, no route takes it)
         try:                                                  # a bad roster is refused here, before the row exists; registry.create refuses a relative or absent folder itself
             if isinstance(project, str) and os.path.isabs(project):
                 if isinstance(roster, list) and len(roster) >= roster_seed.MAX_SEATS:           # the OC is a seat: refuse before build()'s unbounded name search
@@ -135,7 +135,7 @@ class Registry(Step):
         try:                                           # P46-3: the room's seats, read back through roster_seed.load before write() answers
             cfg, project = roomconfig.current(), entry["project_dir"]
             chairs = roster_seed.build(project, intent.get("roster", list(roster_seed.DEFAULT_ROSTER)), cfg, intent.get("grants", []),
-                                       intent.get("oc_vendor", "claude"))
+                                       intent.get("oc_vendor"), intent.get("oc_model"))
             applied["roster_sha"], applied["seats"] = roster_seed.write(entry["room_home"], chairs, project, cfg), list(chairs)
         except (roomconfig.RoomConfigError, OSError) as exc:
             applied["roster_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -179,7 +179,7 @@ class Registry(Step):
             cfg, project = roomconfig.current(), entry["project_dir"]
             chairs = roster_seed.load(entry["room_home"], project, cfg)
             if chairs is None or chairs != roster_seed.build(project, intent.get("roster", list(roster_seed.DEFAULT_ROSTER)), cfg, intent.get("grants", []),
-                                                             intent.get("oc_vendor", "claude")):
+                                                             intent.get("oc_vendor"), intent.get("oc_model")):
                 return {}
             return {"roster_sha": jsonstore.file_sha256(pathlib.Path(entry["room_home"]) / roster_seed.SEED_FILE), "seats": list(chairs)}
         except (roomconfig.RoomConfigError, OSError):
@@ -368,7 +368,7 @@ class Verify(Step):
     digest, in the accepted boot manifest of the OC's current generation, and that OC is booted. (The first accepted boot manifest, not a
     later re-anchor.) Clause 2: every seat the registry step seeded is booted now, or, when the room's seat list shows exactly one seeded OC, the OC is
     (the others are named in the echo, G121). Clause 3: the starter anchor card reads `reviewed` (a card
-    whose sources moved is stale, never green). Clause 4, when the push step ran (not skipped): the remote head of main equals the oid the
+    whose sources moved is stale, never green), or the card step ended on its no-reviewer skip (card_step.NO_REVIEWER, no other skip).Clause 4, when the push step ran (not skipped): the remote head of main equals the oid the
     push step accepted (its intent's tip, else its echo's: a kept "already pushed" has no intent), or has moved on since: the push step proved
     the accepted oid itself, so a different head passes and the echo says "moved from <accepted> to <head>", and no present equality is claimed
     (revw 1003429). A remote with no head, or a refused read, fails by name; an unreadable one waits. A named digest mismatch fails;
@@ -419,7 +419,7 @@ class Verify(Step):
         if remote and remote["status"] == "absent":
             return failed(f"remote main has no head, but the push step accepted {remote['accepted'][:12]}; Resume reads it again")
         open_ = [*(f"the first anchor is not proved: {why}" for why in anchor.get("unproved", ())), *seats,
-                 *([f"card: {card}"] if card != "reviewed" else []),
+                 *([f"card: {card}"] if card not in ("reviewed", card_step.NO_REVIEWER) else []),
                  *([f"the remote head could not be read: {remote['reason']}"] if remote and remote["status"] in ("failed", "unknown") else []),
                  *([remote["reason"]] if remote and remote["status"] == "unproved" else [])]
         if open_:

@@ -35,10 +35,10 @@ export function stopControl(r, armed) {
 // F10: an armed restart reads "Confirm restart" on every paint, so a repaint inside the 5 s can never leave one click as the whole confirmation.
 export const restartControl = (armed) => ({label: armed ? "Confirm restart" : "Restart"});
 
-// The Create form's project type: both modes keep every GitHub field (the git, remote and push steps need them either way), only the explanation changes.
+// The folder choice is independent of the optional GitHub remote.
 export const MODE_HINTS = {
-  new: "New Repo: the switchboard builds the project folder (a new or empty folder is created, an unfinished scaffold resumes, an existing Git repo only gets what is missing added), then creates the private GitHub remote.",
-  existing: "Existing Repo: the folder is your local Git project root; the room keeps its files, adds only the missing project setup files (CLAUDE.md, AGENTS.md, canon folders, .gitignore lines), and creates the private GitHub remote.",
+  new: "New empty folder: the switchboard builds the project folder (a new or empty folder is created, an unfinished scaffold resumes, an existing Git repo only gets what is missing added).",
+  existing: "Existing Git root: the folder is your local Git project root; the room keeps its files and adds only the missing project setup files (CLAUDE.md, AGENTS.md, canon folders, .gitignore lines).",
 };
 // What genuinely differs by mode (room/create_steps.py Registry, scaffold_step): the folder rule, and the canon foundation, which a New Repo always fills
 // with the project's own (revw 1007280: so the box is hidden in New and its value is never posted from there).
@@ -51,7 +51,8 @@ export const MODE_LABELS = {
 export function createRequest(data) {
   const request = {display_name: String(data.get("display_name") || "").trim(), project_dir: String(data.get("project_dir") || "").trim()};
   const newRepo = data.get("repo_mode") === "new";            // a New Repo never posts a canon foundation: the hidden box's old value must not override the project's own
-  for (const key of [...(newRepo ? [] : ["canon_foundation"]), "arc", "repo", "git_name", "git_email", "guest", "guest_thread"]) { const v = String(data.get(key) || "").trim(); if (v) request[key] = v; }
+  // A local create must name no git setting, even if hidden fields still hold values: any such key opts into the server's git step.
+  for (const key of [...(newRepo ? [] : ["canon_foundation"]), "arc", "guest", "guest_thread", ...(data.get("remote_mode") === "github" ? ["repo", "git_name", "git_email"] : [])]) { const v = String(data.get(key) || "").trim(); if (v) request[key] = v; }
   if (newRepo) request.scaffold = true;                       // New builds the folder first; Existing omits the key so the server's fill runs (keeps the repo's files, adds what is missing, sets the foundation). scaffold false is the API's opt-out, never the form's
   if (!data.get("start_now")) request.start_now = false;      // the one flow starts the room unless this box is cleared
   request.roster = data.getAll("roster");                     // always sent: no seat checked is [] (the OC alone); omitting it would mean the default seats
@@ -226,7 +227,6 @@ export function makeClient({fetchFn, base = ""}) {
 if (typeof document !== "undefined") {
   const $ = (id) => document.getElementById(id);
   const esc = (text) => String(text ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-  document.body.dataset.stewardReady = "1";      // the frame's render check (frame/host.py PAGE_MARK_JS): set only once this module has run
   const client = makeClient({fetchFn: (...a) => fetch(...a)});
   const messages = new Map(), armed = new Set();
   let rows = [], busy = false;
@@ -271,16 +271,21 @@ if (typeof document !== "undefined") {
   }
 
   // P46-5: the GitHub account the form shows (one read-only G2) and the creates this page is following (their ids survive a reload).
-  let account = null, bundledId = null, preview = null, previewLib = null, previewClient = null, previewTimer = null, previewBusy = false;
+  let account = null, bundledId = null, preview = null, previewLib = null, previewClient = null, previewTimer = null, previewBusy = false, previewAuto = false;
   const created = JSON.parse(localStorage.getItem("tsar.creates") || "[]"), views = new Map(), timers = new Map(), adoptArmed = new Set(), discardArmed = new Set();
   const keep = () => localStorage.setItem("tsar.creates", JSON.stringify(created.slice(-CREATE_KEEP)));
+  const wantsGitHub = () => $("create-form").querySelector('input[name="remote_mode"]:checked')?.value === "github";
+  const syncCreateButton = () => {
+    $("create-form").querySelector("button:not([type])").disabled = wantsGitHub() && (!account || !$("account-pick").value);
+  };
   async function checkAccount() {
-    const line = $("gh-account"), button = $("create-form").querySelector("button:not([type])");
-    account = null; button.disabled = true; line.className = "msg"; line.textContent = "Checking the GitHub account…";
+    const line = $("gh-account");
+    account = null; syncCreateButton(); line.className = "msg"; line.textContent = "Checking the GitHub account…";
     try {
-      account = await client.ghAccount(); button.disabled = false; line.className = "msg ok";
+      account = await client.ghAccount(); line.className = "msg ok";
       line.textContent = `GitHub account ${account.login} (gh credential: ${account.credential}). Clicking Create confirms it for the new PRIVATE repo.`;
-    } catch (e) { line.className = "msg warn"; line.textContent = `Create is off until the GitHub account reads: ${e.message}`; }
+    } catch (e) { line.className = "msg warn"; line.textContent = `GitHub creation is off until the GitHub account reads: ${e.message}`; }
+    finally { syncCreateButton(); }
   }
 
   // orch 990315: the push account is a choice from the broker's enrolled list ("label (owner)"); picking one sets the owner. An unreadable list leaves
@@ -291,25 +296,30 @@ if (typeof document !== "undefined") {
     try {
       const list = await client.accounts();
       pick.replaceChildren(new Option(list.length ? "Pick the push account…" : "No accounts are enrolled", ""), ...list.map((a) => { const o = new Option(`${a.label} (${a.owner})`, a.label); o.dataset.owner = a.owner; return o; }));
-    } catch (e) { pick.replaceChildren(new Option("Accounts unavailable", "")); note.className = "msg warn"; note.textContent = `Create is off until the broker's accounts read: ${e.message}`; }
+    } catch (e) { pick.replaceChildren(new Option("Accounts unavailable", "")); note.className = "msg warn"; note.textContent = `GitHub creation is off until the broker's accounts read: ${e.message}`; }
+    finally { syncCreateButton(); }
   }
 
   const syncForm = () => {
     const form = $("create-form"), picked = form.querySelector('input[name="repo_mode"]:checked'), mode = picked ? picked.value : "existing";
     $("mode-note").textContent = MODE_HINTS[mode]; $("folder-label").textContent = MODE_LABELS[mode]; $("canon-field").hidden = mode === "new";
+    $("github-fields").hidden = $("github-fields").disabled = !wantsGitHub();
+    syncCreateButton();
     const desk = form.querySelector('input[name="roster"][value="DESK"]').checked;                // no DESK, no grants to give: the boxes go grey
     for (const box of form.querySelectorAll('input[name="desk_grants"]')) box.disabled = !desk;
   };
-  $("create-form").addEventListener("change", (event) => { if (event.target.name === "repo_mode" || event.target.name === "roster") syncForm(); });
+  $("create-form").addEventListener("change", (event) => { if (["repo_mode", "remote_mode", "account", "roster"].includes(event.target.name)) syncForm(); });
   $("create-form").addEventListener("reset", () => setTimeout(syncForm));       // reset restores the defaults after this event, so the form is read a tick later
   $("create-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const request = createRequest(new FormData(event.target));
-    if (!account) return void ($("page-error").textContent = "The GitHub account has not read; Create stays off until it does.");
-    const picked = $("account-pick").selectedOptions[0];
-    if (!picked?.value) return void ($("page-error").textContent = "Pick the push account; the broker's list has not read or none is chosen.");
-    request.account = picked.value; request.owner = picked.dataset.owner;      // the pick names the owner: they cannot disagree
-    request.gh_confirm = {login: account.login};                // this click confirms the account the form showed, for this create's PRIVATE repo
+    const data = new FormData(event.target), request = createRequest(data);
+    if (data.get("remote_mode") === "github") {
+      if (!account) return void ($("page-error").textContent = "The GitHub account has not read; Create stays off until it does.");
+      const picked = $("account-pick").selectedOptions[0];
+      if (!picked?.value) return void ($("page-error").textContent = "Pick the push account; the broker's list has not read or none is chosen.");
+      request.account = picked.value; request.owner = picked.dataset.owner;      // the pick names the owner: they cannot disagree
+      request.gh_confirm = {login: account.login};                // this click confirms the account the form showed, for this create's PRIVATE repo
+    }
     await run(null, "", async () => {
       let done;
       try { done = await client.create(request); }
@@ -410,7 +420,8 @@ if (typeof document !== "undefined") {
   async function loadBundled() {
     try {
       const {create_id: id} = await client.bundled();
-      if (id) { bundledId = id; if (created.includes(id)) paintCreates(); else track(id); }
+      // read even when already followed: a start made before bundledId was known has no later change for takePreview to catch
+      if (id) { bundledId = id; track(id); }
     } catch (e) { $("page-error").textContent = `bundled TSaR room: ${e.message}`; }
   }
 
@@ -433,7 +444,7 @@ if (typeof document !== "undefined") {
     try { views.set(id, await client.resume(id, createAct === "adopt")); paintCreates(); follow(id); }
     catch (e) { $("page-error").textContent = `resume ${id.slice(0, 8)}: ${e.message}`; }
   });
-  // orch#480: the preview's setup card. The server owns every state (room/preview_onboarding.py); the page words it (preview.mjs), offers the one action
+  // orch#480: the preview's setup card. The server owns every state (room/switchboard_preview.py); the page words it (preview.mjs), offers the one action
   // each state has and, when the room it waited for runs, opens it in this window. An install with no preview setup answers 404 and the card stays hidden.
   async function openPreviewRoom(roomId) {
     try { await refresh(); } catch (e) { return void ($("page-error").textContent = `setup: the room list would not read: ${e.message}`); }
@@ -453,12 +464,22 @@ if (typeof document !== "undefined") {
   }
   async function takePreview(next) {
     const before = preview; preview = next; paintPreview();
+    if (bundledId && previewLib.startMoved(before, next)) follow(bundledId);      // a read: follow() polls it while it is open, and nothing is resumed
+    // the first answer only, and never over a view the person's address already names
+    if (before === null && location.pathname === "/console" && !location.hash && previewLib.needsCard(next)) location.hash = "projects";
     if (next !== null && previewLib.shouldNavigate(before, next)) await openPreviewRoom(next.room_id);
   }
   async function pollPreview() {
     clearTimeout(previewTimer);
     try {
       const next = await previewClient.status(); await takePreview(next);
+      const auto = next !== null && !previewBusy && !previewAuto ? previewLib.autoConnect(next) : null;      // once per page; the server claims it once per setup
+      if (auto) {
+        previewAuto = true; previewBusy = true;
+        try { $("page-error").textContent = ""; await takePreview(await previewClient.connect(auto, true)); }
+        catch (e) { $("page-error").textContent = `setup: ${e.message}`; }
+        finally { previewBusy = false; }
+      }
       if (next !== null && previewLib.isPolled(next)) previewTimer = setTimeout(pollPreview, previewLib.POLL_MS);
     } catch (e) {
       $("page-error").textContent = `setup: ${e.message}`;
@@ -486,4 +507,5 @@ if (typeof document !== "undefined") {
   syncForm(); checkAccount(); loadAccounts(); created.forEach(follow); paintCreates(); loadBundled(); startPreview();       // syncForm at load: a webview that restores the radio fires no change event
 
   run(null, "", async () => { await refresh(); });
+  document.body.dataset.stewardReady = "1";      // the frame's render check (frame/host.py PAGE_MARK_JS): last, so a page whose wiring threw never reads as rendered
 }

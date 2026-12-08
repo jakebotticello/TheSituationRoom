@@ -31,8 +31,14 @@ def path():
 
 
 PREVIEW_KEYS = ("roster", "preference", "first", "auto_start")       # the friends preview's optional keys: all absent on the normal path
-PREFERENCES = ("claude", "codex", "both")
+PREFERENCES = machine_config.VENDOR_CHOICES          # the selections: the machine config's `vendors` takes the same three
 VENDORS = ("claude", "codex")
+PREVIEW_OC_MODEL = "claude-sonnet-5-5"     # the preview's one Claude chair (orch 1392060): a friend's plan may not run the Claude fallback's 1M window
+
+
+def first_for(preference):
+    """The one provider the sample chair runs on, derived and never chosen: Claude when it is selected (alone or with Codex), Codex only for Codex alone."""
+    return "codex" if preference == "codex" else "claude"
 
 
 def _doc(state, create_id=None, reason=None, *preview):
@@ -93,9 +99,10 @@ def save(state, create_id=None, reason=None):
 
 def form():
     """-> the one Create form of the bundled room: _base_form, plus the preview's roster ([], the OC alone) and, when the one chair runs on Codex,
-    its oc_vendor. A Claude-first preview sends no oc_vendor: the Create default is Claude."""
+    its oc_vendor. A Claude-first preview sends no oc_vendor (the Create default is Claude) and names its chair's model, PREVIEW_OC_MODEL."""
     doc = load() or {}
-    return {**_base_form(), **({"roster": doc["roster"]} if "roster" in doc else {}), **({"oc_vendor": "codex"} if doc.get("first") == "codex" else {})}
+    chair = {"codex": {"oc_vendor": "codex"}, "claude": {"oc_model": PREVIEW_OC_MODEL}}.get(doc.get("first"), {})
+    return {**_base_form(), **({"roster": doc["roster"]} if "roster" in doc else {}), **chair}
 
 
 def _base_form():
@@ -133,12 +140,39 @@ def arm():
     return str(file)
 
 
+def widen(preference):
+    """Widen a preview machine's selection, claude -> both or codex -> both, by a Setup re-run. -> {"action": "widened" | "unchanged", "preference", "first",
+    "vendors"}, each read back. It writes the preference here and the machine config's `vendors`, and nothing else: `first`, the create id, the claim and
+    the seats stay. Narrowing and a swap are refused by name, as is a machine that is not a preview. The config is written first, so a failure between
+    the two files is finished by running the same widen again. A running room reads `vendors` once at boot: the caller owns the restart that applies it."""
+    held = load()
+    if held is None or "preference" not in held:
+        raise BundledError("this machine was not seeded as a preview, so there is no selection to widen")
+    if preference not in PREFERENCES:
+        raise BundledError(f"the selection is one of {list(PREFERENCES)}")
+    current = held["preference"]
+    if preference not in (current, "both"):
+        raise BundledError(f"{current} to {preference} narrows or swaps the selection, which setup never does; only {current} to both widens it")
+    try:
+        machine_config.set_key(machine_config.VENDORS_KEY, preference)
+    except machine_config.MachineConfigError as exc:
+        raise BundledError(str(exc)) from None
+    if current != preference:
+        jsonstore.write_atomic(path(), {**held, "preference": preference})
+    after = load()
+    vendors = machine_config.load().get(machine_config.VENDORS_KEY)
+    if after["preference"] != preference or vendors != preference:
+        raise BundledError(f"widened to {preference} but the files read back {after['preference']} and {vendors}")
+    return {"action": "widened" if current != preference else "unchanged", "preference": preference, "first": after["first"], "vendors": vendors}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("action", choices=("arm",))
-    parser.parse_args(argv)
+    parser.add_argument("action", choices=("arm", "widen"))
+    parser.add_argument("preference", nargs="?", choices=PREFERENCES, help="with widen: the selection to widen to")
+    args = parser.parse_args(argv)
     try:
-        print(json.dumps({"armed": arm()}))
+        print(json.dumps(widen(args.preference) if args.action == "widen" else {"armed": arm()}))
     except BundledError as exc:
         print(f"bundled_room: {exc}", file=sys.stderr)
         return 1

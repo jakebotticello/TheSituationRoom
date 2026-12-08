@@ -134,10 +134,11 @@ class Trigger(unittest.TestCase):
         self.assertIs(bundled_room.load()["auto_start"], True)
         self.assertNotIn("auto_start", bundled_room.form())
 
-    def test_the_form_sends_the_oc_vendor_only_for_a_codex_first_preview(self):
+    def test_the_form_sends_the_oc_vendor_only_for_a_codex_first_preview_and_a_model_only_for_a_claude_first_one(self):
         self.config(product_root=str(self.product), universal_root=str(self.base), universal_docs=["A.md"])
         self.machine.mkdir(parents=True, exist_ok=True)
-        for preference, first, sent in (("claude", "claude", {}), ("both", "claude", {}), ("codex", "codex", {"oc_vendor": "codex"}), ("both", "codex", {"oc_vendor": "codex"})):
+        claude, codex = {"oc_model": "claude-sonnet-5-5"}, {"oc_vendor": "codex"}
+        for preference, first, sent in (("claude", "claude", claude), ("both", "claude", claude), ("codex", "codex", codex), ("both", "codex", codex)):
             with self.subTest(preference=preference, first=first):
                 bundled_room.path().write_text(bundled_room.initial_text([], preference, first), encoding="utf-8")
                 self.assertEqual(bundled_room.form(), {"display_name": "TSaR", "project_dir": str(self.product), "scaffold": True, "start_now": False,
@@ -151,6 +152,62 @@ class Trigger(unittest.TestCase):
         bundled_room.path().write_text(bundled_room.initial_text([], "both", "codex"), encoding="utf-8")
         bundled_room.save("failed", None, "x")
         self.assertEqual(bundled_room.load(), {"version": 1, "state": "failed", "create_id": None, "reason": "x", "roster": [], "preference": "both", "first": "codex"})
+
+    def preview(self, preference, first, state="seeded", create_id="ab" * 16, **keys):
+        """A seeded preview machine: the config with `vendors` and a trigger holding the selection, a create id and the seed state."""
+        self.config(product_root=str(self.product), universal_root=str(self.base), universal_docs=["A.md"], vendors=preference, **keys)
+        text = json.loads(bundled_room.initial_text([], preference, first, True))
+        bundled_room.path().write_text(json.dumps({**text, "state": state, "create_id": create_id}), encoding="utf-8")
+
+    def test_widen_takes_claude_or_codex_to_both_writing_only_the_preference_and_vendors(self):
+        for first in ("claude", "codex"):
+            with self.subTest(first=first):
+                self.preview(first, first, time_zone="UTC")
+                before = bundled_room.load()
+                done = bundled_room.widen("both")
+                self.assertEqual(done, {"action": "widened", "preference": "both", "first": first, "vendors": "both"})
+                self.assertEqual(bundled_room.load(), {**before, "preference": "both"})        # first, create id, state and the rest stay
+                self.assertEqual(machine_config.load()["time_zone"], "UTC")                    # the other config keys stay
+
+    def test_widen_to_the_selection_already_held_is_unchanged_and_finishes_a_half_done_widen(self):
+        self.preview("both", "claude")
+        self.assertEqual(bundled_room.widen("both")["action"], "unchanged")
+        self.preview("claude", "claude")
+        machine_config.set_key("vendors", "both")                                      # the config was widened, then the run stopped before the trigger
+        self.assertEqual(bundled_room.widen("both")["action"], "widened")
+        self.assertEqual((bundled_room.load()["preference"], machine_config.load()["vendors"]), ("both", "both"))
+
+    def test_widen_refuses_narrowing_a_swap_an_unknown_choice_and_a_non_preview_machine_writing_nothing(self):
+        for held, first, wanted in (("both", "claude", "claude"), ("both", "claude", "codex"), ("claude", "claude", "codex"), ("codex", "codex", "claude"),
+                                    ("claude", "claude", "gemini"), ("claude", "claude", None)):
+            with self.subTest(held=held, wanted=wanted):
+                self.preview(held, first)
+                trigger, config = bundled_room.path().read_bytes(), machine_config.path().read_bytes()
+                with self.assertRaises(bundled_room.BundledError):
+                    bundled_room.widen(wanted)
+                self.assertEqual((bundled_room.path().read_bytes(), machine_config.path().read_bytes()), (trigger, config))
+        self.config(product_root=str(self.product), universal_root=str(self.base), universal_docs=["A.md"])
+        bundled_room.path().write_text(bundled_room.initial_text(), encoding="utf-8")
+        with self.assertRaisesRegex(bundled_room.BundledError, "not seeded as a preview"):
+            bundled_room.widen("both")
+
+    def test_the_cli_widens_and_refuses_a_narrowing_with_exit_one(self):
+        self.preview("codex", "codex")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(bundled_room.main(["widen", "both"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["preference"], "both")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(bundled_room.main(["widen", "claude"]), 1)
+
+    def test_set_key_refuses_an_unknown_key_a_bad_value_and_an_absent_file_by_name(self):
+        with self.assertRaisesRegex(machine_config.MachineConfigError, "missing"):
+            machine_config.set_key("vendors", "both")
+        self.config(product_root=str(self.product), universal_root=str(self.base), universal_docs=["A.md"])
+        for key, value, word in (("vendor", "both", "not a"), ("vendors", "all", "vendors"), ("vendors", None, "vendors")):
+            with self.subTest(key=key), self.assertRaisesRegex(machine_config.MachineConfigError, word):
+                machine_config.set_key(key, value)
+        self.assertNotIn("vendors", machine_config.load())
 
     def test_no_product_root_or_a_bad_config_refuses_by_name(self):
         with self.assertRaises(bundled_room.BundledError) as caught:

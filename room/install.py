@@ -407,7 +407,7 @@ def current(root=None):
     return {"ref": ref, "error": None}
 
 
-def install(ref="main", repo=None, root=None, steward=None, start_host=False, runtime_cache=None):
+def install(ref="main", repo=None, root=None, steward=None, start_host=False, runtime_cache=None, force_host=False):
     """Install `ref` if it is not already, select it, and report the selection read back from disk.
 
     `steward` (room.switchboard_ctl.Controller; main() passes the real one, a library call and the tests none) moves a RUNNING
@@ -415,7 +415,8 @@ def install(ref="main", repo=None, root=None, steward=None, start_host=False, ru
     selected, so a predictable refusal leaves the selection alone; the stop/ensure/start runs after the pointer flips, and a
     failure there names the selected sha and the live state and never undoes the selection. A running room.host is stopped by
     its own version's script before publication (the hand-over), and a hand-over failure selects nothing. `start_host` (the
-    CLI's --start-host) also ensures and starts a stopped or absent Steward task; without it a stopped Steward stays stopped."""
+    CLI's --start-host) also ensures and starts a stopped or absent Steward task; without it a stopped Steward stays stopped. `force_host` (the
+    CLI's --force-host) moves a running host even when it already runs this version, so a changed machine config is read at its next boot."""
     repo = pathlib.Path(repo or coderef.ROOT)
     root = pathlib.Path(root or default_root())
     exe = interpreter()
@@ -460,7 +461,7 @@ def install(ref="main", repo=None, root=None, steward=None, start_host=False, ru
         plan = None
         if steward is not None:
             try:
-                plan = steward.preflight(version, sha, start_host)
+                plan = steward.preflight(version, sha, start_host, force_host)
             except switchboard_ctl.SwitchboardError as exc:
                 raise InstallError(f"{sha} is installed but not selected; Steward preflight: {exc}") from exc
         if steward is not None:
@@ -519,19 +520,21 @@ def main(argv=None):
     parser.add_argument("--restart", metavar="ROOM_ID", help="from the source checkout: install and accept a named-room activation")
     parser.add_argument("--start-host", action="store_true",
                         help="also ensure and start the Steward task when it is stopped or absent (an explicit operator act)")
+    parser.add_argument("--force-host", action="store_true",
+                        help="also move a running Steward that already runs this version (a changed machine config applies at its next boot)")
     parser.add_argument("--runtime-cache", metavar="DIR", help="the folder holding the Code Map runtime's downloads")
     args = parser.parse_args(argv)
     if args.status and args.restart:
         parser.error("--status cannot be combined with --restart")
-    if args.start_host and (args.status or args.restart):
-        parser.error("--start-host is for a plain install only")
+    if (args.start_host or args.force_host) and (args.status or args.restart):
+        parser.error("--start-host and --force-host are for a plain install only")
     if args.runtime_cache and args.status:
         parser.error("--status takes no --runtime-cache")
     cache = {"runtime_cache": args.runtime_cache} if args.runtime_cache else {}
     try:
         steward = None if args.status else switchboard_ctl.Controller(default_root())      # the CLI moves a running Steward; --status touches nothing
         result = status() if args.status else activate(args.restart, args.ref, steward=steward, **cache) if args.restart \
-            else install(args.ref, steward=steward, start_host=args.start_host, **cache)
+            else install(args.ref, steward=steward, start_host=args.start_host, force_host=args.force_host, **cache)
     except (InstallError, OSError) as exc:
         print(f"install: {exc}", file=sys.stderr)
         return 1

@@ -95,6 +95,14 @@ class Load(Base):
             self.refused('{"time_zone": %s}' % value, "time_zone", "IANA zone name")
         self.assertNotIn("time_zone", machine_config.REQUIRED)
 
+    def test_vendors_is_an_optional_choice_of_claude_codex_or_both_and_anything_else_refuses_by_name(self):
+        for good in ("claude", "codex", "both"):
+            self.write(json.dumps({"vendors": good}))
+            self.assertEqual(machine_config.load(self.path), {"vendors": good})
+        for value in ('"Claude"', '"all"', '""', '7', 'null', '["claude"]', '{}'):
+            self.refused('{"vendors": %s}' % value, "vendors", "claude")
+        self.assertNotIn("vendors", machine_config.REQUIRED)
+
     def test_the_writers_check_also_looks_the_zone_up_and_utc_needs_no_data(self):
         self.assertEqual(machine_config.check_known_zone("America/Chicago"), "America/Chicago")
         self.assertEqual(machine_config.check_known_zone("UTC"), "UTC")

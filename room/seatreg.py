@@ -118,11 +118,12 @@ def _with_new_seat(req, cfg):
                 req["models"] = {vendor: catalog.reviewer_model(vendor, cfg.model_of(owner))}
             return req
     seat = cfg.role_seats.get(role) if isinstance(role, str) else None     # a malformed role is parse_chair's 400
-    if not seat:
+    vendor = catalog.selected_vendor() or (seat or {}).get("vendor")       # a machine that selected one vendor seats every new chair on it
+    if not vendor:
         return req
-    req = {"vendor": seat["vendor"], **req}
-    if "models" not in req and req["vendor"] == seat["vendor"] and "model" in seat:
-        req["models"] = {seat["vendor"]: seat["model"]}
+    req = {"vendor": vendor, **req}
+    if "models" not in req and seat and req["vendor"] == seat["vendor"] and "model" in seat:
+        req["models"] = {vendor: seat["model"]}
     return req
 
 

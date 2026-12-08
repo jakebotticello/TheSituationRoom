@@ -18,7 +18,7 @@ no project room: the registry starts empty, and the first room is created from t
     machine\\canon_decls.json      {}                       the relay declarations: empty, so no relay seat is declared
     machine\\decls_moved           empty                    the marker canon_decls gates its writes on (config._decls_default reads canon_decls.json with or without it)
     switchboard_secret\\flags.json {"canon": true, "letters": true}   the switchboard's canon and room-to-room mail routes (flags.SWITCHBOARD_KEYS)
-    machine\\config.json           {universal_root, universal_docs, product_root[, time_zone]}  room.machine_config
+    machine\\config.json           {universal_root, universal_docs, product_root[, time_zone][, vendors]}  room.machine_config (vendors: with --preview, the selection)
     machine\\bundled_room.json     {state: pending, ...}    only with --bundled-room, via room.bundled_room
 
 It refuses, by name and before any write, when ANY of the files it would write already exists (it never merges, repairs or overwrites), when
@@ -138,29 +138,24 @@ def _json(data):
     return json.dumps(data, indent=2) + "\n"
 
 
-def _providers(preview, preference, first):
-    """-> (preference, first) for a preview, None otherwise; InitError before any write when a provider flag is given without --preview, is not
-    one of the known names, or `both` has no --first, or the first is not among the selected."""
+def _providers(preview, preference):
+    """-> (preference, first) for a preview, None otherwise; InitError before any write when --provider is given without --preview or is not one of the
+    known names. `first` is derived, never chosen (bundled_room.first_for: Claude when selected, Codex only for Codex alone)."""
     if not preview:
-        if preference is not None or first is not None:
-            raise InitError("check", "--provider and --first belong to --preview")
+        if preference is not None:
+            raise InitError("check", "--provider belongs to --preview")
         return None
     preference = preference or "claude"
     if preference not in bundled_room.PREFERENCES:
         raise InitError("check", f"--provider is one of {list(bundled_room.PREFERENCES)}")
-    if first is None and preference == "both":
-        raise InitError("check", "--provider both needs --first, the one provider the sample chair runs on")
-    first = first or preference
-    if first not in bundled_room.VENDORS or (preference != "both" and first != preference):
-        raise InitError("check", f"--first {first} is not among the selected provider ({preference})")
-    return preference, first
+    return preference, bundled_room.first_for(preference)
 
 
-def run(universal, product_root, docs, time_zone=None, bundled=False, preview=False, preference=None, first=None):
+def run(universal, product_root, docs, time_zone=None, bundled=False, preview=False, preference=None):
     """Seed the machine. -> {"action": "seeded", "steps": [{"step", "outcome", "path"}], "time_zone": the zone the config reads back}, plus
     "roster", "preference" and "first" (what the trigger reads back) for a `preview`; raises InitError. `preview` writes the bundled-room trigger
-    with roster [] (the OC alone), the selected provider(s) (`preference`: claude, codex or both; default claude) and the one `first` the chair runs on."""
-    choice = _providers(preview, preference, first)
+    with roster [] (the OC alone), the selected provider(s) (`preference`: claude, codex or both; default claude) and the `first` the chair runs on, derived from it (bundled_room.first_for); the machine config also records the selection as `vendors`."""
+    choice = _providers(preview, preference)
     bundled = bundled or preview
     universal, product, docs, paths, zone = preflight(universal, product_root, docs, time_zone, bundled)
     made, steps = [], []
@@ -187,7 +182,7 @@ def run(universal, product_root, docs, time_zone=None, bundled=False, preview=Fa
         _create(paths["flags.json"], _json({"canon": True, "letters": True}))
         done("flags", paths["flags.json"])
         _create(paths["config.json"], _json({"universal_root": universal, "universal_docs": docs, "product_root": product,
-                                             **({machine_config.ZONE_KEY: zone} if zone else {})}))
+                                             **({machine_config.ZONE_KEY: zone} if zone else {}), **({machine_config.VENDORS_KEY: choice[0]} if choice else {})}))
         written = machine_config.load(paths["config.json"])          # the reader must accept what init wrote
         done("machine_config", paths["config.json"])
         if bundled:
@@ -201,7 +196,7 @@ def run(universal, product_root, docs, time_zone=None, bundled=False, preview=Fa
         text = exc.message if isinstance(exc, InitError) else str(exc)
         raise InitError(step, f"{text}; removed this run's files: {[p.name for p in made] or 'none'}", [s["step"] for s in steps]) from exc
     echo = {"action": "seeded", "steps": steps, "time_zone": written.get(machine_config.ZONE_KEY, machine_config.DEFAULT_ZONE)}      # the echo: what the reader holds, not what was asked
-    return {**echo, **{key: trigger[key] for key in bundled_room.PREVIEW_KEYS}} if preview else echo
+    return {**echo, **{key: trigger[key] for key in bundled_room.PREVIEW_KEYS}, "vendors": written.get(machine_config.VENDORS_KEY)} if preview else echo
 
 
 def main(argv=None):
@@ -213,10 +208,9 @@ def main(argv=None):
     parser.add_argument("--bundled-room", action="store_true", help="also leave the trigger that registers the TSaR room on this clone at the switchboard's first start")
     parser.add_argument("--preview", action="store_true", help="the friends preview: the bundled-room trigger, with a roster of none, so the sample room seats its OC alone")
     parser.add_argument("--provider", default=None, metavar="claude|codex|both", help="with --preview: the provider(s) the person selected (default claude)")
-    parser.add_argument("--first", default=None, metavar="claude|codex", help="with --preview: the one provider the sample chair runs on (needed for both)")
     args = parser.parse_args(argv)
     try:
-        result = run(args.universal, args.product_root, args.universal_docs, args.time_zone, args.bundled_room, args.preview, args.provider, args.first)
+        result = run(args.universal, args.product_root, args.universal_docs, args.time_zone, args.bundled_room, args.preview, args.provider)
     except InitError as exc:
         print(f"init: {exc}", file=sys.stderr)
         return 1

@@ -135,14 +135,14 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   const here = new URL("../switchboard/", import.meta.url), source = readFileSync(new URL("switchboard.mjs", here), "utf8");
   for (const file of ["index.html", "console.html"]) {
     const html = readFileSync(new URL(file, here), "utf8");
-    assert.match(html, /<input type="radio" name="repo_mode" value="new"> New Repo/);
-    assert.match(html, /<input type="radio" name="repo_mode" value="existing" checked> Existing Repo/);
+    assert.match(html, /<input type="radio" name="repo_mode" value="new"> New empty folder/);
+    assert.match(html, /<input type="radio" name="repo_mode" value="existing" checked> Existing Git root/);
     assert.doesNotMatch(html, /name="scaffold"/, `${file}: the checkbox is gone; the selector posts scaffold`); }
   assert.match(source, /const newRepo = data\.get\("repo_mode"\) === "new";/); assert.match(source, /if \(newRepo\) request\.scaffold = true;/);
   assert.doesNotMatch(source, /request\.scaffold = newRepo/);                                          // the old line posted scaffold false for Existing, which skipped the fill and left no foundation (P46-11)
   assert.deepEqual(Object.keys(MODE_HINTS), ["new", "existing"]);
   assert.match(MODE_HINTS.new, /new or empty folder is created.*unfinished scaffold resumes.*existing Git repo only gets what is missing added/);   // the server's own scaffold rule (scaffold_step.prepare), not a refusal it does not make
-  assert.doesNotMatch(MODE_HINTS.new, /must not exist/); assert.match(MODE_HINTS.existing, /local Git project root.*keeps its files, adds only the missing project setup files/);
+  assert.doesNotMatch(MODE_HINTS.new, /must not exist/); assert.match(MODE_HINTS.existing, /local Git project root.*keeps its files and adds only the missing project setup files/);
   assert.deepEqual(Object.keys(MODE_LABELS), ["new", "existing"]);
   assert.equal(MODE_LABELS.new, "New project folder (absolute path)");
   assert.match(source, /\n  syncForm\(\); checkAccount\(\); loadAccounts\(\);/);                         // the form is synced once at load
@@ -376,7 +376,7 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   assert.ok(long.startsWith(cut.slice(0, -1)) && long[cut.length - 1] === " ", cut);       // a whole word is the last thing kept
   assert.equal(echoSummary({desk: "x".repeat(600)}), `desk: ${"x".repeat(500)}…`); }     // no space to cut at: the cap itself, still marked
 
-// the markup: the new fields are in both pages, Create starts off until the account reads, and the page posts the account it showed
+// Local is the default; the optional GitHub path still requires an account and confirms the identity it showed.
 { const here = new URL("../switchboard/", import.meta.url), source = readFileSync(new URL("switchboard.mjs", here), "utf8");
   for (const file of ["index.html", "console.html"]) {
     const html = readFileSync(new URL(file, here), "utf8");
@@ -396,7 +396,10 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
     for (const grant of ["configs", "delete"]) assert.match(html, new RegExp(`name="desk_grants" value="${grant}" checked`), `${file} ${grant}`);      // Owner D2: both pre-ticked
     assert.equal((html.match(/name="desk_grants"/g) || []).length, 2, `${file}: only the two grants`);
     for (const id of ["gh-account", "gh-recheck", "creates-card", "creates"]) assert.match(html, new RegExp(`id="${id}"`));
-    assert.match(html, /<button disabled>Create<\/button>/);
+    assert.match(html, /<input type="radio" name="remote_mode" value="local" checked>/);
+    assert.match(html, /<input type="radio" name="remote_mode" value="github">/);
+    assert.match(html, /<fieldset class="grp" id="github-fields" disabled hidden>/);
+    assert.match(html, /<button>Create<\/button>/);
     assert.match(html, /created PRIVATE and empty/); }
   const css = readFileSync(new URL("switchboard.css", here), "utf8");
   assert.match(css, /input\[type="checkbox"\], input\[type="radio"\] \{ min-width: 0; width: auto;/);   // the 220px text-input floor never reaches a box
@@ -404,12 +407,32 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   assert.match(source, /if \(request\.roster\.includes\("DESK"\)\) request\.desk_grants = data\.getAll\("desk_grants"\);/);   // [] when both are unticked, omitted with no DESK
   assert.doesNotMatch(source, /roster\.length/);                                                      // the old guard dropped an empty pick and so re-added the default seats
   assert.match(source, /if \(!picked\?\.value\) return void \(\$\("page-error"\)\.textContent = "Pick the push account;/);   // G120-4: an unpicked account is still refused before any post
-  assert.match(source, /"repo", "git_name", "git_email", "guest", "guest_thread"\]\) \{ const v = String\(data\.get\(key\) \|\| ""\)\.trim\(\); if \(v\) request\[key\] = v; \}/);   // a blank is left out of the request, not sent empty
   assert.match(source, /request\.gh_confirm = \{login: account\.login\};/);
   assert.match(source, /request\.account = picked\.value; request\.owner = picked\.dataset\.owner;/);       // the chosen label and its owner travel together
   assert.doesNotMatch(source, /CREATE_ROLES/);
   assert.match(source, /if \(!data\.get\("start_now"\)\) request\.start_now = false;/);
   assert.match(source, /if \(isOpen\(view\)\) timers\.set\(id, setTimeout\(\(\) => follow\(id\), CREATE_POLL_MS\)\);/);
   assert.doesNotMatch(source, /outcome\s*=\s*["']green["']/); }                     // the page never makes a create green
+
+// Local requests ignore retained GitHub/identity fields, including keys the form never copies directly.
+{ const data = (mode, remote) => {
+    const form = new FormData();
+    for (const [key, value] of Object.entries({display_name: "Local", project_dir: "C:/fixture", repo_mode: mode,
+      remote_mode: remote, canon_foundation: "C:/foundation", arc: "fixture", repo: "old-repo", git_name: "Old identity",
+      git_email: "invalid email", owner: "old-owner", account: "old-account", gh_confirm: "old-confirmation", start_now: "on"})) form.set(key, value);
+    return form;
+  };
+  for (const mode of ["new", "existing"]) {
+    const local = createRequest(data(mode, "local"));
+    assert.deepEqual(local, {display_name: "Local", project_dir: "C:/fixture", ...(mode === "new" ? {} : {canon_foundation: "C:/foundation"}),
+      arc: "fixture", ...(mode === "new" ? {scaffold: true} : {}), roster: []});
+    const github = createRequest(data(mode, "github"));
+    for (const [key, value] of Object.entries({repo: "old-repo", git_name: "Old identity", git_email: "invalid email"})) assert.equal(github[key], value);
+    for (const key of ["owner", "account", "gh_confirm"]) assert.equal(key in github, false);  // submit supplies only the checked account and its paired owner
+    const blank = data(mode, "github");
+    for (const key of ["repo", "git_name", "git_email"]) blank.set(key, "  ");
+    for (const key of ["repo", "git_name", "git_email"]) assert.equal(key in createRequest(blank), false);
+  }
+}
 
 console.log("PASS switchboard page");

@@ -505,14 +505,18 @@ class Activation(unittest.TestCase):
                 mock.patch.object(room_tasks, "activation_preflight") as preflight, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(install.main([self.first]), 0)
-        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=False)
+        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=False, force_host=False)
         preflight.assert_not_called()
         with mock.patch.object(install, "install", return_value={"sha": self.first}) as put, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(install.main([self.first, "--start-host"]), 0)
-        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=True)
-        for argv in (["--status", "--start-host"], [self.first, "--restart", "alpha", "--start-host"]):
+        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=True, force_host=False)
+        with mock.patch.object(install, "install", return_value={"sha": self.first}) as put, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(install.main([self.first, "--start-host", "--force-host"]), 0)
+        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=True, force_host=True)
+        for argv in (["--status", "--start-host"], [self.first, "--restart", "alpha", "--start-host"], ["--status", "--force-host"],
+                     [self.first, "--restart", "alpha", "--force-host"]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                install.main(argv)                                                  # --start-host is a plain install's only
+                install.main(argv)                                                  # --start-host and --force-host are a plain install's only
         with mock.patch.object(install, "status", return_value={"current": {}}) as status, \
                 mock.patch.object(install.switchboard_ctl, "Controller") as controller, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(install.main(["--status"]), 0)
@@ -539,9 +543,9 @@ class FakeSteward:
     def published(self):
         return (self.root / "current.txt").exists(), sorted(p.name for p in self.root.glob("run_*.vbs"))
 
-    def preflight(self, version, sha, start_host):
+    def preflight(self, version, sha, start_host, force=False):
         self.calls.append(("preflight", *self.published()))
-        self.start_host = start_host
+        self.start_host, self.force = start_host, force
         if self.refuse:
             raise install.switchboard_ctl.SwitchboardError(self.refuse)
         return {"mode": "move", "from": "old", "boot": "b0"}
@@ -601,6 +605,15 @@ class StewardMove(unittest.TestCase):
         steward = FakeSteward(self.root)
         install.install(self.commit(SWITCHBOARD_FILES), repo=self.repo, root=self.root, steward=steward, start_host=True)
         self.assertTrue(steward.start_host)
+
+    def test_force_host_reaches_the_preflight_and_is_off_by_default(self):
+        """A running host already on this version is answered "current" and never moved unless the preflight is forced."""
+        steward = FakeSteward(self.root)
+        sha = self.commit(SWITCHBOARD_FILES)
+        install.install(sha, repo=self.repo, root=self.root, steward=steward)
+        self.assertFalse(steward.force)
+        install.install(sha, repo=self.repo, root=self.root, steward=steward, force_host=True)
+        self.assertTrue(steward.force)
 
     def test_a_preflight_refusal_installs_the_version_but_publishes_and_selects_nothing(self):
         steward = FakeSteward(self.root, refuse="target x predates the stable switchboard launcher; move it by hand")

@@ -17,11 +17,15 @@ The ask is proved only by a 200 whose receipt id is ours and whose outcome is `o
 `waiting` with again=True, and provenance says `none` until the ask is `sent` (or the card is reviewed), so a Resume reaches apply, keeps the
 card and asks again under the same receipt. Any other answer is `refused` and fails the step by name. HOME card_step: a refusal the room
 recorded replays on the same receipt, so a fresh receipt for it waits for TRIGGER: one recorded refusal seen live.
+
+NO REVIEWER (P49-69): in a room with no REV seat nobody can give that review, so the step ends `skipped` with echo `skip: no reviewer`,
+writes no PASS and sends no ask; an anchor already reads every file whole without a reviewed card. It takes proof from both the roster seed
+and the room's own configured seat list (`_no_reviewer`), and the same test is applied when a waiting record is judged again.
 """
 import hashlib
 import os
 
-from . import canon, config, registry, roomconfig, starter_card, steward_link
+from . import canon, config, registry, roomconfig, roster_seed, starter_card, steward_link
 from .create_flow import Result, Step, StepError, done, failed
 
 STEPS = ("the OC rewrites each FILL IN section of {rel} so it carries that file's operative rules, revw reviews it, and the OC sets its "
@@ -30,6 +34,12 @@ REVIEW = STEPS + "; then Resume"
 ASK = ("This room's Create flow wrote its starter anchor card and is waiting on its review: " + STEPS + ". The flow continues by itself once the "
        "card reads reviewed; a Resume is only needed if its watch window ended first")
 OC = roomconfig.NEW_ROOM_OC
+NO_REVIEWER = "no reviewer"                  # the one card skip Verify accepts
+NO_REVIEWER_WHY = "no reviewer: this room has no REV seat, so there is no card review to wait for; anchors read every file whole"
+
+
+def _skip(echo=None):
+    return Result("skipped", NO_REVIEWER_WHY, {**(echo or {}), "skip": NO_REVIEWER})
 
 
 def universal_root():
@@ -46,10 +56,13 @@ def relative(path, project_dir):
 
 def state_of(record):
     """The card's state read live from the card step's recorded intent, for the flow's Verify: `not built` (the record has no card step),
-    `not started` (no intent yet), `unknown` (a source cannot be read), else starter_card's state. Verify reads green only for `reviewed`."""
+    NO_REVIEWER (the step ended on that skip; `kept` when an interrupted run adopted it), `not started` (no intent yet), `unknown` (a source
+    cannot be read), else starter_card's state. Verify reads green only for `reviewed` and NO_REVIEWER."""
     rec = next((step for step in record["steps"] if step["step"] == "card"), None)
     if rec is None:
         return "not built"
+    if rec["state"] in ("skipped", "kept") and (rec["echo"] or {}).get("skip") == NO_REVIEWER:
+        return NO_REVIEWER
     if not rec["intent"]:
         return "not started"
     try:
@@ -86,7 +99,28 @@ class CardStep(Step):
         said = next((s for s in (answer.get("detail"), answer.get("error")) if isinstance(s, str) and s), f"the room answered {status}")
         return "pending" if status == 409 and "no outcome yet" in said else f"refused ({said[:120]})"
 
+    def _no_reviewer(self, ctx):
+        """True only when the room's roster seed and its own configured seat list both read whole and neither holds a REV. A missing or
+        unreadable one is no proof, and a configured seat counts whether or not it is running. The seed is read first, so a room seeded with a
+        reviewer is never called."""
+        try:
+            row = registry.get(ctx.room_id)
+            seeded = roster_seed.load(row["room_home"], row["project_dir"], roomconfig.current())
+            if seeded is None or any("REV" in chair.roles for chair in seeded.values()):
+                return False
+            status, answer, _ = self.call(ctx.room_id, "state")
+        except (KeyError, registry.RegistryError, roomconfig.RoomConfigError, steward_link.StewardLinkError):
+            return False
+        data = answer.get("data") if status == 200 and isinstance(answer, dict) else None
+        seats = data.get("seats") if isinstance(data, dict) else None
+        if not isinstance(seats, dict):
+            return False
+        roles = [seat.get("roles") if isinstance(seat, dict) else None for seat in seats.values()]
+        return all(isinstance(held, list) for held in roles) and any("OC" in held for held in roles) and not any("REV" in held for held in roles)
+
     def prepare(self, ctx):
+        if self._no_reviewer(ctx):
+            return _skip()
         row = registry.get(ctx.room_id)
         if not row["canon_foundation"]:
             raise StepError(409, "the room has no canon foundation configured, so no starter card can be built; configure it and Resume")
@@ -97,7 +131,8 @@ class CardStep(Step):
     def apply(self, ctx, intent):
         text = starter_card.build(intent["project"], intent["foundation"], intent["universal"])
         card = starter_card.write(intent["path"], text)
-        if self.readback(ctx, intent).get("state") == "reviewed":          # a PASS card that was already there: nothing for the OC to do
+        # nothing to ask: a PASS card was already there, or no reviewer could answer one
+        if self.readback(ctx, intent).get("state") == "reviewed" or self._no_reviewer(ctx):
             return {"card": card}
         return {"card": card, "asked": self._ask(ctx, intent)}
 
@@ -128,7 +163,9 @@ class CardStep(Step):
             return failed("the card is not there after the write", echo)
         if state == "reviewed":
             return done(echo)
-        why = {"starter": "the starter card is written and unreviewed",
+        if self._no_reviewer(ctx):                                # also frees a record that was already waiting: it is judged, never prepared again
+            return _skip(echo)
+        why ={"starter": "the starter card is written and unreviewed",
                "pending": f"the card's review line is `{observed['review']}`, not a PASS",
                "stale": "the reviewed card no longer matches its sources: "
                         f"{', '.join(observed['stale'] + observed['uncovered'])}"}[state]

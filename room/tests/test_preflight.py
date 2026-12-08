@@ -52,7 +52,7 @@ class Placement(unittest.TestCase):
         self.assertLess(text.index(check), text.index(imported), f"{file}: {check} must come before {imported}")
 
     def test_the_room_entry_checks_before_it_imports_config(self):
-        self.before("__main__.py", "preflight.require()", "from . import config, runtime")
+        self.before("__main__.py", "preflight.require()", "from . import boot_failure, config, runtime")
 
     def test_the_host_entry_checks_before_it_imports_the_runtime(self):
         self.before("host.py", "preflight.require()", "from room import runtime, switchboard")

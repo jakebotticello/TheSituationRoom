@@ -25,6 +25,10 @@
     <header><h1>Projects</h1></header>
     <main>
       <div id="page-error" class="msg warn" role="alert"></div>
+      <section class="card" id="preview-card" hidden>
+        <h2>Set up TSaR</h2>
+        <div id="preview-body" aria-live="polite"></div>
+      </section>
       <section class="card">
         <table><thead><tr><th>Room</th><th>Status</th><th>Name and canon foundation</th><th>Actions</th></tr></thead><tbody id="rows"></tbody></table>
       </section>
@@ -33,10 +37,17 @@
         <form id="create-form">
           <fieldset class="grp"><legend>Project type</legend>
             <div class="modes" role="radiogroup" aria-label="Project type">
-              <label class="mode"><input type="radio" name="repo_mode" value="new"> New Repo</label>
-              <label class="mode"><input type="radio" name="repo_mode" value="existing" checked> Existing Repo</label>
+              <label class="mode"><input type="radio" name="repo_mode" value="new"> New empty folder</label>
+              <label class="mode"><input type="radio" name="repo_mode" value="existing" checked> Existing Git root</label>
             </div>
-            <p class="dim" id="mode-note">Existing Repo: the folder is your local Git project root; the room uses it and creates the private GitHub remote.</p>
+            <p class="dim" id="mode-note">Existing Git root: the room keeps your files and adds missing project setup files.</p>
+          </fieldset>
+          <fieldset class="grp"><legend>Local or GitHub</legend>
+            <div class="modes" role="radiogroup" aria-label="Local or GitHub">
+              <label class="mode"><input type="radio" name="remote_mode" value="local" checked> Local only</label>
+              <label class="mode"><input type="radio" name="remote_mode" value="github"> Create a private GitHub repo</label>
+            </div>
+            <p class="dim">Local only needs no GitHub sign-in or push account. It keeps an existing repo's origin and Git identity.</p>
           </fieldset>
           <fieldset class="grp"><legend>Room and folder</legend>
             <div class="fields">
@@ -46,7 +57,7 @@
               <label class="field"><span>Arc (optional)</span><input name="arc"></label>
             </div>
           </fieldset>
-          <fieldset class="grp"><legend>GitHub and identity</legend>
+          <fieldset class="grp" id="github-fields" disabled hidden><legend>GitHub and identity</legend>
             <p class="dim">Fill these in to create the remote GitHub repo. On an existing repo the repo name, Git name and Git email can be left blank; they are read from the folder's own origin and Git settings when available, and Create names any it cannot read.</p>
             <div class="fields">
               <label class="field"><span>Select GitHub SSH key for the repo</span><select name="account" id="account-pick" required><option value="">Loading accounts…</option></select></label>
@@ -55,6 +66,9 @@
               <label class="field"><span>Git email</span><input name="git_email" type="email"></label>
             </div>
             <div id="account-note" class="msg" aria-live="polite"></div>
+            <p class="dim">The GitHub repo is created PRIVATE and empty.</p>
+            <div id="gh-account" class="msg" aria-live="polite">Checking the GitHub account…</div>
+            <button type="button" id="gh-recheck">Check account again</button>
           </fieldset>
           <fieldset class="grp"><legend>Seats</legend>
             <label class="seat"><input type="checkbox" name="roster" value="DESK" checked> DESK</label>
@@ -71,10 +85,7 @@
             </div>
             <label class="seat"><input type="checkbox" name="start_now" checked> Start the room now</label>
           </fieldset>
-          <p class="dim">The GitHub repo is created PRIVATE and empty.</p>
-          <div id="gh-account" class="msg" aria-live="polite">Checking the GitHub account…</div>
-          <button type="button" id="gh-recheck">Check account again</button>
-          <button disabled>Create</button>
+          <button>Create</button>
         </form>
       </section>
       <section class="card" id="creates-card" hidden>

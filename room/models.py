@@ -93,10 +93,17 @@ def base_of(name, model_id, catalog=None):
     return p.base or p.model
 
 
+def selected_vendor():
+    """The one vendor a single-vendor machine runs every seat on ("claude" or "codex", from the machine config's `vendors`), or None for
+    "both" and for a machine with no such key, which behave as before."""
+    return config.VENDORS if config.VENDORS in vendors() else None
+
+
 def review_mode():
-    """"full" when the machine config pins a default Codex build (config.CODEX_PIN): a REV seat on the other vendor can boot. Otherwise
-    "limited" (P49-8): REV runs on the author's vendor, on a different underlying model."""
-    return "full" if config.CODEX_PIN else "limited"
+    """"full" when the machine config pins a default Codex build (config.CODEX_PIN) and the machine runs both vendors: a REV seat on the
+    other vendor can boot. Otherwise "limited" (P49-8): REV runs on the author's vendor, on a different underlying model. A machine that
+    selected one vendor is always limited, pin or not: there is no other vendor to review on."""
+    return "full" if config.CODEX_PIN and selected_vendor() is None else "limited"
 
 
 def reviewer_model(name, author_model, catalog=None):

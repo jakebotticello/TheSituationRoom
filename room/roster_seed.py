@@ -1,6 +1,6 @@
 """P46-3: a new room's seats, written at Create Room and read at the room's first boot.
 
-    build(project_dir, roster, cfg, grants=(), oc_vendor="claude") -> {seat id: Chair}    the OC and the form's roster, on the role defaults, the DESK with its grants
+    build(project_dir, roster, cfg, grants=(), oc_vendor=None) -> {seat id: Chair}    the OC and the form's roster, on the role defaults, the DESK with its grants
     check(chairs, project_dir, cfg)                        the one judgement, shared by write and load; raises by name
     write(home, chairs, project_dir, cfg) -> sha256        <room_home>/roster_seed.json, atomic, checked first, read back through load
     load(home, project_dir, cfg) -> {seat id: Chair} | None   None only when there is no file; an unreadable one stops the boot
@@ -36,7 +36,7 @@ _NOT_THE_SEEDS = {"arc": None, "exe": None, "mods": False, "stream": False, "mai
 
 def _vendor(role, cfg, oc_vendor, oc_model):
     seat = cfg.role_seats.get(role) or {}
-    vendor = seat.get("vendor") or oc_vendor
+    vendor = models.selected_vendor() or seat.get("vendor") or oc_vendor
     if role == "REV" and models.review_mode() == "limited":    # no default Codex build is pinned (P49-8): the OC's vendor, another underlying model
         return oc_vendor, models.reviewer_model(oc_vendor, oc_model)
     if role == "REV" and vendor == oc_vendor:               # a reviewer never shares the OC's vendor (owner 727291)
@@ -44,11 +44,14 @@ def _vendor(role, cfg, oc_vendor, oc_model):
     return vendor, seat.get("model") if seat.get("vendor") == vendor else None
 
 
-def build(project_dir, roster, cfg, grants=(), oc_vendor="claude"):
+def build(project_dir, roster, cfg, grants=(), oc_vendor=None, oc_model=None):
     """The OC plus one seat per name in `roster` (role names or aliases; repeats make more seats). An OC or an unknown role is refused.
     `grants` is the form's desk_grants: a list of GRANTABLE names, no repeat, stored in GRANTABLE order on the DESK; a nonempty one with no
-    DESK in the roster is refused. () is none. `oc_vendor` is the OC's vendor, exactly one of OC_VENDORS (the default is today's Claude); Remote Control
-    is Claude's, so it is on for a Claude OC and off for a Codex one, which the chair parser would refuse otherwise."""
+    DESK in the roster is refused. () is none. `oc_vendor` is the OC's vendor, exactly one of OC_VENDORS; left out it is the machine's one selected vendor
+    (models.selected_vendor), else today's Claude. `oc_model` is the model the OC's own row names for that vendor; left out it names none. Remote Control is Claude's, so it is on for a Claude OC and off for a Codex one, which the chair
+    parser would refuse otherwise."""
+    if oc_vendor is None:
+        oc_vendor = models.selected_vendor() or "claude"
     if not isinstance(project_dir, str) or not os.path.isabs(project_dir):
         raise RoomConfigError("roster: project_dir must be an absolute path")
     if type(oc_vendor) is not str or oc_vendor not in OC_VENDORS:
@@ -59,7 +62,8 @@ def build(project_dir, roster, cfg, grants=(), oc_vendor="claude"):
             or len(set(grants)) != len(grants)):
         raise RoomConfigError(f"roster: desk_grants must be a list of {list(GRANTABLE)} with no repeat")
     project_dir = os.path.normpath(project_dir)             # one spelling: parse_chair reads a workspace back normalised
-    chairs ={roomconfig.NEW_ROOM_OC: roomconfig.Chair(vendor=oc_vendor, workspace=project_dir, roles=("OC",), remote_control=oc_vendor == "claude")}
+    chairs ={roomconfig.NEW_ROOM_OC: roomconfig.Chair(vendor=oc_vendor, workspace=project_dir, roles=("OC",), remote_control=oc_vendor == "claude" and not oc_model,      # oc_model marks the bundled preview: no Remote Control prompt or refusal in a friend's hidden pane (orch 1392241)
+                                                      models={oc_vendor: oc_model} if oc_model else {})}
     for name in roster:
         role = roomconfig.role_key(name)
         if role not in roomconfig.ROLES or role in ("OC", "STEW"):

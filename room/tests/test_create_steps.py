@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from room import canon, card_step, create_flow, create_steps, guest_step, jsonstore, registry, resolve, room_tasks, roomconfig, roster_seed, scaffold, steward_link, trust_step, worktrees
+from room import canon, card_step, config, create_flow, create_steps, guest_step, jsonstore, registry, resolve, room_tasks, roomconfig, roster_seed, scaffold, steward_link, trust_step, worktrees
 from room.tests.universal_fixture import set_up as setUpModule, tear_down as tearDownModule
 
 TOML = pathlib.Path(roomconfig.__file__).parent / "room.toml"
@@ -298,6 +298,15 @@ class RosterSeed(Base):
         self.assertEqual(set(self.intent(record)), {"kwargs", "roster", "grants"})
         self.assertEqual((self.seed()["orch"]["vendor"], self.seed()["orch"]["remote_control"]), ("claude", True))
 
+    def test_an_ordinary_create_on_a_one_vendor_machine_seeds_its_oc_on_that_vendor_and_both_or_no_key_stays_claude(self):
+        """The public distro's vendors setting reaches the OC through the ordinary form too: no oc_vendor in the intent, none sent."""
+        for vendors, want in (("codex", ("codex", False)), ("claude", ("claude", True)), ("both", ("claude", True)), (None, ("claude", True))):
+            with self.subTest(vendors=vendors), mock.patch.object(config, "VENDORS", vendors):
+                self.setUp()
+                _, _, record = self.create(roster=[])
+                self.assertNotIn("oc_vendor", self.intent(record))
+                self.assertEqual((self.seed()["orch"]["vendor"], self.seed()["orch"]["remote_control"]), want)
+
     def test_oc_vendor_codex_seeds_a_codex_oc_without_remote_control_and_is_kept_in_the_intent(self):
         _, _, record = self.create(roster=[], oc_vendor="codex")
         self.assertEqual(self.intent(record)["oc_vendor"], "codex")
@@ -305,6 +314,13 @@ class RosterSeed(Base):
         step = create_steps.STEPS["registry"]
         self.assertEqual(step._seed(self.intent(record), self.made)["seats"], ["orch"])                          # an adopted seed is judged against the same vendor
         self.assertEqual(step._seed({**self.intent(record), "oc_vendor": "claude"}, self.made), {})            # and a seed for the other vendor is not adopted
+
+    def test_oc_model_is_the_orch_rows_own_model_and_a_form_without_it_names_none(self):
+        _, _, record = self.create(roster=[], oc_model="claude-sonnet-5-5")
+        self.assertEqual((self.seed()["orch"]["models"], self.seed()["orch"]["remote_control"]), ({"claude": "claude-sonnet-5-5"}, False))
+        step = create_steps.STEPS["registry"]
+        self.assertEqual(step._seed(self.intent(record), self.made)["seats"], ["orch"])
+        self.assertEqual(step._seed({**self.intent(record), "oc_model": None}, self.made), {})     # the model is part of what an adopted seed must equal
 
     def test_a_bad_oc_vendor_is_refused_by_the_first_step_before_anything_is_built(self):
         for bad in (None, "", "Claude", "gemini", 3, ["codex"], True):
@@ -635,7 +651,7 @@ class VerifyFirstAnchor(Base):
         self.link = patcher.start()
         self.addCleanup(patcher.stop)
         self.link.StewardLinkError = steward_link.StewardLinkError
-        patcher = mock.patch.object(create_steps, "card_step", mock.Mock(state_of=lambda record: self.card))
+        patcher = mock.patch.object(create_steps, "card_step", mock.Mock(state_of=lambda record: self.card, NO_REVIEWER=card_step.NO_REVIEWER))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.verify = create_steps.Verify(call=self.remote)
@@ -713,13 +729,16 @@ class VerifyFirstAnchor(Base):
         self.waits("the room's seat list is not readable")
 
     def test_a_card_that_is_not_reviewed_waits_and_names_its_state_and_a_stale_one_never_stays_green(self):
-        for state in ("starter", "pending", "stale", "absent", "unknown", "not built"):
+        for state in ("starter", "pending", "stale", "absent", "unknown", "not built", "not started", "skipped"):
             with self.subTest(card=state):
                 self.reset()
                 self.card = state
                 self.waits(f"card: {state}")
         self.reset()
         self.assertEqual(self.judged().state, "done")
+        self.card = card_step.NO_REVIEWER                                   # P49-69: the one skip that is accepted
+        got = self.judged()
+        self.assertEqual((got.state, got.echo["card"]), ("done", card_step.NO_REVIEWER))
 
     def test_a_digest_that_differs_fails_by_name_and_a_resume_judges_it_again(self):
         self.manifest["docs"][1]["sha256"] = sha("old beta")
