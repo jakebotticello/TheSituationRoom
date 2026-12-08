@@ -6,6 +6,10 @@ Setup installs everything and opens a TSaR room for you, ready to use. After you
 
 **New here?** Read [what it is and how to start](SUMMARY_AND_START_HERE.md).
 
+## Earlier beta overview
+
+[Watch the TSaR project overview on YouTube](https://www.youtube.com/watch?v=PcVFgWb3TRY). The video shows an earlier beta. Follow the [current install steps](#set-it-up) for this release.
+
 ## What you need
 
 · Windows 11, 64-bit (Windows 10 version 1809 or later may work but isn't tested), and a normal (non-administrator) Windows account.

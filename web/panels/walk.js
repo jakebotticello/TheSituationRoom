@@ -7,7 +7,7 @@
 //
 // Individual observations are derived from the ledger's append-only `observed` entries. A phase passes when the ledger says so
 // (`passed`: every row checked or deferred and not held), and a pass never repaints its items: a deferred item stays deferred.
-import {api, esc} from "/web/room.js";
+import {api, esc, registerDismissible} from "/web/room.js";
 import {fmtDateTime, zoneLabel} from "../time.js";
 
 export function inProgress(ledger) {
@@ -167,6 +167,7 @@ export function mount(el, room, projectEl) {
       <header><span><button class="progress-modal-back" type="button" aria-label="Back to project phases" hidden>‹ Project</button><em data-progress-kicker></em><strong id="progressModalTitle"></strong></span><button class="progress-modal-close" type="button" aria-label="Close progress detail">×</button></header>
       <div class="progress-modal-body"></div></section>`;
     document.body.appendChild(modal);
+    registerDismissible(modal, closeModal);
     modal.querySelector(".progress-modal-close").addEventListener("click", closeModal);
     // Back rebuilds the Project list from the live ledger and returns to where the owner had scrolled it.
     modal.querySelector(".progress-modal-back").addEventListener("click", () => {
@@ -268,7 +269,6 @@ export function mount(el, room, projectEl) {
   };
   makeInteractive(projectEl, "Open project phases", openProject);
   makeInteractive(el, "Open current phase build items", () => openPhase());
-  document.addEventListener("keydown", (event) => { if (event.key === "Escape" && modal && !modal.hidden) closeModal(); });
 
   async function load() {
     try { ledger = await api.get("/api/phases"); }

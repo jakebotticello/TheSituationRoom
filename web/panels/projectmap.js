@@ -3,7 +3,7 @@
 // repository overview. Files (oc#58) and Git (oc#62) read /api/projectmap?view=tree|git, which asks git on each request.
 // Read-only: a tab reads the first time it is opened and again on Redraw, never on a timer. A git failure is painted in the
 // tab, never an empty view.
-import {api, room, esc, ageLabel, showError, clearError} from "/web/room.js";
+import {api, room, esc, ageLabel, showError, clearError, registerDismissible} from "/web/room.js";
 import {mount as mountCodemap} from "/web/codemap/mount.js";
 import {mount as mountWorkspace} from "/web/codeboard/mount.js";
 
@@ -150,7 +150,7 @@ async function openDiff(worktree) {
       if (e.target.closest("[data-diff-reload]")) openDiff(diffModal.worktree);
     });
     root.addEventListener("submit", (e) => { e.preventDefault(); sendComment(e.target.closest("form")); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !root.hidden) close(); });
+    registerDismissible(root, close);
   }
   const mine = ++diffModal.request;                  // only the newest open's answer paints (an older one can land last)
   diffModal.worktree = worktree; diffModal.snapshot = null;
@@ -267,10 +267,12 @@ export function mount(body, {chairs = () => [], openChair = () => {}} = {}) {
     else if (h.kind === "worktree") revealWorktree(h.path);
     else openChair(h.row);
   }
+  const closeQuickOpen = () => { qo.value = ""; paintHits(); qo.blur(); };
+  registerDismissible(qoList, closeQuickOpen);
   qo.addEventListener("focus", () => { ensure("files"); ensure("git"); });   // the reads the two tabs make anyway, once
   qo.addEventListener("input", () => { active = 0; paintHits(); });
   qo.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { qo.value = ""; paintHits(); qo.blur(); }
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeQuickOpen(); }
     else if (e.key === "Enter") { e.preventDefault(); openHit(active); }
     else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault(); active = Math.max(0, Math.min(hits.length - 1, active + (e.key === "ArrowDown" ? 1 : -1))); paintHits();

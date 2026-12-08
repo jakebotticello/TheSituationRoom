@@ -134,7 +134,7 @@
 </div>
 
 <script type="module">
-import {room, store, esc, shortId, token, panelHeader, setOptions, api, fmtTime, fmtDateTime, selecting} from "/web/room.js";
+import {room, store, esc, shortId, token, panelHeader, setOptions, api, fmtTime, fmtDateTime, selecting, registerDismissible} from "/web/room.js";
 import {keepScroll} from "/web/panel.js";
 import {NARROW, workspaceKey, loadWorkspace, loadStewWorkspace, stewKey, saveWorkspace, regions} from "/web/layout.js";
 import * as stream from "/web/panels/stream.js";
@@ -217,6 +217,7 @@ function panelEl(name, mod, opts) {
     if (name !== "center") {
       const menu = document.createElement("button"); menu.type = "button"; menu.className = "quiet menu-trigger";
       menu.setAttribute("aria-label", name + " filters"); menu.title = "filters and view controls"; menu.textContent = "•••";
+      registerDismissible(toolbar, () => p.classList.remove("filters-open"));
       menu.addEventListener("click", () => p.classList.toggle("filters-open"));
       p.querySelector("header").appendChild(menu);
     }
@@ -554,6 +555,7 @@ function openRoomModal(html) {
   modal.appendChild(host);
   modal.addEventListener("click", (e) => { if (e.target === modal) dismissRoomFrame(); });
   document.body.appendChild(modal);
+  registerDismissible(modal, dismissRoomFrame);
   return host;
 }
 // A Steward card button (orch#217): the switchboard's /steward page framed with ?card=<id>, in the Open OC modal's shell.
@@ -752,6 +754,7 @@ function ensureAgentModal() {
   agentModal.root = root; agentModal.body = root.querySelector(".agent-transcript-view"); agentModal.screenBody = root.querySelector(".agent-screen-view");
   agentModal.info = chair.mount(agentModal.body, {chair: "", events: "", split: true});
   agentModal.screenInfo = screen.mount(agentModal.screenBody);
+  registerDismissible(root, closeAgentModal);
   root.querySelector(".agent-modal-close").addEventListener("click", closeAgentModal);
   root.addEventListener("click", (e) => {
     if (e.target === root) closeAgentModal();
@@ -818,11 +821,6 @@ function openEmbeddedAgent(s = room.state || {}) {
   openAgentModal(row);
   if (!agentModal.root.hidden) document.documentElement.dataset.embed = "agent";
 }
-document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
-  if (document.querySelector(".room-oc-modal")) closeRoomFrame();
-  else if (agentModal.root && !agentModal.root.hidden) closeAgentModal();
-});
 function ensureBuildModal() {
   if (buildModal.root) return;
   const root = document.createElement("div");
@@ -833,6 +831,7 @@ function ensureBuildModal() {
     </section>`;
   document.body.appendChild(root);
   buildModal.root = root; buildModal.list = root.querySelector(".build-open-list"); buildModal.count = root.querySelector("[data-build-open-count]");
+  registerDismissible(root, closeBuildModal);
   root.querySelector(".build-modal-close").addEventListener("click", closeBuildModal);
   root.addEventListener("click", (e) => {
     if (e.target === root) return closeBuildModal();
@@ -885,7 +884,6 @@ function closeBuildModal() {
   if (!buildModal.root || buildModal.root.hidden) return;
   buildModal.root.hidden = true; document.body.classList.remove("build-modal-open");
 }
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && buildModal.root && !buildModal.root.hidden) closeBuildModal(); });
 const time24 = fmtTime;
 function signals(events) {
   const lifecycle = new Set(["spawn", "death", "resume", "deny", "escalate", "detached"]);
@@ -971,6 +969,7 @@ function paintTeam(s = room.state || {}, sameSkips = false) {
       }).join("") + guests.cardRows(cardGuests, cardGuestsErr, esc) || '<div class="empty">No other active windows on this arc.</div>') + '</div></div>';
   if (sameSkips && html === teamHtml) return;
   teamEl.innerHTML = teamHtml = html;
+  teamEl.querySelectorAll(".team-perms").forEach((root) => registerDismissible(root, closeTeamPerms));
   const card = focusedKey == null ? null : [...teamEl.querySelectorAll(".team-card")].find((c) => c.dataset.orderKey === focusedKey);
   if (card) card.focus({preventScroll: true});      // never from a permission control or any other active element
   const scroller = teamEl.querySelector(".team-scroll"); if (scroller) scroller.scrollTop = scrolled;
@@ -1060,7 +1059,6 @@ teamEl.addEventListener("drop", (e) => {
 });
 teamEl.addEventListener("dragend", () => { teamDrag = null; });
 teamEl.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && teamPerm.open) { e.preventDefault(); closeTeamPerms(); return; }
   if (e.target.closest(".team-perms, .team-arrows, .team-perm-toggle")) return;   // A control is never an open-card key.
   const card = e.target.closest("[data-agent-key]");
   if (card && ["Enter", " "].includes(e.key)) {

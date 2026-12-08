@@ -18,6 +18,41 @@ export const PARAMS = new URLSearchParams(location.search);
 export const FIXTURES = PARAMS.get("fixtures") === "1";
 export const FIX_Q = FIXTURES ? "?fixtures=1" : "";
 
+// ---------- cockpit popup dismissal ----------
+// DOM markers + weak callbacks leave removed/repainted roots out of the registry.
+const dismissible = new WeakMap();
+export function registerDismissible(root, close) {
+  root.setAttribute("data-dismissible", "");
+  dismissible.set(root, close);
+}
+function visiblePopup(root) {
+  if (!root.isConnected || !root.getClientRects().length) return false;
+  for (let node = root; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (node.hidden || style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
+  }
+  return true;
+}
+// Today's body modals, pane menus and quick-list share the page layer. Permissions
+// are inside .team-row.perm-open (z3); their own z4 cannot escape that row.
+const popupLayer = (root) => root.closest(".team-row.perm-open") || root;
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+  // Native pickers own Escape; plain text/comment fields inside a popup do not.
+  if (e.target.closest?.('select, input[list], input[type="color"], input[type="file"], input[type="date"], input[type="time"], input[type="datetime-local"], input[type="month"], input[type="week"]')) return;
+  let top = null, layer = null, z = -Infinity;
+  for (const root of document.querySelectorAll("[data-dismissible]")) {
+    if (!dismissible.has(root) || !visiblePopup(root)) continue;
+    const next = popupLayer(root), nextZ = Number(getComputedStyle(next).zIndex) || 0;
+    if (!top || nextZ > z || (nextZ === z && (layer.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING))) {
+      top = root; layer = next; z = nextZ;
+    }
+  }
+  if (!top) return;
+  e.preventDefault(); e.stopPropagation();
+  dismissible.get(top)();
+});
+
 // ---------- storage (per-viewer conveniences only) ----------
 export const store = {
   get(key, fallback) { try { const v = localStorage.getItem("tsar." + key); return v == null ? fallback : JSON.parse(v); } catch (_) { return fallback; } },

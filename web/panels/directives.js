@@ -140,6 +140,6 @@ export function onKeydown(e) {
     e.preventDefault();
     if (t.matches("[data-dir-new]")) onClick({target: {closest: () => ({dataset: {dirAdd: t.dataset.dirNew}})}});
     else onClick({target: {closest: () => ({dataset: {dirSave: t.dataset.dirEdit, board: t.dataset.board}})}});
-  } else if (e.key === "Escape" && st.editing) { st.editing = null; t.blur(); st.repaint(); }   // blur, or the guard holds the repaint (F1)
+  } else if (e.key === "Escape" && st.editing) { e.preventDefault(); e.stopPropagation(); st.editing = null; t.blur(); st.repaint(); }   // blur, or the guard holds the repaint (F1)
   return true;
 }
