@@ -1,17 +1,23 @@
 """oc#302 step 2a: room.install puts one accepted main commit where rooms can run from it, and coderef reads its marker."""
 import contextlib
+import functools
 import hashlib
+import http.server
 import io
 import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 from unittest import mock
 
-from room import coderef, install, room_tasks
+from room import coderef, install, local_http, ports, registry, room_tasks, service, switchboard_ctl, switchboard_port
 from room.tests import test_codeboard_runtime_cache as runtime_cache
 from tools import codeboard_build
 
@@ -99,6 +105,15 @@ class Installs(unittest.TestCase):
                          "reviewed card\n")
         self.assertEqual(self.install(self.first)["current"]["ref"], self.first)
 
+    def test_the_instruction_manual_ships_when_present_and_older_commit_without_it_installs(self):
+        """P57-2: room.manual reads canon/manual from the installed copy, for every room."""
+        self.install()                                                             # no canon/manual in this commit
+        second = self.commit({"canon/manual/entries.jsonl": "{}\n", "canon/manual/skills/sop/SKILL.md": "s\n"})
+        self.install()
+        self.assertEqual(install._files(self.root / second),
+                         PAYLOAD_FILES | {"canon/manual/entries.jsonl", "canon/manual/skills/sop/SKILL.md", "INSTALLED_REF"})
+        self.assertEqual(self.install(self.first)["current"]["ref"], self.first)
+
     def test_a_second_install_of_the_same_commit_changes_nothing_but_says_so(self):
         self.install()
         seen = (self.root / self.first / "room" / "a.py").stat().st_mtime_ns
@@ -170,15 +185,26 @@ class Installs(unittest.TestCase):
         stand_in.setUp()
         self.addCleanup(stand_in.doCleanups)
         stand_in.prepare()
+        self.stand_in = stand_in
         self.bundle({"codeboard/runtime-manifest.json": json.dumps(stand_in.manifest), "codeboard/THIRD_PARTY_NOTICES.md": "n\n",
                      "codeboard-runtime/semantic/worker.mjs": "worker\n",
                      "codeboard-runtime/semantic/tree-sitter-python.wasm": "grammar\n"})
         return self.stamp(install.BUNDLE, install.SEMANTIC), stand_in.cache
 
+    def fetching(self, open_url):
+        """room.install's call of prepare(), made through `open_url`. prepare binds urlopen as a default at definition, so a
+        patch of urllib.request.urlopen would intercept nothing."""
+        return mock.patch.object(install.codeboard_runtime_cache, "prepare",
+                                 functools.partial(install.codeboard_runtime_cache.prepare, open_url=open_url))
+
     def test_a_commit_shipping_the_semantic_worker_gets_the_runtime_from_the_default_cache_and_reselects_without_it(self):
         sha, cache = self.shipping_runtime()
         local = self.tmp / "local"
-        with mock.patch.dict(os.environ, LOCALAPPDATA=str(local)):
+
+        def no_network(request, timeout):
+            raise AssertionError(f"a complete default cache went to the network for {request.full_url}")
+
+        with mock.patch.dict(os.environ, LOCALAPPDATA=str(local)), self.fetching(no_network):
             shutil.copytree(cache, install.default_cache())
             out = self.install()
         self.assertEqual((out["action"], out["current"]["ref"], "stale_bundle" in out), ("installed", sha, False), out)
@@ -231,11 +257,47 @@ class Installs(unittest.TestCase):
         self.install()
         sha, _ = self.shipping_runtime()
         node = "node-v24.22.3-win-x64.zip"
-        self.refused_untouched(sha, self.tmp / "empty", f"from the cache .*empty: {node}: missing from the cache; not selected")
-        (self.tmp / "empty").mkdir()
-        self.refused_untouched(sha, self.tmp / "empty", f"{node}: missing from the cache; not selected")
-        with mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp / "local")):       # no cache argument: the default, empty too
-            self.refused_untouched(sha, None, f"{node}: missing from the cache; not selected")
+        with mock.patch.object(install.codeboard_runtime_cache, "prepare",
+                               side_effect=AssertionError("an explicit cache was fetched into")):   # offline as handed in
+            self.refused_untouched(sha, self.tmp / "empty", f"from the cache .*empty: {node}: missing from the cache; not selected")
+            (self.tmp / "empty").mkdir()
+            self.refused_untouched(sha, self.tmp / "empty", f"{node}: missing from the cache; not selected")
+
+    def test_an_empty_default_cache_is_filled_by_the_install_and_says_so(self):
+        sha, _ = self.shipping_runtime()
+        self.stand_in.asked.clear()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp / "local")), self.fetching(self.stand_in.fetch), \
+                contextlib.redirect_stderr(err):
+            out = self.install()
+            runtime_cache.cache.verify(self.stand_in.manifest, install.default_cache())
+        self.assertEqual((out["action"], out["current"]["ref"]), ("installed", sha))
+        self.assertEqual({url for url, _ in self.stand_in.asked}, {a.url for a in runtime_cache.cache.artifacts(self.stand_in.manifest)})
+        self.assertIn("install: preparing the Code Map runtime cache (a missing download needs internet)", err.getvalue())
+        self.assertIn("codeboard-runtime/node/node.exe", install._files(self.root / sha))
+
+    def test_a_default_cache_that_cannot_be_fetched_is_named_and_installs_and_selects_nothing(self):
+        self.install()
+        sha, _ = self.shipping_runtime()
+
+        def no_route(request, timeout):
+            raise OSError("no route")
+
+        with mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp / "local")), self.fetching(no_route):
+            self.refused_untouched(sha, None, "node-v24.22.3-win-x64.zip: could not be fetched from https://.* \\(no route\\); "
+                                              "nothing was judged against its pin; not installed or selected. Connect to the internet")
+            self.assertEqual(list(install.default_cache().iterdir()), [])                 # no half download left behind
+
+    def test_a_download_that_fails_its_pin_is_the_pin_refusal_not_a_fetch_one(self):
+        self.install()
+        sha, _ = self.shipping_runtime()
+        pyright = self.stand_in.manifest["packages"][0]["url"]
+        self.stand_in.served[pyright] = b"not the pin"
+        with mock.patch.dict(os.environ, LOCALAPPDATA=str(self.tmp / "local")), self.fetching(self.stand_in.fetch):
+            with self.assertRaises(install.InstallError) as caught:
+                install.install(sha, repo=self.repo, root=self.root)
+        self.assertIn("its sha512 is not the pinned one; the download from", str(caught.exception))
+        self.assertNotIn("nothing was judged", str(caught.exception))
 
     def test_a_cache_that_was_handed_in_installs_with_no_network(self):
         sha, cache = self.shipping_runtime()
@@ -388,6 +450,29 @@ class Installs(unittest.TestCase):
         (self.root / "python.txt").write_text(f"{good}\nsecond line ignored\n", encoding="ascii")
         self.assertEqual(install.read_python(self.root), str(good))
 
+    def test_vendored_tzdata_rides_the_version_and_no_other_vendor_folder_does(self):
+        second = self.commit({"vendor/tzdata/tzdata/x.py": "x\n", "vendor/other/y.py": "no\n"})
+        self.install()
+        self.assertEqual(install._files(self.root / second), PAYLOAD_FILES | {"vendor/tzdata/tzdata/x.py", "INSTALLED_REF"})
+
+    def test_a_zone_that_does_not_resolve_refuses_the_install_by_name_and_selects_and_publishes_nothing(self):
+        """P56-10: the version's own room/tzcheck.py runs before the pointer, the launcher or the interpreter record is touched."""
+        self.commit({"room/tzcheck.py": "import sys\nprint('tzdata missing: fake', file=sys.stderr)\nsys.exit(1)\n"})
+        with self.assertRaises(install.InstallError) as caught:
+            self.install()
+        self.assertIn("is installed but not selected; tzdata missing: fake", str(caught.exception))
+        self.assertEqual(install.current(self.root), {"ref": None, "error": None})
+        self.assertFalse((self.root / "python.txt").exists())
+        self.assertFalse((self.root / "run_room.vbs").exists())
+
+    def test_the_zone_check_runs_the_versions_own_script_isolated_under_the_interpreter_it_records(self):
+        second = self.commit({"room/tzcheck.py": "print('ok')\n"})
+        with mock.patch.object(install.subprocess, "run", wraps=subprocess.run) as run:
+            self.install()
+        ran = [call.args[0] for call in run.call_args_list if call.args[0][0] != "git"]
+        self.assertEqual(ran, [[install.interpreter(), "-I", str(self.root / second / "room" / "tzcheck.py")]])
+        self.assertEqual(install.current(self.root)["ref"], second)
+
     def test_the_canon_stdio_launcher_is_published_before_the_pointer_and_a_target_without_it_keeps_the_published_one(self):
         self.commit({"room/canon_stdio_launch.py": "stdio 1\n"})
         order = []
@@ -405,11 +490,28 @@ class Installs(unittest.TestCase):
         self.assertEqual(self.install()["action"], "installed")                    # not refused for lacking it
         self.assertEqual((self.root / "canon_stdio.py").read_text(), "stdio 2\n")
 
+    def test_the_guest_launcher_is_published_before_the_pointer_and_a_target_without_it_keeps_the_published_one(self):
+        self.commit({"room/guest_launch.py": "guest 1\n"})
+        order = []
+        real_publish, real_point = install._publish_launcher, install._point
+        with mock.patch.object(install, "_publish_launcher", side_effect=lambda *a: (order.append("launcher"), real_publish(*a))), \
+                mock.patch.object(install, "_point", side_effect=lambda *a: (order.append("pointer"), real_point(*a))):
+            self.install()
+        self.assertEqual(order, ["launcher", "pointer"])
+        self.assertEqual((self.root / "guest_stdio.py").read_text(), "guest 1\n")
+        self.commit({"room/guest_launch.py": "guest 2\n"})
+        self.install()
+        self.assertEqual((self.root / "guest_stdio.py").read_text(), "guest 2\n")
+        git(self.repo, "rm", "-q", "room/guest_launch.py")
+        git(self.repo, "commit", "-q", "-m", "drop guest launcher")
+        self.assertEqual(self.install()["action"], "installed")                    # not refused for lacking it
+        self.assertEqual((self.root / "guest_stdio.py").read_text(), "guest 2\n")
+
     def test_a_payload_without_the_launcher_installs_nothing_and_keeps_the_pointer(self):
         self.install()
         git(self.repo, "rm", "-q", "room/run_room.vbs")
         git(self.repo, "commit", "-q", "-m", "drop launcher")
-        with self.assertRaisesRegex(install.InstallError, "no room/run_room.vbs"):
+        with self.assertRaisesRegex(install.InstallError, "has no room/run_room.vbs or room/launcher_src/TsarLaunch.cs"):
             self.install()
         self.assertEqual(install.current(self.root)["ref"], self.first)
         self.assertEqual({p.name for p in self.root.iterdir()}, ROOT_FILES | {self.first})
@@ -494,25 +596,29 @@ class Activation(unittest.TestCase):
                 self.assertEqual(install.current(self.root)["ref"], self.first)
 
     def test_cli_activation_is_accepted_and_plain_install_does_not_preflight(self):
+        for name, value in (("_reclaim_after", {}), ("current", {"ref": None, "error": None}), ("_resolve_ports", DEFAULT_PORTS)):     # P23-268: no read of the real app folder, no cleanup of it; P56-2: no real port is probed
+            patcher = mock.patch.object(install, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         with mock.patch.object(install, "activate", return_value={"sha": self.first, "state": "accepted"}) as activate:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertEqual(install.main([self.first, "--restart", "alpha"]), 0)
-            activate.assert_called_once_with("alpha", self.first, steward=mock.ANY)
+            activate.assert_called_once_with("alpha", self.first, steward=mock.ANY, ports=DEFAULT_PORTS)
             self.assertIsInstance(activate.call_args.kwargs["steward"], install.switchboard_ctl.Controller)    # the CLI moves a running Steward
             self.assertEqual(json.loads(out.getvalue())["state"], "accepted")
         with mock.patch.object(install, "install", return_value={"sha": self.first}) as put, \
                 mock.patch.object(room_tasks, "activation_preflight") as preflight, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(install.main([self.first]), 0)
-        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=False, force_host=False)
+        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=False, force_host=False, ports=DEFAULT_PORTS)
         preflight.assert_not_called()
         with mock.patch.object(install, "install", return_value={"sha": self.first}) as put, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(install.main([self.first, "--start-host"]), 0)
-        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=True, force_host=False)
+        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=True, force_host=False, ports=DEFAULT_PORTS)
         with mock.patch.object(install, "install", return_value={"sha": self.first}) as put, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(install.main([self.first, "--start-host", "--force-host"]), 0)
-        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=True, force_host=True)
+        put.assert_called_once_with(self.first, steward=mock.ANY, start_host=True, force_host=True, ports=DEFAULT_PORTS)
         for argv in (["--status", "--start-host"], [self.first, "--restart", "alpha", "--start-host"], ["--status", "--force-host"],
                      [self.first, "--restart", "alpha", "--force-host"]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -525,6 +631,7 @@ class Activation(unittest.TestCase):
 
 
 SWITCHBOARD_FILES = {"room/run_switchboard.vbs": "steward 1\n", "room/switchboard_task.ps1": "ps 1\n"}
+DEFAULT_PORTS = {"switchboard": 8780, "steward": 8781, "source": "default", "why": {}, "changed": False}
 
 
 class FakeSteward:
@@ -565,6 +672,12 @@ class FakeSteward:
 class StewardMove(unittest.TestCase):
     """P21-63: install() asks its steward to preflight BEFORE anything is published or selected, and to move AFTER the pointer flips."""
     setUp, commit = Installs.setUp, Installs.commit
+
+    def test_the_ports_main_chose_are_reported_and_a_library_install_reports_none(self):
+        """P56-2: install() never resolves ports itself (main() did, first); it carries the pair it was handed."""
+        out = install.install(self.commit(SWITCHBOARD_FILES), repo=self.repo, root=self.root, steward=FakeSteward(self.root), ports=DEFAULT_PORTS)
+        self.assertEqual(out["ports"], DEFAULT_PORTS)
+        self.assertNotIn("ports", install.install(self.commit({**SWITCHBOARD_FILES, "room/b.py": "b\n"}), repo=self.repo, root=self.root))
 
     def test_no_steward_is_a_library_install_that_reports_no_switchboard_and_publishes_a_capable_targets_launcher(self):
         sha = self.commit(SWITCHBOARD_FILES)
@@ -716,6 +829,157 @@ class ExeLauncher(unittest.TestCase):
         with self.assertRaisesRegex(install.InstallError, "cannot read the registered task actions .boom.; nothing stopped"):
             install.install(self.first, repo=self.repo, root=self.root, steward=steward)
         self.assertEqual(self.untouched(), [])
+
+
+class ResolvePorts(unittest.TestCase):
+    """P56-2: install._resolve_ports hands room.ports the product's identity proofs and returns the pair; nothing in this process is rebound."""
+
+    def run_resolve(self, answer, health=None, identity=None):
+        seen = {}
+
+        def resolve(ours, **kw):
+            seen.update({name: proof(1) for name, proof in ours.items()})      # asked inside the patches: each proof calls the patched health / identity
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        with mock.patch.object(ports, "resolve", side_effect=resolve), \
+                mock.patch.object(switchboard_ctl, "_health", return_value=health), \
+                mock.patch.object(local_http, "identity", return_value=identity):
+            return install._resolve_ports(), seen
+
+    def test_the_answer_is_returned_and_no_module_constant_moves(self):
+        before = (switchboard_port.PORT, service.PORT)
+        out, _ = self.run_resolve({"switchboard": 8771, "steward": 8772, "source": "picked", "why": {}, "changed": True})
+        self.assertEqual((out["switchboard"], out["steward"]), (8771, 8772))
+        self.assertEqual((switchboard_port.PORT, service.PORT), before)
+
+    def test_each_proof_asks_the_product_and_nothing_else_counts(self):
+        _, seen = self.run_resolve({"switchboard": 8780, "steward": 8781, "source": "default", "why": {}, "changed": False},
+                                   health={"service": "tsar-switchboard"}, identity={"room_id": "steward"})
+        self.assertEqual((seen["switchboard"], seen["steward"]), (True, True))
+        _, seen = self.run_resolve({"switchboard": 8780, "steward": 8781, "source": "default", "why": {}, "changed": False},
+                                   health=None, identity={"room_id": "alpha"})
+        self.assertEqual((seen["switchboard"], seen["steward"]), (False, False))
+
+    def test_a_timeout_is_unprovable_by_type_and_any_other_failure_is_just_a_failure(self):
+        """P56-2 f-r F3: the proofs raise ports.Unprovable for a health or identity TIMEOUT only, from the typed HealthTimeout and the identity call's
+        own TimeoutError; a reset or a refusal stays an ordinary error (room.ports reads it as a stranger)."""
+        proofs = install.product_proofs()
+        with mock.patch.object(switchboard_ctl, "_health", side_effect=switchboard_ctl.HealthTimeout("port 1 did not answer /api/health cleanly (TimeoutError)")):
+            with self.assertRaises(ports.Unprovable):
+                proofs["switchboard"](1)
+        with mock.patch.object(switchboard_ctl, "_health", side_effect=switchboard_ctl.SwitchboardError("port 1 is held by something that is not the switchboard")):
+            with self.assertRaises(switchboard_ctl.SwitchboardError) as caught:
+                proofs["switchboard"](1)
+            self.assertNotIsInstance(caught.exception, ports.Unprovable)
+        for timeout in (TimeoutError("timed out"), urllib.error.URLError(TimeoutError())):
+            with self.subTest(timeout=timeout), mock.patch.object(local_http, "identity", side_effect=timeout), self.assertRaises(ports.Unprovable):
+                proofs["steward"](1)
+        with mock.patch.object(local_http, "identity", side_effect=ConnectionResetError("reset")), self.assertRaises(ConnectionResetError):
+            proofs["steward"](1)
+
+    def test_a_ports_refusal_is_an_install_error_that_selects_nothing(self):
+        with self.assertRaisesRegex(install.InstallError, "nothing installed or selected; the host's ports: no port"):
+            self.run_resolve(ports.PortsError("no port"))
+
+    def test_the_controller_and_the_reclaim_use_the_port_they_are_handed(self):
+        """The same install must look at the new port from preflight to report: the Controller's runner passes -Port, its health reads it,
+        and live_refs asks it (not the import-time 8780)."""
+        controller = switchboard_ctl.Controller("root", port=8771)
+        with mock.patch.object(switchboard_ctl.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"up": false}', "")) as run:
+            controller.runner("s.ps1", "status", "root")
+        self.assertEqual(run.call_args.args[0][-2:], ["-Port", "8771"])
+        with mock.patch.object(switchboard_ctl.urllib.request, "urlopen", side_effect=switchboard_ctl.urllib.error.URLError(ConnectionRefusedError())) as urlopen:
+            self.assertIsNone(controller.health())
+        self.assertIn(":8771/api/health", urlopen.call_args.args[0])
+        asked = []
+        install.live_refs(entries=lambda: {}, health=lambda port: asked.append(("host", port)),
+                          identity=lambda port, timeout: asked.append(("steward", port)), ports={"switchboard": 8771, "steward": 8772})
+        self.assertEqual(asked, [("host", 8771), ("steward", 8772)])
+
+
+class HeldPortInstall(unittest.TestCase):
+    """P56-2, the real base path: a stranger HTTP server holds the switchboard's default port, and `python -m room.install` (main) runs the whole
+    install over a real Controller and the real probes. Isolated: a temp app folder, repo, registry and LOCALAPPDATA; nothing near 8780."""
+    setUp, commit = Installs.setUp, Installs.commit
+
+    def run_main(self, resolver=None, stranger=True):
+        class Stranger(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"service": "not-the-switchboard"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stranger)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        held = server.server_address[1]
+        spares = [socket.socket(), socket.socket()]
+        for spare in spares:
+            spare.bind(("127.0.0.1", 0))
+        free, other = (spare.getsockname()[1] for spare in spares)
+        for spare in spares:
+            spare.close()
+        if not stranger:
+            held = other                      # nothing holds the switchboard's default: a fresh box with both defaults free
+        env = mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp / "local")})
+        env.start()
+        self.addCleanup(env.stop)
+        patches = [mock.patch.object(ports, "DEFAULTS", {"switchboard": held, "steward": free}),
+                   mock.patch.object(registry, "PATH", self.tmp / "no-registry" / "rooms.json"),      # a fresh machine: no rooms.json at all
+                   mock.patch.object(switchboard_port, "PORT", held), mock.patch.object(service, "PORT", free),
+                   mock.patch.object(install, "default_root", lambda: self.root), mock.patch.object(install.coderef, "ROOT", self.repo),
+                   mock.patch.object(install, "_reclaim_after", return_value={})]
+        if resolver is not None:
+            patches.append(mock.patch.object(install, "_resolve_ports", resolver))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = install.main([self.first])
+        return code, (json.loads(out.getvalue()) if out.getvalue() else None), err.getvalue(), held, free
+
+    def test_a_stranger_on_the_switchboard_port_no_longer_stops_the_install(self):
+        code, result, err, held, free = self.run_main()
+        self.assertEqual((code, err), (0, ""))
+        chosen = result["ports"]
+        self.assertEqual((chosen["source"], chosen["changed"], chosen["steward"]), ("picked", True, free))
+        self.assertNotEqual(chosen["switchboard"], held)
+        self.assertTrue(ports.PICK_FROM <= chosen["switchboard"] <= ports.PICK_TO)
+        self.assertEqual(ports.load(), {"switchboard": chosen["switchboard"], "steward": free})      # saved: the next install and the host read it
+        self.assertEqual(install.current(self.root)["ref"], self.first)
+
+    def test_a_fresh_machine_with_free_ports_installs_with_no_registry_and_saves_nothing(self):
+        """P56-2 f-r F2: no rooms.json at all, nothing holds either default: the install runs and writes no ports file."""
+        code, result, err, held, free = self.run_main(stranger=False)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual((result["ports"]["source"], result["ports"]["changed"], result["ports"]["switchboard"]), ("default", False, held))
+        self.assertFalse(ports.path().exists())
+
+    def test_a_timeout_from_the_holder_refuses_the_install_and_saves_nothing(self):
+        """P56-2 f-r F3, through main: the holder's health call times out (it may be the host still binding): nothing is picked, saved or selected."""
+        with mock.patch.object(switchboard_ctl, "_health", side_effect=switchboard_ctl.HealthTimeout("port did not answer /api/health cleanly (TimeoutError)")):
+            code, result, err, held, _ = self.run_main()
+        self.assertEqual((code, result), (1, None))
+        self.assertIn("nothing installed or selected; the host's ports: switchboard port", err)
+        self.assertIn("did not answer in time", err)
+        self.assertFalse(ports.path().exists())
+        self.assertEqual(install.current(self.root)["ref"], None)
+
+    def test_the_base_install_with_no_port_step_fails_on_the_held_port(self):
+        """The red control: the same install with `_resolve_ports` answering the unchanged defaults (what the code did before) dies on the stranger."""
+        def unchanged():
+            return {"switchboard": switchboard_port.PORT, "steward": service.PORT, "source": "default", "why": {}, "changed": False}
+        code, result, err, held, _ = self.run_main(resolver=unchanged)
+        self.assertEqual((code, result), (1, None))
+        self.assertIn(f"port {held} is held by something that is not the switchboard", err)
+        self.assertEqual(install.current(self.root)["ref"], None)
 
 
 class Current(unittest.TestCase):

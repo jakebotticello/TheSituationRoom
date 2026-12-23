@@ -2,6 +2,7 @@
 
     python -m unittest room.tests.test_foldcodec
 """
+import array
 import collections
 import unittest
 
@@ -23,6 +24,16 @@ class Codec(unittest.TestCase):
 
     def test_a_frozenset_loads_as_a_set_with_the_same_digest(self):
         self.assertEqual(foldcodec.digest(foldcodec.load(foldcodec.dump({"a": frozenset({1, 2})}))), foldcodec.digest({"a": {1, 2}}))
+
+    def test_a_signed_q_array_comes_back_and_another_typecode_is_refused(self):
+        state = {"ids": (array.array("q", [-2 ** 63, 0, 2 ** 63 - 1]), {"m1"}), "none": array.array("q")}
+        got = foldcodec.load(foldcodec.dump(state))
+        self.assertEqual(got, state)
+        self.assertEqual(got["ids"][0].typecode, "q")
+        self.assertEqual(foldcodec.digest(got), foldcodec.digest(state))
+        self.assertNotEqual(foldcodec.digest({"a": array.array("q", [1])}), foldcodec.digest({"a": array.array("q", [2])}))
+        with self.assertRaises(foldcodec.CodecError):
+            foldcodec.dump({"a": array.array("i", [1])})
 
     def test_a_type_it_cannot_hold_raises_by_name_and_place(self):
         with self.assertRaises(foldcodec.CodecError) as e:

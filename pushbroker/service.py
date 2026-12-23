@@ -11,7 +11,7 @@ import threading
 import time
 import queue
 
-from . import git, grants, ipc, policy, store, telegram
+from . import fetch, git, grants, ipc, policy, store, telegram
 from .policy import Refused
 
 
@@ -203,6 +203,39 @@ class Broker:
                               completion_state=self.grants.state(grant.get("grant_id"), room),
                               admission_only=True, may_complete_after_expiry=True)
 
+    def fetch_check(self, room, body, deadline):
+        policy.fields(body, ("workspace_id", "scope"))
+        fetch.remaining(deadline)
+        self.engine.accounts.refresh(force=True)
+        scope = self.grants.fetch_scope(room, body["workspace_id"])
+        if fetch.digest(body["scope"]) != fetch.scope_hash(scope):
+            raise Refused("fetch scope changed; no import authorized")
+        return {"destination": scope["owner"] + "/" + scope["repo"], "workspace_id": scope["workspace_id"],
+                "scope": body["scope"]}
+
+    def fetch(self, room, body, actor, deadline, send):
+        policy.fields(body, ("workspace_id",))
+        if send is None:
+            raise Refused("fetch requires the bounded stream transport")
+        try:
+            fetch.remaining(deadline)
+            with self._lock(room):
+                self.engine.accounts.refresh(force=True)
+                scope = self.grants.fetch_scope(room, body["workspace_id"])
+                with fetch.export(self.engine, scope, deadline) as (info, rows, bundle):
+                    check = {"workspace_id": scope["workspace_id"], "scope": info["scope"]}
+                    self.fetch_check(room, check, deadline)
+                    for frame in fetch.frames(info, rows, bundle):
+                        fetch.remaining(deadline)
+                        if frame["kind"] == "end":
+                            self.fetch_check(room, check, deadline)
+                            self.db.read(room, body, actor, "fetched")
+                        send(frame)
+        except Exception as error:
+            reason = str(error) if isinstance(error, Refused) and not isinstance(error, git.CommandFailed) else "fetch failed; output withheld"
+            self.db.read(room, body, actor, "refused", reason=reason)
+            raise Refused(reason) from None
+
     def prune(self, attempt):
         """P23-245: remove the stage of an attempt whose result is recorded. Never raises: cleanup changes no result and stops no recovery."""
         try:
@@ -366,11 +399,15 @@ class BrokerRuntime:
                 self.error = "approval or mirror worker failed; no automatic grant"
                 self.stop.wait(2)
 
-    def request(self, message):
+    def request(self, message, send=None):
         policy.fields(message, ("op", "room_id", "body", "actor", "deadline"))
         ipc.remaining(message["deadline"])
         room = policy.name(message["room_id"])
         op = message["op"]
+        if op == "fetch":
+            return self.broker.fetch(room, message["body"], message["actor"], message["deadline"], send)
+        if op == "fetch_check":
+            return self.broker.fetch_check(room, message["body"], message["deadline"])
         if op == "push":
             return self.broker.submit(room, message["body"], message["actor"], self.queue.put_nowait,
                                       deadline=message["deadline"])
@@ -447,6 +484,9 @@ class BrokerRuntime:
                 while not self.stop.is_set():
                     message = ipc.receive(handle, timeout=30, stop=self.stop, wait_idle=True)
                     try:
+                        if isinstance(message, dict) and message.get("op") == "fetch":
+                            self.request(message, send=lambda frame: ipc.send(handle, {"fetch": frame}, deadline=message["deadline"]))
+                            continue
                         reply = {"result": self.request(message)}
                     except Refused as error:
                         if isinstance(message, dict) and message.get("op") == "push":
@@ -525,7 +565,7 @@ class ClientRuntime:
                 raise Refused("room credential store unwritable") from None
             return {"credential": credential}
 
-    def forward(self, message):
+    def forward(self, message, send=None):
         # Only a refusal raised here, before the broker is touched, is PreForward: the one service error the room may treat as definite.
         try:
             policy.fields(message, ("room_id", "credential", "op", "body", "actor", "deadline"))
@@ -533,13 +573,16 @@ class ClientRuntime:
             room = policy.name(message["room_id"])
             if message["op"] == "register":
                 policy.fields(message["body"], ())
-            elif message["op"] not in ("push", "poll", "ack", "remote_head", "accounts", "approval_decide", "grant_extend"):
+            elif message["op"] not in ("push", "poll", "ack", "remote_head", "accounts", "approval_decide", "grant_extend", "fetch", "fetch_check"):
                 raise Refused("unknown push client operation")
             else:
                 self.authenticate(room, message["credential"])
         except Refused as error:
             raise PreForward(str(error)) from None
-        deadline = min(message["deadline"], time.monotonic() + 10)
+        streaming = message["op"] == "fetch"
+        if streaming and send is None:
+            raise PreForward("fetch requires the bounded stream transport")
+        deadline = min(message["deadline"], time.monotonic() + (fetch.TIMEOUT_S if streaming else 10))
         message = dict(message, deadline=deadline)
         if message["op"] == "register":
             return self.register(room)
@@ -552,6 +595,20 @@ class ClientRuntime:
                     raise Refused("protected session bind failed")
             ipc.send(self.broker, {k: message[k] for k in ("op", "room_id", "body", "actor", "deadline")}, deadline=deadline)
             reply = ipc.receive(self.broker, deadline=deadline, stop=self.stop)
+            if streaming:
+                for _ in range(fetch.MAX_BUNDLE // fetch.CHUNK + fetch.MAX_HEADS + 2):
+                    if isinstance(reply, dict) and set(reply) == {"error"}:
+                        break
+                    policy.fields(reply, ("fetch",))
+                    frame = reply["fetch"]
+                    if not isinstance(frame, dict):
+                        raise Refused("fetch frame invalid")
+                    send(frame)
+                    if frame.get("kind") == "end":
+                        return None
+                    reply = ipc.receive(self.broker, deadline=deadline, stop=self.stop)
+                else:
+                    raise Refused("fetch frame count exceeded")
             ipc.remaining(deadline)
         except Exception:
             if self.broker is not None:
@@ -572,6 +629,9 @@ class ClientRuntime:
                 if ipc.peer_sid(handle) != self.cfg["room_user_sid"]:
                     raise Refused("room process user SID mismatch")
                 try:
+                    if isinstance(message, dict) and message.get("op") == "fetch":
+                        self.forward(message, send=lambda frame: ipc.send(handle, {"fetch": frame}, deadline=message["deadline"]))
+                        continue
                     result = self.forward(message)
                     ipc.send(handle, {"result": result}, deadline=message["deadline"])
                 except Refused as error:
@@ -602,9 +662,9 @@ def service_classes():
             self.stop.set()
             if hasattr(self, "runtime"):
                 runtime = self.runtime
-                if isinstance(runtime, BrokerRuntime):
-                    runtime.grants.stop()
-                elif runtime.broker is not None:
+                # A broker stop ends no grant: a restart or reboot restores the ones that re-prove themselves (Grants._restore),
+                # and the admin `revoke` ends them in the stopped broker's audit.db.
+                if not isinstance(runtime, BrokerRuntime) and runtime.broker is not None:
                     runtime.broker.Close()
                     runtime.broker = None
 

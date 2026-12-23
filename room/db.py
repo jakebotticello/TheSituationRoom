@@ -443,10 +443,15 @@ class Log:
             self._read_lock = threading.Lock()
             self._read_conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
             self._read_conn.execute("PRAGMA query_only=ON")
+            # P54-50 Fix 7: desk_counts (every /api/state) has its own connection and lock, so a long cold scan holding `_read_lock` never stalls it.
+            self._count_lock = threading.Lock()
+            self._count_conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+            self._count_conn.execute("PRAGMA query_only=ON")
         except BaseException:
             self._conn.close()                  # a refused or failed open must not leave the file held
-            if getattr(self, "_read_conn", None) is not None:
-                self._read_conn.close()
+            for name in ("_read_conn", "_count_conn"):
+                if getattr(self, name, None) is not None:
+                    getattr(self, name).close()
             raise
 
     # ---- schema ---------------------------------------------------------------------------
@@ -625,6 +630,14 @@ class Log:
                 " WHERE through_rowid = (SELECT MAX(through_rowid) FROM fold_checkpoints WHERE name = c.name)").fetchall()
         return {r[0]: tuple(r[1:]) for r in rows}
 
+    def checkpoint_meta(self):
+        """-> {fold name: (through_rowid, made_at)} for each newest checkpoint, without loading state blobs."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT name, through_rowid, made_at FROM fold_checkpoints c"
+                " WHERE through_rowid = (SELECT MAX(through_rowid) FROM fold_checkpoints WHERE name = c.name)").fetchall()
+        return {name: (through, made) for name, through, made in rows}
+
     def conversation_has(self, arc, chair, rowid):
         """Whether `rowid` is one of `chair`'s Conversation events in `arc`: one primary-key probe of conv_index."""
         with self._lock:
@@ -659,13 +672,52 @@ class Log:
             by_ask.setdefault(f"room:{row[0]}", []).append(_event(row[1:]))
         return [_event(r) for r in asks], by_ask
 
-    def desk_counts(self, arc):
-        """-> {"jake_asks": n, "answer_refs": n} for the arc: the shadow's size, two COUNTs on the two tables."""
-        with self._lock:
-            asks = self._conn.execute("SELECT COUNT(*) FROM jake_asks WHERE arc = ?", (arc,)).fetchone()[0]
-            refs = self._conn.execute(
-                "SELECT COUNT(*) FROM answer_refs r JOIN jake_asks j ON j.ask_rowid = r.ask_rowid WHERE j.arc = ?",
-                (arc,)).fetchone()[0]
+    def jake_asks_all(self):
+        """-> (EVERY ask addressed to the owner, any arc and arc NULL, oldest first, {ask id: its answers, oldest first}): jake_asks
+        without its arc filter, the all-arc read the Desk fold's cross-check needs (retag and the Desk gate read every arc).
+        It materializes the whole history, and is the Desk's open set when the fold cannot serve (desk.open_set) and the fold's throttled
+        cross-check. It runs on the cold-read connection and lock (orch#177, like `_events`), so the two SELECTs never hold `_lock`
+        against writers. Both run in one read transaction, so they share one WAL snapshot: an answer can never be missing for an ask,
+        or the reverse, because a commit landed between them. The transaction closes on every exit before the lock is released."""
+        cols = "e.rowid, e.ts, e.arc, e.frm, e.to_json, e.kind, e.subject, e.body, e.refs_json, e.meta_json"
+        with self._read_lock:
+            self._read_conn.execute("BEGIN")
+            try:
+                asks = self._read_conn.execute(
+                    f"SELECT {cols} FROM jake_asks j JOIN events e ON e.rowid = j.ask_rowid ORDER BY j.ask_rowid").fetchall()
+                answers = self._read_conn.execute(
+                    f"SELECT r.ask_rowid, {cols} FROM jake_asks j JOIN answer_refs r ON r.ask_rowid = j.ask_rowid"
+                    " JOIN events e ON e.rowid = r.answer_rowid ORDER BY r.answer_rowid").fetchall()
+            finally:
+                if self._read_conn.in_transaction:
+                    self._read_conn.execute("ROLLBACK")
+        by_ask = {}
+        for row in answers:
+            by_ask.setdefault(f"room:{row[0]}", []).append(_event(row[1:]))
+        return [_event(r) for r in asks], by_ask
+
+    def desk_counts(self, arc, probe=None):
+        """-> {"jake_asks": n, "answer_refs": n} for the arc: the shadow's size, two COUNTs on the two tables. They run on their own
+        connection and lock (P54-50 Fix 7), shared with neither the writers nor the cold scans on `_read_lock`, so a /api/state read waits
+        for neither; one read transaction, so the two share one WAL snapshot. A probe (room/scanprobe.py) is told the wait for that lock
+        (`counts_acquire`) and the time under it (`counts_query`), a raise included, so a slow lap names which it was."""
+        asked = got = time.perf_counter()
+        try:
+            with self._count_lock:
+                got = time.perf_counter()
+                self._count_conn.execute("BEGIN")
+                try:
+                    asks = self._count_conn.execute("SELECT COUNT(*) FROM jake_asks WHERE arc = ?", (arc,)).fetchone()[0]
+                    refs = self._count_conn.execute(
+                        "SELECT COUNT(*) FROM answer_refs r JOIN jake_asks j ON j.ask_rowid = r.ask_rowid WHERE j.arc = ?",
+                        (arc,)).fetchone()[0]
+                finally:
+                    if self._count_conn.in_transaction:
+                        self._count_conn.execute("ROLLBACK")
+        finally:
+            if probe is not None:
+                probe.add("counts_acquire", got - asked)
+                probe.add("counts_query", time.perf_counter() - got)
         return {"jake_asks": asks, "answer_refs": refs}
 
     # ---- L2b readers: SELECT-only, each the bounded twin of a Store read, none wired to a call site yet ---------------------
@@ -825,35 +877,61 @@ class Log:
                 " ORDER BY rowid", names + [int(after), int(before)]).fetchall()
         return [(rowid, json.loads(meta)) for rowid, meta in rows]
 
-    def hour_events(self):
-        """One ordered query for generation boundaries, including the latest durable row id."""
+    def hour_events(self, after=0, upto=None):
+        """One ordered query for generation boundaries and finished turns: the rows with `after` < rowid <= `upto`
+        (an indexed range; no `upto` is the newest), including the latest durable row id."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT rowid, ts, arc, meta_json FROM events WHERE kind = 'system'"
-                " AND json_extract(meta_json, '$.chair') IS NOT NULL ORDER BY rowid"
+                "SELECT rowid, ts, arc, meta_json FROM events WHERE rowid > ? AND rowid <= ? AND kind = 'system'"
+                " AND json_extract(meta_json, '$.chair') IS NOT NULL ORDER BY rowid",
+                (int(after), int(upto) if upto is not None else 2 ** 62)
             ).fetchall()
         return [(rowid, ts, arc, json.loads(meta)) for rowid, ts, arc, meta in rows]
+
+    def turn_events(self, upto):
+        """P54-3e: (rowid, ts, arc, kind, meta) of every `turn` event up to `upto`, whatever its kind, arc or chair: the rows
+        hour_events may leave out, for the Codex census. The events_meta_event index serves it; it runs on the cold-read connection and
+        lock like span, so a long read never holds `_lock` against writers."""
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                f"SELECT rowid, ts, arc, kind, meta_json FROM events WHERE {EVENT_NAME} = 'turn' AND rowid <= ? ORDER BY rowid",
+                (int(upto),)).fetchall()
+        out = []
+        for rowid, ts, arc, kind, raw in rows:
+            meta = json.loads(raw)
+            if isinstance(meta, dict):
+                out.append((rowid, ts, arc, kind, meta))
+        return out
 
     def head(self):
         """The newest rowid, 0 for an empty log."""
         with self._lock:
             return self._conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM events").fetchone()[0]
 
-    def span(self, where, arc, lo, hi, limit):
+    def span(self, where, arc, lo, hi, limit, timing=None):
         """(how many, the newest `limit` of them, newest first): the events on `arc` with lo < rowid <= hi that match
         `where`, a fixed SQL clause from the caller's own constants (room/away.py), never request text. It is an unindexed
         json_extract scan (seconds once the log is big), so it runs on the cold-read connection and lock like get_many, never
-        holding `_lock` against writers; the caller's `hi` is a committed rowid, so the snapshot a read sees covers it."""
+        holding `_lock` against writers; the caller's `hi` is a committed rowid, so the snapshot a read sees covers it.
+        P54-13b: a `timing` dict gets `wait_ms` (the wait for the cold-read lock) and `query_ms` (the two statements), whole
+        milliseconds; with none, nothing changes."""
         clause = f"arc = ? AND rowid > ? AND rowid <= ? AND ({where})"
         args = (arc, int(lo), int(hi))
+        asked = time.perf_counter()
         with self._read_lock:
+            got = time.perf_counter()
             count = self._read_conn.execute(f"SELECT COUNT(*) FROM events WHERE {clause}", args).fetchone()[0]
             rows = self._read_conn.execute(
                 "SELECT rowid, ts, arc, frm, to_json, kind, subject, body, refs_json, meta_json"
                 f" FROM events WHERE {clause} ORDER BY rowid DESC LIMIT ?", args + (int(limit),)).fetchall()
+            done = time.perf_counter()
+        if timing is not None:
+            timing["wait_ms"], timing["query_ms"] = round((got - asked) * 1000), round((done - got) * 1000)
         return count, [_event(r) for r in rows]
 
     def close(self):
+        with self._count_lock:
+            self._count_conn.close()
         with self._read_lock:
             self._read_conn.close()
         with self._lock:

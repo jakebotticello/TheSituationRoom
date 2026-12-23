@@ -69,7 +69,7 @@ function Stepped({props, runs, kind, playable}: {
         const first = runs[index].items[0];
         if (first) select(first.id);
       }} />
-      <Stage board={props.board} block={block.id} drawing={block.drawing} anchors={block.anchors} title={block.title ?? `${block.kind} drawing`}
+      <Stage board={props.board} drawing={block.drawing} anchors={block.anchors} title={block.title ?? `${block.kind} drawing`}
         state={{scenario: run?.id, [kind]: item?.id, playing}}
         pick={(anchor) => {
           setPlaying(false);
@@ -167,7 +167,7 @@ export function ClipView(props: BlockProps<ClipBlock>) {
         setChosen(index);
         seek(0);
       }} />
-      <Stage board={props.board} block={block.id} drawing={block.drawing} anchors={block.anchors} title={block.title ?? "clip drawing"}
+      <Stage board={props.board} drawing={block.drawing} anchors={block.anchors} title={block.title ?? "clip drawing"}
         state={{scenario: scenario?.id, marker: marker?.id, timeMs, durationMs: block.durationMs, playing}}
         pick={(anchor) => {
           setPlaying(false);

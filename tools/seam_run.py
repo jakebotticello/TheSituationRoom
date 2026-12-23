@@ -7,7 +7,9 @@ The room allows that form with no ask (1-10 modules, no pipe, no chaining) and r
 SEAM_RUN_ID the run is asked of @VAL.
 
 1. config.REPO derives from __file__, so the worktree's default state paths are the worktree's own.
-2. Every ROOM_* override points at a fresh temp sandbox, and ROOM_PORT is 0. So does LOCALAPPDATA, set before any room
+2. The run's own root (tools/run_tmp.py: <profile>/AppData/Local/Temp/tsar-seam/seam-<stamp>-<id>) holds the sandbox, `sb/`, and TEMP/TMP/TMPDIR point at its `tmp/`. A green run removes
+   the root after the receipt is written; a red or errored one keeps it, and a later run sweeps it once it has been done more than 24 h.
+   Every ROOM_* override points at the sandbox, and ROOM_PORT is 0. So does LOCALAPPDATA, set before any room
    import and inherited by child Python processes, so registry.machine_path() and canon_serve.CONFIG resolve inside the
    sandbox, never to the live %LOCALAPPDATA%\\TSaR\\machine. A test makes its own minimal config there; no live machine
    config or credential is copied in. Bound: this isolates the paths that derive from LOCALAPPDATA, not a hardcoded
@@ -24,6 +26,7 @@ worktree's: the code under test must not supply its own tripwires.
 """
 import builtins
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -31,7 +34,6 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from datetime import datetime, timezone
 
 REPO = pathlib.Path(__file__).resolve().parents[1]      # the live checkout this tool lives in: every default below derives from it
@@ -169,12 +171,37 @@ def seed_registry(sandbox):
     return dest
 
 
+def load_run_tmp():
+    """tools/run_tmp.py, loaded from this file's own folder (a test loads seam_run by path, so `import run_tmp` would not resolve)."""
+    spec = importlib.util.spec_from_file_location("run_tmp", pathlib.Path(__file__).resolve().with_name("run_tmp.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main():
     before = live_mark()
     print("before:", before, flush=True)
     state = git_state(WT)                                # captured before any test can touch the tree
     print(f"worktree HEAD {state[0][:12]}, {len(state[1])} changed or untracked paths hashed", flush=True)
-    sandbox = pathlib.Path(tempfile.mkdtemp(prefix="seam_sandbox_"))
+    run_tmp = load_run_tmp()
+    removed, kept = run_tmp.sweep()                      # completed roots past retention only; an unmarked one is never touched
+    print(f"run_tmp sweep: removed {len(removed)}, kept {len(kept)}", flush=True)
+    root = run_tmp.make("seam")
+    run_tmp.route(root)                                  # TEMP, TMP, TMPDIR and tempfile's cache, before any room import
+    print(f"run_tmp root: {root.path}", flush=True)
+    outcome = "error"                                    # until the receipt is durable and the result is known
+    try:
+        outcome = "green" if run(root.path / "sb", before, state) else "red"
+    finally:
+        problem = run_tmp.finish(root, outcome)          # a green root is removed here; never raises, never changes the result
+        print(f"run_tmp: {outcome}, " + (f"CLEANUP INCOMPLETE: {problem}" if problem else
+                                         "root removed" if outcome == "green" else f"root kept at {root.path}"), flush=True)
+    sys.exit(0 if outcome == "green" else 1)
+
+
+def run(sandbox, before, state):
+    """The run itself, in `sandbox`. -> True when every test passed and the 8787 listener is unchanged, after the receipt is written."""
     isolate(sandbox)
     arm()
     # Positive control (Canon §0.2): each tripwire must fire on a live target before its silence means anything.
@@ -193,6 +220,7 @@ def main():
     seed_registry(sandbox)                               # after the guards and the worktree's path, once, before any test
     import unittest
     args = sys.argv[1:] or ["discover", "-s", "room/tests", "-t", "."]
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")     # P54-19: with ran_at, how long the tests ran
     prog = unittest.main(module=None, argv=["seam_run", *args], exit=False)
     after = live_mark()
     print("after: ", after, flush=True)
@@ -213,11 +241,11 @@ def main():
         tmp = receipt.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(row), encoding="utf-8")
         os.replace(tmp, receipt)
-    write_receipt(prog.result, same, state)
+    write_receipt(prog.result, same, state, started_at)
     failed = failing_ids(prog.result)
     if failed:                       # oc#276: the very last lines, so a tool that cuts a long output's middle keeps the names
         print(f"FAILED IDS ({len(failed)}):", *failed, sep="\n", flush=True)
-    sys.exit(0 if prog.result.wasSuccessful() and same else 1)
+    return prog.result.wasSuccessful() and same
 
 
 def failing_ids(result):
@@ -227,7 +255,7 @@ def failing_ids(result):
                   | {test.id() for test in result.unexpectedSuccesses})
 
 
-def write_receipt(result, same, state):
+def write_receipt(result, same, state, started_at=None):
     """For a run the room recorded (a SEAM_RUN_ID in the environment): one atomic receipt, <nonce>.json, for ANY worktree.
     The room matches it to its ledger row by nonce, worktree, module list and time, and posts the result itself."""
     nonce = os.environ.get("SEAM_RUN_ID", "")
@@ -236,7 +264,7 @@ def write_receipt(result, same, state):
     row = {"nonce": nonce, "wt": WT.name.lower(), "modules": sys.argv[1:], "ran": result.testsRun,
            "failures": len(result.failures), "errors": len(result.errors), "skipped": len(result.skipped),
            "ok": bool(result.wasSuccessful() and same), "ran_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-           "failed": failing_ids(result), "head": state[0], "files": state[1]}
+           "failed": failing_ids(result), "head": state[0], "files": state[1], "started_at": started_at}
     out = RECEIPTS / f"{nonce}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".json.tmp")

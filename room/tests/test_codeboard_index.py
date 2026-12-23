@@ -1,11 +1,13 @@
 """P52-8: the repository overview. A fake source service over a dict of files; the parsing is the real semantic worker
 where its packages are present."""
+import json
 import os
 import pathlib
 import shutil
 import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from room import codeboard_index
@@ -124,7 +126,7 @@ class WithoutParsers(unittest.TestCase):
         self.assertIn("cancelled", " ".join(cut["coverage"]["notes"]))
         whole = service.overview(CTX, {})
         seen = len(source.calls)
-        self.assertIs(service.overview(CTX, {"rev": REV}), whole)
+        self.assertEqual(service.overview(CTX, {"rev": REV}), whole)
         self.assertEqual(len(source.calls), seen)
 
     def test_a_batched_read_out_of_step_is_refused_by_name(self):
@@ -181,6 +183,64 @@ class WithoutParsers(unittest.TestCase):
         self.assertNotIn("external package", [item.get("description") for item in Shape(answer).elements.values()])
 
 
+class CacheBudget(unittest.TestCase):
+    def test_cached_bytes_are_detached_from_the_returned_answer(self):
+        source = Source({"main.py": "x"})
+        service = maps(source, parsed({}))
+        answer = service.overview(CTX, {})
+        want = json.loads(json.dumps(answer))
+        answer["coverage"]["notes"].append("caller mutation")
+        calls = len(source.calls)
+        self.assertEqual(service.overview(CTX, {}), want)
+        self.assertEqual(len(source.calls), calls)
+        self.assertTrue(all(type(value) is bytes for value in service._cache.values()))
+
+    def test_oversized_answer_is_returned_whole_but_not_retained(self):
+        source = Source({"main.py": "x"})
+        service = maps(source, parsed({}))
+        with mock.patch.object(codeboard_index, "CACHE_BYTES", 1):
+            first = service.overview(CTX, {})
+            calls = len(source.calls)
+            self.assertEqual(service.overview(CTX, {}), first)
+        self.assertGreater(len(source.calls), calls)
+        self.assertEqual(model.check("MapOverviewResult", first), [])
+        self.assertEqual((service._cache, service._cached_bytes), ({}, 0))
+
+    def test_byte_budget_evicts_the_least_recently_used_before_the_count_cap(self):
+        source = Source({"main.py": "x"})
+        service = maps(source, parsed({}))
+        revs = [{"repo": "demo", "commit": str(n) * 40} for n in (1, 2, 3)]
+        service.overview(CTX, {"rev": revs[0]})
+        one = service._cached_bytes
+        with mock.patch.object(codeboard_index, "CACHE_BYTES", one * 2):
+            service.overview(CTX, {"rev": revs[1]})
+            service.overview(CTX, {"rev": revs[0]})       # make revision 1 the most recently read
+            service.overview(CTX, {"rev": revs[2]})
+            self.assertEqual(len(service._cache), 2)
+            self.assertEqual(service._cached_bytes, sum(map(len, service._cache.values())))
+            self.assertLessEqual(service._cached_bytes, one * 2)
+            calls = len(source.calls)
+            service.overview(CTX, {"rev": revs[0]})
+            self.assertEqual(len(source.calls), calls)
+            service.overview(CTX, {"rev": revs[1]})
+            self.assertGreater(len(source.calls), calls)
+
+    def test_concurrent_same_revision_replacement_does_not_double_charge_bytes(self):
+        gate = threading.Barrier(2)
+        parse = parsed({})
+
+        def index(batch, **kwargs):
+            gate.wait(timeout=5)
+            return parse(batch)
+
+        service = maps(Source({"main.py": "x"}), index)
+        with ThreadPoolExecutor(2) as pool:
+            answers = list(pool.map(lambda _: service.overview(CTX, {}), range(2)))
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(len(service._cache), 1)
+        self.assertEqual(service._cached_bytes, len(next(iter(service._cache.values()))))
+
+
 class OnAFakedClock(unittest.TestCase):
     """The overview's clocks read self.now: the wall as it is, the thread's CPU at half and the process's at twice."""
 
@@ -227,12 +287,12 @@ class CutByTheBudget(OnAFakedClock):
         self.assertIn("files not parsed (time budget)", " | ".join(cut["coverage"]["notes"]))
         self.assertTrue(Shape(cut).relations)
         seen = len(self.source.calls)
-        self.assertIs(service.overview(CTX, {}), cut)
+        self.assertEqual(service.overview(CTX, {}), cut)
         self.assertEqual(len(self.source.calls), seen)
         self.head = {"repo": "demo", "commit": "c" * 40}     # a moved head is read anew, under its own pins
         self.assertEqual(service.overview(CTX, {})["document"]["pins"], {"head": self.head})
         self.assertGreater(len(self.source.calls), seen)
-        self.assertIs(service.overview(CTX, {"rev": REV}), cut)
+        self.assertEqual(service.overview(CTX, {"rev": REV}), cut)
 
     def test_a_cut_reading_that_was_also_cancelled_or_failed_is_read_again(self):
         cancel = threading.Event()
@@ -253,7 +313,7 @@ class CutByTheBudget(OnAFakedClock):
         service.index = parsed({"app/main.py": ["sqlite3"]})     # a later request gets through, and that one is kept
         whole = service.overview(CTX, {})
         self.assertTrue(Shape(whole).relations)
-        self.assertIs(service.overview(CTX, {}), whole)
+        self.assertEqual(service.overview(CTX, {}), whole)
 
     def test_a_reading_cut_while_listing_that_relates_nothing_is_read_again(self):
         source = Source({"app/main.py": ""})
@@ -279,7 +339,7 @@ class CutByTheBudget(OnAFakedClock):
         whole = service.overview(CTX, {})
         self.assertEqual(Shape(whole).relations, [])
         self.assertNotIn("time budget", " | ".join(whole["coverage"]["notes"]))
-        self.assertIs(service.overview(CTX, {}), whole)
+        self.assertEqual(service.overview(CTX, {}), whole)
         self.assertEqual((told[0]["outcome"], told[0]["cut"], told[0]["kept"]), ("ok", None, True))
 
     def test_a_reading_a_size_cap_cut_is_kept_though_it_relates_nothing(self):
@@ -288,7 +348,7 @@ class CutByTheBudget(OnAFakedClock):
             cut = service.overview(CTX, {})
             self.assertEqual(Shape(cut).relations, [])
             self.assertIn("files not parsed (size budget)", " | ".join(cut["coverage"]["notes"]))
-            self.assertIs(service.overview(CTX, {}), cut)
+            self.assertEqual(service.overview(CTX, {}), cut)
 
 
 class Receipt(OnAFakedClock):
@@ -336,7 +396,7 @@ class Receipt(OnAFakedClock):
     def test_a_read_reports_its_phases_once_and_the_kept_repeat_reports_a_hit(self):
         service = self.service()
         answer = service.overview(CTX, {})
-        self.assertIs(service.overview(CTX, {}), answer)
+        self.assertEqual(service.overview(CTX, {}), answer)
         self.assertEqual(maps(self.source, parsed({"app/main.py": ["sqlite3"]})).overview(CTX, {}), answer)   # unreported
         thread = threading.current_thread()
         who = {"thread_name": thread.name, "thread_native_id": thread.native_id,

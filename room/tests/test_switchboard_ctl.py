@@ -5,6 +5,7 @@ script and the health read are injected, so nothing here touches the real Stewar
 """
 import json
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -293,6 +294,16 @@ class Health(unittest.TestCase):
             with self.subTest(kw=kw), self.assertRaises(ctl.SwitchboardError):
                 self.read(**kw)
 
+    def test_only_a_timeout_is_the_typed_health_timeout(self):
+        """P56-2 F3: room.install tells 'did not answer in time' (maybe the product still starting) from a stranger by TYPE, never by text."""
+        for kw in ({"error": urllib.error.URLError(TimeoutError())}, {"error": TimeoutError("timed out")}):
+            with self.subTest(kw=kw), self.assertRaises(ctl.HealthTimeout):
+                self.read(**kw)
+        for kw in ({"error": OSError("reset")}, {"error": urllib.error.URLError(ConnectionResetError())}, {"body": b'{"service": "other"}'}, {"body": b"<html>"}):
+            with self.subTest(kw=kw), self.assertRaises(ctl.SwitchboardError) as caught:
+                self.read(**kw)
+            self.assertNotIsInstance(caught.exception, ctl.HealthTimeout)
+
 
 class Move(unittest.TestCase):
     def go(self, runner, healths):
@@ -380,11 +391,29 @@ class TextPins(unittest.TestCase):
         """The probes cost seconds each (measured ~4.4 s per SwitchboardState), so a counted loop ran minutes past its '15 seconds' (room:637974)."""
         text = (self.ROOM / ctl.SCRIPT).read_text(encoding="utf-8")
         self.assertEqual(text.count("[Diagnostics.Stopwatch]::StartNew()"), 4)
-        for line in ("$clock.Elapsed.TotalSeconds -lt 30", "while ((Task).State -eq 'Running' -and $clock.Elapsed.TotalSeconds -lt 10)",
+        for line in ("$clock.Elapsed.TotalSeconds -lt $startWaitSeconds", "while ((Task).State -eq 'Running' -and $clock.Elapsed.TotalSeconds -lt 10)",
                      "while (@(Listener).Count -gt 0 -and $clock.Elapsed.TotalSeconds -lt 10)",
                      "while (-not (RestartRunning) -and $clock.Elapsed.TotalSeconds -lt 5)"):
             self.assertIn(line, text)
         self.assertNotIn("$i++", text)
+
+    def test_the_script_run_bound_outlasts_the_start_wait_so_a_slow_boot_is_not_killed_mid_wait(self):
+        """P23-277: the host answered at +70.9 s, and the old 90 s bound on the whole run left no room for a 120 s wait."""
+        text = (self.ROOM / ctl.SCRIPT).read_text(encoding="utf-8")
+        wait = int(re.search(r"\$startWaitSeconds = (\d+)", text).group(1))
+        self.assertGreaterEqual(wait, 71)
+        self.assertGreaterEqual(ctl.TIMEOUT_S, wait + 10 + 30)       # the task-idle wait, then the start wait, then slack
+
+    def test_a_killed_start_script_is_named_and_a_start_says_the_host_may_still_be_starting(self):
+        def hang(*args, **kw):
+            raise subprocess.TimeoutExpired(args[0], kw["timeout"])
+        with mock.patch("subprocess.run", side_effect=hang):
+            with self.assertRaisesRegex(ctl.SwitchboardError, f"start: the task script was killed after {ctl.TIMEOUT_S} s; the host may still be starting"):
+                ctl._run("s.ps1", "start", "root")
+            with self.assertRaises(ctl.SwitchboardError) as stopped:
+                ctl._run("s.ps1", "stop", "root")
+        self.assertIn("killed after", str(stopped.exception))
+        self.assertNotIn("may still be starting", str(stopped.exception))
 
     def test_the_restart_helper_is_its_own_task_outside_the_steward_tasks_tree_and_start_re_enables_before_it_starts(self):
         """G54 C1: a helper restoring after a failed stop relies on `start` enabling the task, which stop left Disabled."""
@@ -416,7 +445,8 @@ $wanted = 'IsTimeout', 'IsConnectionRefused', 'SwitchboardState', 'StartSelected
 function RestartTask { $null }          # SwitchboardState reads the helper's form too; no helper here
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     $text = $f.Extent.Text
-    if ($f.Name -eq 'StartSelected') { $text = $text.Replace('-lt 30', '-lt 1') }    # the bound is pinned as text; the run only needs it short
+    if ($f.Name -eq 'StartSelected') { $text = $text.Replace('$startWaitSeconds = 120', '$startWaitSeconds = 1') }    # the bound is pinned as text; the run only needs it short
+    if ($f.Name -eq 'StartSelected' -and $text -notmatch '\$startWaitSeconds = 1\s') { throw 'the driver did not shorten the start wait' }
     . ([scriptblock]::Create($text))
 }
 $Port = 8780; $taskName = 'TSaRSwitchboard'
@@ -518,7 +548,7 @@ class StartPending(unittest.TestCase):
 
     def test_nested_refusal_then_up_passes_and_perpetual_refusal_reaches_the_deadline(self):
         self.assertEqual(self.got["start_refused_then_up"], {"thrown": None, "rest": 3})
-        self.assertRegex(self.got["start_always_refused"]["thrown"], "did not answer on port 8780 within 30 seconds")
+        self.assertRegex(self.got["start_always_refused"]["thrown"], "did not answer on port 8780 within 1 seconds; the host may still be starting")
 
     def test_start_does_not_wait_out_wrong_service_reset_or_generic_connect_failure(self):
         for name, reason in (("start_wrong_service", "reports service 'something-else'"),
@@ -528,7 +558,7 @@ class StartPending(unittest.TestCase):
                 self.assertEqual(self.got[name]["rest"], 1)
 
     def test_a_matching_listener_that_never_answers_fails_at_the_bound(self):
-        self.assertRegex(self.got["start_never_answers"]["thrown"], "did not answer on port 8780 within 30 seconds")
+        self.assertRegex(self.got["start_never_answers"]["thrown"], "did not answer on port 8780 within 1 seconds; the host may still be starting")
 
     def test_a_foreign_command_line_fails_at_once_and_is_never_asked_for_health(self):
         self.assertEqual(self.got["foreign_cmdline"]["rest"], 0)

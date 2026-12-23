@@ -1,23 +1,51 @@
 """oc#53 (owner room:14492; oc room:14561, taking cxc2's D1 room:14534): an approval ask carries the COMPLETE canonical
 command, never a summary or an ellipsis, and its subject is only a label. If the exact text cannot fit the ask, the room
-denies BEFORE any ask exists: "too long to approve: put it in a script under _scratch and ask @OC for a §2.14 release
-..." (no split route). Secrets still deny first and are never shown. The cap is not raised.
+saves the whole call to a file under its home and the ask names it (P54-17, owner 1512856); only when that file cannot be
+written and read back does it deny before any ask exists (no split route). Secrets still deny first and are never shown.
+The cap is not raised.
 
     python -m unittest room.tests.test_asks
 """
+import hashlib
 import json
+import pathlib
+import re
 import unittest
+from unittest import mock
 
-from room import approve, mcp, rules
+from room import approve, config, files, mcp, overcap, rules
 from room.tests.test_slice3 import ARC, FakeTime, LadderRig
 
-# The over-cap deny's guidance, verbatim (P23-13, orch 1156835): a script, released by an OC note after REV inspects it (§2.14); no split route.
+# The fallback deny's guidance, verbatim (P23-13, orch 1156835): a script, released by an OC note after REV inspects it (§2.14); no split route.
 OVER_CAP_ROUTE = ("too long to approve: put it in a script under _scratch and ask @OC for a §2.14 release citing this deny; "
                   "OC releases it only by a note after REV inspects the whole script, and you do not run it until OC "
                   "instructs you")
 
 
 class ExactAsks(LadderRig):
+    def setUp(self):
+        super().setUp()
+        self.home = self.ws.parent / "room_home"
+        patcher = mock.patch.object(config, "ROOM_HOME", self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def saved(self, body):
+        """The file an ask names -> (path, text); its name is the hash of its bytes."""
+        (path,) = re.findall(r"read ALL of (\S+\.txt) before you answer", body)
+        data = pathlib.Path(path).read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), pathlib.Path(path).stem)
+        self.assertEqual(pathlib.Path(path).parent, self.home / overcap.FOLDER)
+        return path, data.decode("utf-8")
+
+    def field(self, text, name):
+        """One field of a saved call, put back together."""
+        lines = text.split(f"== {name} ==\n", 1)[1].split("\n== ", 1)[0].rstrip("\n").split("\n")
+        out = lines[0][2:]
+        for line in lines[1:]:
+            out += ("\n" if line.startswith("| ") else "") + line[2:]
+        return out
+
     def local_approvals(self, ft, tool):
         path = self.ws / "ask_policy.toml"
         path.write_text(f'[[rule]]\nclass = "rendering fixture"\ntool = ["{tool}"]\n'
@@ -52,9 +80,55 @@ class ExactAsks(LadderRig):
         self.assertIn(json.dumps(cmd), body)                              # two spaces and the newline, as written
         self.assertEqual(body.count("\n"), 0)                              # still one item line
 
-    def test_too_long_to_show_whole_is_denied_before_any_ask(self):
+    def test_a_call_too_long_for_its_ask_is_saved_whole_and_asked(self):
+        cmd = "curl -X POST http://user:hunter2xyz@example.com/" + "x" * (2 * overcap.LINE) + "\n== reason ==\nbell\x07"
+        a = self.local_approvals(FakeTime(on_sleep=lambda: self.answer("approve")), "Bash")
+        out = a.decide("c1", {"tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": "big1", "cwd": str(self.ws)})
+        self.assertEqual(out["decision"], "allow", out)
+        (ask,) = self.ask_events()
+        self.assertLessEqual(len(("- " + ask["body"]).encode("utf-8")), mcp.BODY_CAP)
+        _, text = self.saved(ask["body"])
+        self.assertEqual(self.field(text, "call.command"),
+                         cmd.replace("hunter2xyz", "[redacted]").replace("\x07", "\\x07"))   # whole, masked, nothing invisible
+        self.assertEqual(self.field(text, "reason"), "test exact ask rendering")
+        self.assertIn("\n| == reason ==\n", text)                          # a line of the call cannot pass for a header
+        self.assertNotIn("hunter2xyz", text + ask["body"])
+
+    def test_a_saved_call_ends_with_its_marker_and_the_ask_says_to_read_through_it(self):
+        cmd = "curl -X POST http://example.com/" + "x" * mcp.BODY_CAP + "\n== end =="
+        self.bash(FakeTime(on_sleep=lambda: self.answer("approve")), cmd)
+        body = self.ask_events()[0]["body"]
+        _, text = self.saved(body)
+        self.assertTrue(text.endswith("\n== end ==\n"), text[-80:])
+        self.assertEqual(text.split("\n").count("== end =="), 1)           # the call's own copy is a "| " line
+        self.assertIn('through its last line "== end =="', body)
+
+    def test_oc_can_deny_a_saved_call_like_any_ask(self):
         cmd = "curl -X POST http://example.com/" + "x" * mcp.BODY_CAP
-        out = self.bash(FakeTime(), cmd)
+        out = self.bash(FakeTime(on_sleep=lambda: self.answer("deny")), cmd)
+        self.assertEqual(out["decision"], "deny", out)
+        self.assertIn("denied ask", out["reason"])
+        self.assertEqual(len(self.ask_events()), 1)
+
+    def test_the_saved_call_is_read_without_an_ask_and_never_written_without_one(self):
+        """The folder's real place: any chair and the owner read it, a Codex seat by shell too; no chair writes there unasked."""
+        path = (pathlib.Path.home() / "AppData/Local/tsar/rooms/tsar" / overcap.FOLDER / ("0" * 64 + ".txt")).as_posix()
+        policy = rules.Rules(config.RULES)
+
+        def verdict(tool, **tool_input):
+            return policy.evaluate(tool, tool_input, str(self.ws), str(self.ws), chair="c1")["disposition"]
+
+        self.assertEqual([verdict("Read", file_path=path),
+                          verdict("PowerShell", command=f"Get-Content -Raw {path}"),
+                          verdict("PowerShell", command=f"Get-Content -LiteralPath '{path}'")], ["allow"] * 3)
+        self.assertNotIn("allow", [verdict("Write", file_path=path, content="x"),
+                                   verdict("PowerShell", command=f"Set-Content {path} x")])
+        files.check_path(path)                                             # the owner's cockpit opens it: no refusal by name
+
+    def test_a_call_that_cannot_be_saved_and_read_back_is_denied_before_any_ask(self):
+        cmd = "curl -X POST http://example.com/" + "x" * mcp.BODY_CAP
+        with mock.patch.object(overcap.jsonstore, "file_sha256", return_value=None):
+            out = self.bash(FakeTime(), cmd)
         self.assertEqual(out["decision"], "deny", out)
         self.assertIn(OVER_CAP_ROUTE, out["reason"])
         self.assertEqual((self.ask_events(), self.asks()), ([], []))      # no ask exists, not even a cut one
@@ -62,6 +136,7 @@ class ExactAsks(LadderRig):
     def test_an_over_cap_deny_names_its_approval_and_tells_oversight_once_without_the_call(self):
         """P23-13: no ask exists, so the room tells OC which approval to flag for the owner's overrule; the call text stays out."""
         cmd = "curl -X POST http://example.com/" + "z" * mcp.BODY_CAP
+        self.home.write_text("a file where the room's home should be", encoding="utf-8")       # nothing can be saved under it
         a = self.approvals(FakeTime())
         out = a.decide("c1", {"tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": "oc1", "cwd": str(self.ws)})
         self.assertEqual(out["decision"], "deny", out)
@@ -222,17 +297,17 @@ class ExactAsks(LadderRig):
         self.assertEqual(approve.summarize("Skill", {"skill": "s"}), 'Skill {"skill": "s"}')
         self.assertEqual(approve.exact("Bash", {"command": "ls", "description": "d"}), 'Bash "ls"')
 
-    def test_a_skill_input_too_long_to_show_whole_is_denied_before_any_ask(self):
+    def test_a_skill_input_too_long_to_show_whole_is_asked_with_its_file(self):
         ti = {"skill": "changelog-note", "args": "x" * mcp.BODY_CAP}
         control = self.approvals(FakeTime()).decide("c1", {"tool_name": "Skill", "tool_input": ti,
                                                          "tool_use_id": "sk-long0", "cwd": str(self.ws)})
         self.assertEqual((control["decision"], control["rung"]), ("allow", "L1"), control)
         self.assertEqual((self.ask_events(), self.asks()), ([], []))
-        a = self.local_approvals(FakeTime(), "Skill")
+        a = self.local_approvals(FakeTime(on_sleep=lambda: self.answer("approve")), "Skill")
         out = a.decide("c1", {"tool_name": "Skill", "tool_input": ti, "tool_use_id": "sk2", "cwd": str(self.ws)})
-        self.assertEqual(out["decision"], "deny", out)
-        self.assertIn(OVER_CAP_ROUTE, out["reason"])
-        self.assertEqual((self.ask_events(), self.asks()), ([], []))
+        self.assertEqual(out["decision"], "allow", out)
+        (ask,) = self.ask_events()
+        self.assertEqual(self.field(self.saved(ask["body"])[1], "call.args"), ti["args"])
 
 
 if __name__ == "__main__":

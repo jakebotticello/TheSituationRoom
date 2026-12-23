@@ -470,12 +470,13 @@ def boot_docs(entries):
 
 
 def manifest(project, chair, generation, sources=None, folder=None, context=None, workspace=None, vendor=None,
-             roles=None, identity=None, sop=None):
+             roles=None, identity=None, sop=None, tools=None):
     """Write the occupant's manifest. `context`: its boot slice of the room's projection (ledger.boot_slice, oc#96), written
     beside it as `<chair>_g<N>_context.md` and listed as the last READ entry after the canon; None when a chair has none.
     `identity` and `sop` (orch#220): the ignition's standing text and the Room SOP card's original bytes, written beside it as
     `<chair>_g<N>_identity.md` and `<chair>_g<N>_sop.md` and listed as the first READ entries (identity, then card), so a
-    typed ignition stays one short line (a raw typed burst loses every full 1024-char chunk of itself); None when absent."""
+    typed ignition stays one short line (a raw typed burst loses every full 1024-char chunk of itself); None when absent.
+    `tools` (P57-2): the chair's manual list, manual.boot_text, written as `<chair>_g<N>_tools.md` and listed after the card."""
     src = sources if sources is not None else config.CANON_SOURCES.get(project)
     pinned = universal_info(src) if src else None             # ONE snapshot for the entries and the note below
     entries = entries_of(project, sources, workspace, vendor, roles, universal=pinned)
@@ -488,7 +489,7 @@ def manifest(project, chair, generation, sources=None, folder=None, context=None
         write_atomic(rpath, rdata)
         entries[i] = {"role": "READ", "path": rpath, "sha256": sha256_bytes(rdata), "size": len(rdata)}
     first_read = next((i for i, e in enumerate(entries) if e["role"] == "READ"), len(entries))
-    for name, text in reversed((("identity", identity), ("sop", sop))):
+    for name, text in reversed((("identity", identity), ("sop", sop), ("tools", tools))):
         if text is None:
             continue
         spath, sdata = shown(os.path.join(folder, f"{chair}_g{generation}_{name}.md")), text.encode("utf-8")

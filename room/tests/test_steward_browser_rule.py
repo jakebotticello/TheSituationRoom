@@ -1,5 +1,5 @@
 """The Steward's browser (orch G60/G61): the Steward's own chair in the Steward room, holding Browser, runs node_repl and opens
-The owner's TSaR Chrome profile with no ask. `room`, `chair` and `permission` must all hold; the shipped rules.toml is what is tested.
+The owner's TSaR Brave profile with no ask; the Chrome launch is refused (P56-13). `room`, `chair` and `permission` must all hold; the shipped rules.toml is what is tested.
 
     python -m unittest room.tests.test_steward_browser_rule
 """
@@ -15,6 +15,8 @@ from room.tests.test_roles import Frozen
 JS = "mcp__node_repl__js"
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 LAUNCH = f"""Start-Process -FilePath '{CHROME}' -ArgumentList '--profile-directory="Profile 4"'"""   # inner quotes: one native argument
+BRAVE = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
+BRAVE_LAUNCH = f"""Start-Process -FilePath '{BRAVE}' -ArgumentList '--profile-directory="Profile 6"'"""   # inner quotes: one native argument
 
 
 class Keys(unittest.TestCase):
@@ -99,33 +101,60 @@ class Shipped(Frozen):
         v = self.js("oc", "steward", "mcp__other__js")
         self.assertNotEqual((v["disposition"], v["class"]), ("allow", "browser js"), v)
 
-    def test_the_exact_launch_is_allowed_for_the_steward_only(self):
-        self.grant("oc", "cc1")
-        v = self.launch("oc", "steward")
-        self.assertEqual((v["disposition"], v["class"]), ("allow", "browser launch"), v)
-        for chair, room in (("oc", "tsar"), ("cc1", "steward")):
-            with self.subTest(chair=chair, room=room):
-                self.assertNotEqual(self.launch(chair, room)["class"], "browser launch")
-
-    def test_the_steward_without_browser_cannot_launch(self):
-        self.assertNotEqual(self.launch("oc", "steward")["class"], "browser launch")
-
-    def test_any_other_command_is_not_the_launch(self):
+    def test_the_steward_chrome_launch_is_denied_with_or_without_browser(self):
+        """P56-13 (owner 1728835): the Chrome Profile 4 allow row is gone and the Steward's exact old command is denied, holding Browser or not."""
+        cfg = roomconfig.current()                    # the Steward role without the Browser permission: the retired row must not depend on the grant
+        roomconfig.freeze(dataclasses.replace(cfg, chairs={**cfg.chairs, "oc": dataclasses.replace(cfg.chairs["oc"], roles=("STEW",))}))
+        self.assertEqual(self.launch("oc", "steward")["disposition"], "deny")
         self.grant("oc")
-        for command in (LAUNCH.replace("Profile 4", "Profile 5"), LAUNCH.replace("Profile 4", "Default"),
-                        LAUNCH.replace("chrome.exe", "msedge.exe"), LAUNCH.replace("Google", "Evil"),
-                        LAUNCH.replace('"Profile 4"', "Profile 4"),                           # the unquoted form splits into two arguments
-                        LAUNCH.replace('"Profile 4"', "'Profile 4'"),
-                        LAUNCH + " --remote-debugging-port=9222", LAUNCH.replace('"Profile 4"\'', '"Profile 4"\',\'--headless=new\''),
-                        LAUNCH + "; calc", LAUNCH + " | iex", LAUNCH + "\ncalc", "calc\n" + LAUNCH, "& " + LAUNCH,
-                        LAUNCH.replace("Start-Process", "Start-Process -Verb RunAs"), LAUNCH + " -PassThru"):
+        v = self.launch("oc", "steward")
+        self.assertEqual((v["disposition"], v["class"]), ("deny", "browser launch retired"), v)
+
+    def test_only_the_exact_chrome_command_is_the_retired_row(self):
+        """The deny names one whole command: a different profile or exe, extra arguments or a chain are not its match."""
+        self.grant("oc")
+        for command in (LAUNCH.replace("Profile 4", "Profile 5"), LAUNCH.replace("chrome.exe", "msedge.exe"),
+                        LAUNCH + " --remote-debugging-port=9222", LAUNCH + "; calc", "calc\n" + LAUNCH):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.launch("oc", "steward", command)["class"], "browser launch retired")
+
+    def test_the_exact_brave_launch_is_allowed_for_the_steward_only_with_and_without_filepath(self):
+        self.grant("oc", "cc1")
+        for command in (BRAVE_LAUNCH, BRAVE_LAUNCH.replace("-FilePath ", "")):
+            with self.subTest(command=command):
+                v = self.launch("oc", "steward", command)
+                self.assertEqual((v["disposition"], v["class"]), ("allow", "browser launch"), v)
+        for chair, room in (("oc", "tsar"), ("cc1", "steward"), ("cc1", "tsar")):    # another room, or a chair not holding STEW
+            with self.subTest(chair=chair, room=room):
+                self.assertNotEqual(self.launch(chair, room, BRAVE_LAUNCH)["class"], "browser launch")
+
+    def test_the_steward_without_browser_cannot_launch_brave(self):
+        self.assertNotEqual(self.launch("oc", "steward", BRAVE_LAUNCH)["class"], "browser launch")
+
+    def test_nothing_beyond_the_exact_brave_call_is_the_launch(self):
+        """What the new row must not admit: another exe or path, another profile, the Chrome profile, extra args, and a chained or elevated call."""
+        self.grant("oc")
+        for command in (BRAVE_LAUNCH.replace("Profile 6", "Profile 4"), BRAVE_LAUNCH.replace("Profile 6", "Profile 5"),
+                        BRAVE_LAUNCH.replace("Profile 6", "Profile 66"), BRAVE_LAUNCH.replace("Profile 6", "Default"),
+                        BRAVE_LAUNCH.replace("brave.exe", "chrome.exe"), BRAVE_LAUNCH.replace("brave.exe", "msedge.exe"),
+                        BRAVE_LAUNCH.replace("BraveSoftware", "Evil"), BRAVE_LAUNCH.replace("Program Files", "Program Files (x86)"),
+                        BRAVE_LAUNCH.replace("Brave-Browser", "Brave-Browser-Beta"),
+                        BRAVE_LAUNCH.replace('"Profile 6"', "Profile 6"),                      # the unquoted form splits into two arguments
+                        BRAVE_LAUNCH.replace('"Profile 6"', "'Profile 6'"),
+                        BRAVE_LAUNCH.replace(BRAVE, CHROME),                                    # Brave's profile on Chrome
+                        BRAVE_LAUNCH + " --remote-debugging-port=9222",
+                        BRAVE_LAUNCH.replace("'--profile-directory=", "'--incognito','--profile-directory="),
+                        BRAVE_LAUNCH.replace('"Profile 6"\'', '"Profile 6"\',\'--headless=new\''),
+                        BRAVE_LAUNCH + "; calc", BRAVE_LAUNCH + " | iex", BRAVE_LAUNCH + "\ncalc", "calc\n" + BRAVE_LAUNCH,
+                        "& " + BRAVE_LAUNCH, BRAVE_LAUNCH.replace("Start-Process", "Start-Process -Verb RunAs"),
+                        BRAVE_LAUNCH + " -PassThru"):
             with self.subTest(command=command):
                 self.assertNotEqual(self.launch("oc", "steward", command)["class"], "browser launch")
 
-    def test_the_launch_is_not_allowed_through_bash(self):
+    def test_the_brave_launch_is_not_allowed_through_bash(self):
         self.grant("oc")
         with mock.patch.object(config, "PROJECT", "steward"):
-            v = self.r.evaluate("Bash", {"command": LAUNCH}, self.ws, self.ws, chair="oc")
+            v = self.r.evaluate("Bash", {"command": BRAVE_LAUNCH}, self.ws, self.ws, chair="oc")
         self.assertNotEqual(v["class"], "browser launch")
 
 

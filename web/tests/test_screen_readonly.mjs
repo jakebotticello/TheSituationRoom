@@ -5,7 +5,7 @@
 // exactly {chair, kind:"say", body} to /api/say; the draft clears only on an echo with seq and kind "say" and is kept on a failure or
 // a bare 200; a rebind hides and clears the box and a late answer from the old seat touches neither it nor the new draft. A fake stream (room.stream) feeds the real panels/screen.js.
 // Run against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1   (in the repo or worktree root)
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_screen_readonly.mjs http://127.0.0.1:8799/web/index.html?fixtures=1 <cdp port>
 import {CDP_PORT} from "./cdp_port.mjs";
 const base = process.argv[2] || "http://127.0.0.1:8799/web/index.html?fixtures=1", port = process.argv[3] || CDP_PORT;

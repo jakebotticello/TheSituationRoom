@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from room import config, resolve, roles, rules
+from room import config, resolve, roles, rules, worktrees
 from room.tests.test_roles import Frozen
 
 WS = r"C:\projects\sample\tsar\_scratch\wt\ws"
@@ -185,7 +185,6 @@ ROWS += [cmd(c, label) for label, c in (
     ("status: chained", f"{ST} status --short -- {RULES_TOML} | cat"),
     ("log: no --no-show-signature", f"{NP} log --oneline -- {RULES_TOML}"),
     ("log: --show-signature", f"{NP} log --oneline --show-signature -- {RULES_TOML}"),
-    ("log: the options out of order", f"{NP} log --no-show-signature --oneline -- {RULES_TOML}"),
     ("log: -p", f"{NP} {SIG} -p -- {RULES_TOML}"),
     ("log: -S", f"{NP} {SIG} -Sx -- {RULES_TOML}"),
     ("log: --follow", f"{NP} {SIG} --follow -- {RULES_TOML}"),
@@ -221,6 +220,12 @@ ROWS += [
     cmd(f"{NP} log --format=%h%x20%ad%x20%s --no-show-signature -5 -- {RULES_TOML}", "log, listed placeholders", want="allow"),
     cmd(f"{NP} -C {REPO} log --pretty=format:%h%x20%s --no-show-signature {A} -- {RULES_TOML}", "log, -C, --pretty=format:", want="allow"),
     cmd(f"{NP} -C {REPO} log --format=%h%x20%s --no-show-signature -- {RULES_TOML}", "log, the OC chair", chair="oc1", want="allow"),
+    # P23-465: the log options in any order (it was refused out of order), a quoted format, a named --date, and a log piped on.
+    cmd(f"{NP} log --no-show-signature --oneline -- {RULES_TOML}", "log, the options out of order", want="allow"),
+    cmd(f"{SHOW} --format='%h' {A} -- {RULES_TOML}", "show, a quoted format", want="allow"),
+    cmd(f'{NP} -C {REPO} log -5 --date=iso --no-show-signature --format="%h %ad %s" -- {RULES_TOML}', "log, a quoted format and --date", want="allow"),
+    cmd(f'{NP} -C {REPO} log --no-show-signature --format="%h %s" -5 -- {RULES_TOML} | cut -c1-140', "log, piped into cut", want="allow"),
+    cmd(f'{NP} -C {REPO} log --no-show-signature --oneline -- {RULES_TOML} | head', "log, piped into a bare head", chair="oc1", want="allow"),
     cmd(f"{PATCH} {A} {B} -- {RULES_TOML}", "patch diff, two revs", want="allow"),
     cmd(f"{PATCH} {A} {B} -- {RULES_TOML} {HOME_CONFIG}", "patch diff, two operands", want="allow"),
     cmd(f"{NP} ls-files -- {RULES_TOML}", "ls-files", want="allow"),
@@ -237,7 +242,7 @@ ROWS += [cmd(c, label) for label, c in (
     ("show: --pretty", f"{SHOW} --pretty=oneline {A} -- {RULES_TOML}"),
     ("show: --pretty=format: with a %G", f"{SHOW} --pretty=format:%G? {A} -- {RULES_TOML}"),
     ("show: a %x byte", f"{SHOW} --format=%x00 {A} -- {RULES_TOML}"),
-    ("show: a quote in a format", f"{SHOW} --format='%h' {A} -- {RULES_TOML}"),
+    ("show: a quote inside a quoted format", f"""{SHOW} --format='%h "q"' {A} -- {RULES_TOML}"""),
     ("log: a %G format", f"{NP} log --format=%G? --no-show-signature -- {RULES_TOML}"),
     ("log: a %w format", f"{NP} log --format=%h%w(1,2) --no-show-signature -- {RULES_TOML}"),
     ("log: a listed format without --no-show-signature", f"{NP} log --format=%h%x20%s -- {RULES_TOML}"),
@@ -319,6 +324,7 @@ ROWS += [cmd(c, label) for label, c in (
     ("grep rev: a secret operand", f'{GREP} "a|b" {A} -- {CONFIG_PY} {SECRET}'),
 )]
 MAIN["grep rev: a secret operand"] = "deny secret"
+MAIN["show: a quote inside a quoted format"] = "escalate unjudged"        # P23-465: the nested quote leaves the word unparsed, so it asks @OC
 MAIN["grep rev: a malformed quote"] = "escalate unjudged"   # the open quote swallows the operand: nothing lifted, nothing named; P37-18: the call is unparsed, so it asks @OC
 
 
@@ -352,8 +358,8 @@ ROWS += [cmd(c, label) for label, c in (
     ("pipeline: a config word beside a lifted one", f"wc -l {CONFIG_PY} && cat {HOME_CONFIG}"),
     ("pipeline: a secret operand", f"wc -l {SECRET}"),
 )]
-MAIN.update({"pipeline: a substitution": "allow default", "pipeline: a big head": "allow default",
-             "pipeline: a blob with ..": "allow default", "pipeline: a blob with no -C": "allow default",
+MAIN.update({"pipeline: a substitution": "allow default", "pipeline: a big head": "escalate git read effects",
+             "pipeline: a blob with ..": "escalate git read effects", "pipeline: a blob with no -C": "escalate git read effects",
              "pipeline: a secret operand": "deny secret"})
 
 
@@ -871,7 +877,8 @@ class QueryAdditions(QueryFixture):
         for held in (("ENG",), ("VAL",), ("OC",), ("REV",), ()):
             self.held = held
             for tail in ("-S COMMIT_REFUSED -- room/rules.py", "-3 -S COMMIT_REFUSED HEAD -- room/rules.py",
-                         "-999 -S x origin/main -- room/rules.py"):
+                         "-999 -S x origin/main -- room/rules.py", "-SCOMMIT_REFUSED -- room/rules.py",
+                         "-S 'COMMIT_REFUSED' -- room/rules.py", '-S"COMMIT_REFUSED" HEAD -- room/rules.py'):
                 for tool in ("PowerShell", "Bash"):
                     command = self.pickaxe + " " + tail
                     with self.subTest(roles=held, command=command, tool=tool):
@@ -895,8 +902,8 @@ class QueryAdditions(QueryFixture):
                      (("--no-show-signature", "--show-signature"), ("--no-textconv", "--textconv"),
                       ("--no-ext-diff", "--ext-diff"))]
         controls += [pickaxe.replace("-S COMMIT_REFUSED", value) for value in
-                     ("-SCOMMIT_REFUSED", "-S 'COMMIT_REFUSED'", "-S room/rules.py", "-S $(whoami)", "-S -x")]
-        controls += [pickaxe.replace("-3", "-1000"), pickaxe.replace("--no-textconv --no-ext-diff", "--no-ext-diff --no-textconv"),
+                     ("-S room/rules.py", "-S $(whoami)", "-S -x", "-S 'a b'", "-S \"x'")]
+        controls += [pickaxe.replace("-3", "-1000"), pickaxe.replace(" -3", " -3 -4"),
                      pickaxe.replace(" HEAD --", " --output=x.txt HEAD --"),
                      pickaxe.replace("git --no-pager", "git --no-pager -c core.pager=x"),
                      pickaxe.replace("git --no-pager", "C:/elsewhere/git.exe --no-pager")]
@@ -948,6 +955,318 @@ class QueryAdditions(QueryFixture):
         self.assertEqual((got["disposition"], got["class"]), ("escalate", "config surface"), got)
         command = self.prefix + "/.git rev-parse --git-path room/rules.py"
         self.assertEqual(self.ev(command)["class"], "config surface")
+
+
+class OrderFreeLogAndPipedSources(QueryFixture):
+    """P23-465 (orch#465): the three reads OC approved by hand within 20 minutes (room:1445878, 1445938, 1445941) over room/rules.py now
+    pass: `log` options in any order, a quoted format, a named --date, -S in both spellings, and a log, diff or show with its own -C as
+    the one git source of a pipe into the stdin-only stages. Everything near them keeps its verdict; every row goes through the final
+    Rules.evaluate in both shells."""
+
+    HEAD_RULES = " -- room/rules.py"
+
+    def positives(self):
+        p = self.prefix
+        return {
+            "the order-free log": p + " log -5 --date=short --no-show-signature --oneline HEAD" + self.HEAD_RULES,
+            "ask 1445867, quoted": p + ' log --no-show-signature --format="%h %ad %s" --date=iso -5' + self.HEAD_RULES + " | cut -c1-140",
+            "a pretty format": p + ' log --no-show-signature --pretty="format:%h %s"' + self.HEAD_RULES,
+            "ask 1445890, with the switches": (p + ' log --no-show-signature --format=%h --no-textconv --no-ext-diff -S"_wt_root"'
+                                                + self.HEAD_RULES),
+            "-S glued": p + " log --oneline --no-ext-diff --no-show-signature --no-textconv -S_wt_root" + self.HEAD_RULES,
+            "ask 1445932": (p + r' diff --no-textconv --no-ext-diff -U0 HEAD^ HEAD' + self.HEAD_RULES
+                            + r' | grep -nE "_config_path|_wt_root|\\.claude" | head'),
+            "a show into head": (p + ' show --no-show-signature --no-textconv --no-ext-diff --format="%h %s" HEAD' + self.HEAD_RULES
+                                 + " | head -20"),
+            "three stages": p + " log --no-show-signature --oneline" + self.HEAD_RULES + ' | grep -c "x" | wc -l',
+            "a bare head": p + " log --no-show-signature --oneline" + self.HEAD_RULES + " | head",
+        }
+
+    def test_the_asked_reads_and_their_neighbours_are_free_in_both_shells_and_every_role(self):
+        for held in (("ENG",), ("VAL",), ("QCA",), ("DESK",), ("OC",)):
+            self.held = held
+            for tool in ("Bash", "PowerShell"):
+                for label, command in self.positives().items():
+                    with self.subTest(held=held, tool=tool, form=label):
+                        self.assertIsNotNone(rules._git_read_operands(command))
+                        got = self.ev(command, tool)
+                        self.assertEqual((got["disposition"], got["class"]), ("allow", "default"), got)
+
+    def controls(self):
+        p, log = self.prefix, self.prefix + " log --no-show-signature --format=\"%h %s\" -3" + self.HEAD_RULES
+        diff = p + " diff --no-textconv --no-ext-diff -U0 HEAD^ HEAD" + self.HEAD_RULES
+        found = [log.replace(" log ", f" log {option} ", 1) for option in (
+            "--textconv", "--ext-diff", "--output=x.txt", "--output x.txt", "-o x.txt", "-G x", "--grep=x", "-L1,2:room/rules.py",
+            "--date=format:%Y", "--date=custom", "--date=%h", "--date", "--date=iso --date=short", "--oneline", "--no-show-signature",
+            "-p", "--follow", "--all", "--exec-path=x", "--pretty=oneline", "--show-signature", "-S x", "-S x --no-textconv",
+            "-S x --no-ext-diff", "-S 'a b'", "-S $(whoami)", "-4")]
+        found += [log.replace('--format="%h %s"', value) for value in (
+            '--format="%h `whoami`"', '--format="%h $x"', "--format='%h \"q\"'", '--format="%h%w(1,2)"', "--format=%GG", "--format=",
+            "--pretty=myalias", '--format="%h %s', '--format="%h" "%s"')]
+        found += self.tab_formats()
+        found += [log.replace(" -3" + self.HEAD_RULES, tail) for tail in (
+            " abc1234..def5678 -- room/rules.py", " abc1234:room/rules.py -- room/rules.py", " abc1234 def5678 -- room/rules.py",
+            " -1234 -- room/rules.py", " -3 -- :(top)room/rules.py", " -3 -- room/*.py", " -3 -- room/rules.py -x", " -3 room/rules.py")]
+        found += [log.replace(p, head) for head in (
+            "git --no-pager -C C:/elsewhere", f"git --no-pager -C {self.repo.as_posix()}/..", f"{p} -C C:/elsewhere",
+            f"{p} -c core.pager=x", "git --no-pager -c core.pager=x", "git -C " + self.repo.as_posix() + " --exec-path=x",
+            "C:/evil/git.exe --no-pager -C " + self.repo.as_posix())]
+        found += [diff.replace(" --no-textconv", "", 1), diff.replace(" --no-ext-diff", "", 1), diff.replace(" -U0", " --output=x.txt -U0"),
+                  diff.replace("HEAD^ HEAD", "HEAD"), diff.replace(" HEAD^ HEAD", ""), diff.replace(" -U0", " --cached -U0"),
+                  p + " show --no-show-signature --no-ext-diff --format=%h HEAD" + self.HEAD_RULES,
+                  p + " show --no-show-signature --no-textconv --no-ext-diff --format=%h --output=x.txt HEAD" + self.HEAD_RULES]
+        found += [p + " " + tail for tail in (
+            "blame room/rules.py", "cat-file -p HEAD:room/rules.py", "status --short -- room/rules.py", "log -- room/rules.py")]
+        return found
+
+    def tab_formats(self):
+        """revw3 1448292: unquoting a run that holds a literal TAB would let its text become another option, because the tokenizer still
+        splits on the TAB. The run must stay quoted (unlifted), whether it is the counterexample or an otherwise valid format. They join
+        controls(), so the neighbour test pins parser None and the no-lift verdict in both shells (a relative operand here is judged against the
+        fixture cwd, not -C, so the unlifted verdict is the baseline's, not necessarily an ask)."""
+        p = self.prefix
+        return [p + ' log --format="%h\t--no-show-signature"' + self.HEAD_RULES,
+                p + ' log --no-show-signature --format="%h\t%s" -3' + self.HEAD_RULES,
+                p + ' log --no-show-signature --pretty="format:%h\t%s"' + self.HEAD_RULES,
+                p + ' show --no-show-signature --no-textconv --no-ext-diff --format="%h\t%s" HEAD' + self.HEAD_RULES]
+
+    def test_every_neighbour_keeps_its_verdict_with_and_without_a_pipe(self):
+        # ls-files, hash-object and grep are lifted reads of their own when alone; piped on, only a log, diff or show may be the source.
+        piped_only = [self.prefix + " " + tail for tail in (
+            "ls-files -- room/rules.py", "hash-object --no-filters -- room/rules.py", "grep -n x -- room/rules.py")]
+        for texts in [(c, c + " | head") for c in self.controls()] + [(c + " | head",) for c in piped_only]:
+            for text in texts:
+                with self.subTest(command=text):
+                    self.assertIsNone(rules._git_read_operands(text))
+                    with mock.patch.object(rules, "_git_read_operands", return_value=None):
+                        before = {(held, tool): self.ev_as(held, text, tool) for held in (("ENG",), ("OC",), ("DESK",))
+                                  for tool in ("Bash", "PowerShell")}
+                    for (held, tool), want in before.items():
+                        self.assertEqual(self.ev_as(held, text, tool), want)
+
+    def ev_as(self, held, command, tool, cwd=None):
+        self.held = held
+        return self.ev(command, tool, cwd)
+
+    def test_a_write_chain_or_second_stage_never_rides_on_a_lifted_source(self):
+        log = self.prefix + " log --no-show-signature --format=%h" + self.HEAD_RULES
+        for tail in (" > out.txt", " >> out.txt", " 2> out.txt", " | tee out.txt", " | cat", " | head > out.txt", " | wc -l extra.txt",
+                     " | head -n 9999", " | cut -c1-140 > out.txt", "; whoami", " && whoami", " || whoami", "\nwhoami",
+                     " | head $(whoami)", " | head `whoami`", " | grep x", " | head; " + log + " | head",
+                     " | " + self.prefix + " log --no-show-signature --oneline" + self.HEAD_RULES,
+                     " | " + self.prefix + " diff --no-textconv --no-ext-diff HEAD^ HEAD" + self.HEAD_RULES):
+            for command in (log + tail, "cat C:/elsewhere/x.txt | " + log + tail, "wc -l C:/elsewhere/x.txt | " + log):
+                with self.subTest(command=command):
+                    self.assertIsNone(rules._git_read_operands(command))
+                    for held in (("ENG",), ("OC",), ("DESK",)):
+                        for tool in ("Bash", "PowerShell"):
+                            self.assertNotEqual(self.ev_as(held, command, tool)["disposition"], "allow", (held, tool, command))
+
+    def test_secret_targets_and_a_shifted_base_stay_denied_or_asked_in_the_pipe(self):
+        form = " log --no-show-signature --oneline -- "
+        for tail in ("", " | head"):
+            for tool in ("Bash", "PowerShell"):
+                for target in ("private-data/x", "room.token"):
+                    got = self.ev(self.prefix + form + target + tail, tool)
+                    self.assertEqual((got["disposition"], got["class"]), ("deny", "secret"), got)
+                shifted = f"git --no-pager -C {self.repo.as_posix()}/private-data" + form + "x" + tail
+                self.assertNotEqual(self.ev(shifted, tool)["disposition"], "allow", shifted)
+                # the cwd is the hit when a chair stands in the repo's own .git, whatever the lifted operands are
+                command = self.prefix + form + "room/rules.py | head"
+                self.assertNotEqual(self.ev(command, tool, cwd=self.repo / ".git")["disposition"], "allow")
+
+    def test_a_link_to_private_data_is_denied_through_the_pipe(self):
+        alias = self.repo / "alias"
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(self.private), str(alias))
+        except (ImportError, OSError):
+            try:
+                os.symlink(self.private, alias, target_is_directory=True)
+            except OSError:
+                self.skipTest("no directory-link capability")
+        for tool in ("Bash", "PowerShell"):
+            got = self.ev(self.prefix + " log --no-show-signature --oneline -- alias/x | head", tool)
+            self.assertEqual((got["disposition"], got["class"]), ("deny", "secret"), got)
+
+    def test_the_pipe_source_delegates_to_a_grammar_that_never_reads_a_pipeline(self):
+        import inspect
+        single = inspect.getsource(rules._git_read_single)
+        self.assertNotIn("_read_pipeline_operands", single)
+        self.assertNotIn("_git_read_operands", single)
+
+
+class SelectGitPipes(QueryFixture):
+    """Exact stdin Select forms, with source and complete-call authority checked by the final evaluator."""
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / ".git").mkdir()
+        self.distro = self.repo.parent / "distro"
+        (self.distro / ".git").mkdir(parents=True)
+        (self.distro / "room").mkdir()
+        (self.distro / "room/rules.py").write_text("fixture", encoding="utf-8")
+        patcher = mock.patch.object(worktrees, "DISTRO_REPO", self.distro.as_posix())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sources(self, root):
+        prefix = f"git --no-pager -C {root.as_posix()}"
+        return (prefix + " show HEAD:room/rules.py",
+                prefix + " show --no-textconv --no-ext-diff abc1234:room/rules.py",
+                prefix + " log --no-show-signature --oneline -5 -- room/rules.py")
+
+    def judge(self, command, tool="PowerShell"):
+        return self.ev(command, tool, cwd=self.repo)
+
+    def test_the_complete_forms_pass_and_the_old_unlifted_call_did_not(self):
+        tails = ('Select-String -Pattern "a|b"',
+                 "Select-String -Pattern 'a b' -SimpleMatch -Context 0,8 -CaseSensitive",
+                 "Select-String -Pattern 'x' -Context 3",
+                 "Select-Object -Skip 2 -First 10", "Select-Object -First 3",
+                 "Select-Object -Last 3", "Select-Object -Skip 0", "Select-Object -Index 0,2,4",
+                 'select-string -pattern "a|b" -simplematch -context 1,2 -casesensitive',
+                 'Select-String -Pattern "a" | Select-Object -First 2')
+        for root in (self.repo, self.distro):
+            for source in self.sources(root):
+                for tail in tails:
+                    command = source + " | " + tail
+                    with self.subTest(root=root, command=command):
+                        self.assertIsNotNone(rules._read_pipeline_operands(command))
+                        self.assertEqual(self.judge(command)["disposition"], "allow")
+            command = self.sources(root)[0] + " | Select-Object -First 3"
+            for self.held in (("ENG",), ("OC",), ("DESK",), ("VAL",), ("QCA",)):
+                for tool in ("PowerShell", "Bash"):
+                    with self.subTest(root=root, held=self.held, tool=tool):
+                        self.assertEqual(self.judge(command, tool)["disposition"], "allow")
+                        with mock.patch.object(rules, "_read_pipeline_operands", return_value=None):
+                            self.assertNotEqual(self.judge(command, tool)["disposition"], "allow")
+
+    def test_the_operands_and_effective_root_reach_secret_judgment(self):
+        for root in (self.repo, self.distro):
+            command = f"git -C {root.as_posix()} show HEAD:room/rules.py | Select-Object -First 2"
+            self.assertEqual(rules._read_pipeline_operands(command),
+                             ({"HEAD:room/rules.py", "room/rules.py"}, resolve.real(str(root))))
+            for secret in ("room.token", ".claude/.credentials.json", ".codex/auth.json"):
+                command = f"git -C {root.as_posix()} show HEAD:{secret} | Select-Object -First 2"
+                with self.subTest(root=root, secret=secret):
+                    for tool in ("Bash", "PowerShell"):
+                        self.assertEqual(self.judge(command, tool)["class"], "secret")
+                        self.assertEqual(self.judge(command, tool)["disposition"], "deny")
+        command = self.sources(self.repo)[0] + " | Select-Object -First 2"
+        self.assertNotEqual(self.ev(command, cwd=self.repo / ".git")["disposition"], "allow")
+
+    def test_writes_file_inputs_expansions_second_git_and_chains_are_not_lifted(self):
+        source = self.sources(self.repo)[0]
+        good = source + " | Select-Object -First 2"
+        tails = ('Select-String -Pattern "x" -Path room/rules.py',
+                 'Select-String -Pattern "x" -LiteralPath room/rules.py',
+                 'Select-String -Pattern "x" room/rules.py', "Out-File out.txt", "Set-Content out.txt x",
+                 "Add-Content out.txt x", "Tee-Object out.txt", "ForEach-Object { $_ }",
+                 "Select-Object @{Name='x';Expression={$_}}", "Select-Object -First $n",
+                 "Select-Object -First (whoami)", "Select-Object -First `whoami`",
+                 'Select-String -Pattern "a\\"', 'Select-String -Pattern "$x"',
+                 "Select-Object -First -1", "Select-Object -First 100000", "Select-Object -First 1 -First 2",
+                 "Select-Object -Skip 1 -Last 2", "Select-Object -Index 1..3",
+                 "Select-Object -Property Name", "Select-Object -Fir 1", 'Select-String -Pattern "x" -AllMatches',
+                 source, self.sources(self.repo)[2])
+        commands = [source + " | " + tail for tail in tails]
+        commands += [good + tail for tail in (" > out.txt", " >> out.txt", " 2> out.txt", " *> out.txt", " 2>&1",
+                                             "; whoami", " && whoami", " || whoami", "\nwhoami", "; " + good)]
+        commands += ["cat " + (self.repo / "room/rules.py").as_posix() + " | Select-Object -First 2",
+                     "Select-Object -First 2 | " + source,
+                     source + " | head | Select-Object -First 2"]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIsNone(rules._read_pipeline_operands(command))
+                for self.held in (("ENG",), ("OC",)):
+                    for tool in ("Bash", "PowerShell"):
+                        self.assertNotEqual(self.judge(command, tool)["disposition"], "allow")
+
+    def test_source_effects_and_unguarded_hex_stay_refused(self):
+        for root in (self.repo, self.distro):
+            source = self.sources(root)[0]
+            commands = [source.replace("HEAD:", "abc1234:"),
+                        source.replace(" show ", " -c core.pager=x show "),
+                        source.replace(" show ", " show --output=x "),
+                        source.replace(" show ", " --exec-path=x show ")]
+            guarded = self.sources(root)[1]
+            commands += [guarded.replace(" --no-textconv", ""), guarded.replace(" --no-ext-diff", "")]
+            for command in commands:
+                command += " | Select-Object -First 2"
+                with self.subTest(command=command):
+                    self.assertIsNone(rules._read_pipeline_operands(command))
+                    self.assertNotEqual(self.judge(command)["disposition"], "allow")
+
+    def test_distro_relief_is_exact_and_only_for_select_show_or_log(self):
+        good = self.sources(self.distro)[0] + " | Select-Object -First 2"
+        other = self.repo.parent / "elsewhere"
+        (other / ".git").mkdir(parents=True)
+        for root in (other, self.distro / "room", self.distro / "..", self.repo.parent / "distro-extra"):
+            command = good.replace(self.distro.as_posix(), root.as_posix())
+            with self.subTest(root=root):
+                self.assertIsNone(rules._read_pipeline_operands(command))
+                self.assertNotEqual(self.judge(command)["disposition"], "allow")
+        for source in self.sources(self.distro):
+            self.assertIsNone(rules._git_read_operands(source))
+            self.assertIsNone(rules._read_pipeline_operands(source + " | head"))
+        diff = (f"git --no-pager -C {self.distro.as_posix()} diff --no-textconv --no-ext-diff HEAD^ HEAD"
+                " -- room/rules.py | Select-Object -First 2")
+        self.assertIsNone(rules._read_pipeline_operands(diff))
+        project_diff = diff.replace(self.distro.as_posix(), self.repo.as_posix())
+        self.assertIsNotNone(rules._read_pipeline_operands(project_diff))
+        (self.distro / ".git").rmdir()
+        self.assertIsNone(rules._read_pipeline_operands(good))
+
+    def test_a_linked_root_or_secret_operand_does_not_gain_a_lift(self):
+        import _winapi
+        root_link, operand_link = self.repo.parent / "distro-link", self.distro / "alias"
+        try:
+            _winapi.CreateJunction(str(self.distro), str(root_link))
+            _winapi.CreateJunction(str(self.private), str(operand_link))
+        except OSError:
+            self.skipTest("no directory-link capability")
+        source = self.sources(self.distro)[0]
+        tail = " | Select-Object -First 2"
+        self.assertIsNone(rules._read_pipeline_operands(source.replace(self.distro.as_posix(), root_link.as_posix()) + tail))
+        with mock.patch.object(worktrees, "DISTRO_REPO", root_link.as_posix()):
+            self.assertIsNone(rules._read_pipeline_operands(source + tail))
+        self.assertEqual(self.judge(source.replace("room/rules.py", "alias/x") + tail)["disposition"], "deny")
+
+
+class QuotedGrepPatternEnd(QueryFixture):
+    """qc_a4 f-r F1 (1449115): Bash reads `\\"` as an escaped quote, so a double-quoted grep pattern ENDING in a backslash makes four quoted stages
+    one live pipeline (`... | git log -p --output room/rules.toml | ...`) behind a certified read. Such a pattern is refused after every source."""
+
+    def sources(self):
+        return [self.prefix + " log --no-show-signature --oneline -- room/rules.py", self.prefix + " show HEAD:room/rules.py"]
+
+    def test_the_reviewers_four_stage_string_is_no_pipeline_and_asks_in_bash(self):
+        for source in self.sources():
+            command = source + ' | grep "a\\" | grep "| git log -p --output room/rules.toml | grep " | grep "x\\"'
+            with self.subTest(source=source):
+                self.assertIsNone(rules._read_pipeline_operands(command))
+                self.assertIsNone(rules._git_read_operands(command))
+                for held in (("ENG",), ("OC",)):
+                    self.held = held
+                    # cwd is the repo, so the relative room/rules.toml names the fixture's own config file (the parent cwd would not)
+                    self.assertNotEqual(self.ev(command, "Bash", cwd=self.repo)["disposition"], "allow", (held, command))
+
+    def test_a_double_quoted_pattern_ending_in_a_backslash_is_refused_after_both_sources(self):
+        for source in self.sources():
+            for tail in (' | grep "a\\"', ' | grep -c "a|b\\"', ' | head | grep "a\\"', ' | grep -nE "a\\\\"'):
+                for tool in ("Bash", "PowerShell"):
+                    with self.subTest(source=source, tail=tail, tool=tool):
+                        self.assertIsNone(rules._read_pipeline_operands(source + tail))
+
+    def test_ordinary_patterns_still_lift_after_both_sources(self):
+        for source in self.sources():
+            for tail in (' | grep "a|b"', ' | grep -c "x$"', ' | grep "a\\$"', " | grep 'a\\'", ' | grep -nE "a\\\\.claude" | head'):
+                for tool in ("Bash", "PowerShell"):
+                    with self.subTest(source=source, tail=tail, tool=tool):
+                        self.assertIsNotNone(rules._read_pipeline_operands(source + tail))
+                        got = self.ev(source + tail, tool)
+                        self.assertEqual((got["disposition"], got["class"]), ("allow", "default"), got)
 
 
 class GitPushReadRelief(QueryFixture):
@@ -1032,10 +1351,9 @@ SOURCED_ALLOW = {
     "cat, LF hash": f"cat {CONFIG_PY} | {LF_HASH}",
     "cat, raw hash": f"cat {CONFIG_PY} | sha256sum | cut -c1-12",
     "blob, LF hash": f"git -C {REPO} show HEAD:room/config.py | {LF_HASH}",
-    "ls-remote": f"git -C {REPO} ls-remote origin refs/heads/main | cut -c1-12",
     "rev-parse": f"git -C {REPO} rev-parse --short HEAD; git -C {REPO} rev-parse HEAD",
     "guarded status": f"{STATUS_STAGE}; cat {CONFIG_PY} | {LF_HASH}",
-    "a flat chain": (f"git -C {REPO} ls-remote origin refs/heads/main | cut -c1-12; git -C {REPO} rev-parse --short HEAD; "
+    "a flat chain": (f"git -C {REPO} rev-parse HEAD | cut -c1-12; git -C {REPO} rev-parse --short HEAD; "
                      f"cat {CONFIG_PY} | {LF_HASH}; git -C {REPO} show HEAD:room/rules.py | {LF_HASH}"),
 }
 SOURCED_REFUSED = {
@@ -1056,9 +1374,6 @@ SOURCED_REFUSED = {
     "git commit": f"git -C {REPO} commit -m x; cat {CONFIG_PY} | sha256sum",
     "an unmatched trailing stage": f"cat {CONFIG_PY} | sha256sum; echo done",
     "a substitution": f"echo $(cat {CONFIG_PY} | sha256sum)",
-    "ls-remote another ref": f"git -C {REPO} ls-remote origin refs/heads/other; cat {CONFIG_PY} | sha256sum",
-    "ls-remote another remote": f"git -C {REPO} ls-remote evil refs/heads/main; cat {CONFIG_PY} | sha256sum",
-    "ls-remote with no -C": f"git ls-remote origin refs/heads/main; cat {CONFIG_PY} | sha256sum",
     "plain status": f"git -C {REPO} status --short; cat {CONFIG_PY} | sha256sum",
     "status without the globals": f"git --no-optional-locks -C {REPO} status --short; cat {CONFIG_PY} | sha256sum",
     "rev-parse another rev": f"git -C {REPO} rev-parse main; cat {CONFIG_PY} | sha256sum",
@@ -1082,7 +1397,7 @@ class SourcedReadChains(Frozen):
         self.assertEqual(rules._read_pipeline_operands(f"cat {CONFIG_PY} | sha256sum"), ({CONFIG_PY}, None))
 
     def test_a_blobless_stage_names_its_repo_and_no_operand(self):
-        got = rules._read_pipeline_operands(f"git -C {REPO} ls-remote origin refs/heads/main | cut -c1-12")
+        got = rules._read_pipeline_operands(f"git -C {REPO} rev-parse HEAD | cut -c1-12")
         self.assertEqual(got, (set(), resolve.real(REPO)))
         self.assertIsNone(rules._read_pipeline_operands("sha256sum"))
 

@@ -238,10 +238,27 @@ def secret_roots():
     """Every secret folder no seat may reach, whatever its role (oc#289 12a-0): the deploy-key roots, then the
     machine's Telegram pairing folder, %LOCALAPPDATA%\\TSaR\\telegram_secret, which holds the bot token, then the switchboard's
     credential folder, %LOCALAPPDATA%\\TSaR\\switchboard_secret (both beside the keys, so no ancestor of C:\\projects becomes a
-    secret), then the profile's ~/.ssh (P29-4, outside TSaR's own folder).
+    secret), then the profile's ~/.ssh (P29-4, outside TSaR's own folder), then the Cinder gateway's credentials (cinder_roots, G139).
     The fence (key_reach, Roots) reads this; the key store reads key_roots, so no folder but the deploy keys ever reaches it. This is the
     room's own judgment of a chair's tool call, not an operating-system access boundary."""
-    return tuple(dict.fromkeys((*key_roots(), *_product_dirs("telegram_secret"), *_product_dirs("switchboard_secret"), ssh_dir())))
+    return tuple(dict.fromkeys((*key_roots(), *_product_dirs("telegram_secret"), *_product_dirs("switchboard_secret"), ssh_dir(),
+                                *cinder_roots())))
+
+
+# G139 (Cinder home fence): the gateway's whole state folder (state.json with the whsec signing secrets, control.verifier, stew.token), and
+# exactly the two tokens room/cinder_install.py issues into the builtin Steward's state folder: the say bearer's verifier file and the raw
+# control bearer. Every other file in the Steward's state\ keeps its policy (a chair is fenced by _homes, an OC holder's native Read, Grep
+# and Glob are open, oc#203); these two are not an OC duty. This line stays path-only: the gateway is not shipped here, so a test pins
+# these three names literally instead of tying them to cinder_install's (P56-1 S20). A registered `steward` row whose
+# home is not the builtin one keeps the old policy for them (named residual; TRIGGER such a row on a real box).
+CINDER_SECRETS = (os.path.join("cinder", "state"),
+                  os.path.join("rooms", service.ID, "state", "cinder_control.token"),
+                  os.path.join("rooms", service.ID, "state", "cinder_sink_in.token"))
+
+
+def cinder_roots():
+    """The Cinder credential paths of CINDER_SECRETS as canonical paths in each spelling they can be reached at, from the process's profile."""
+    return tuple(dict.fromkeys(root for leaf in CINDER_SECRETS for root in _product_dirs(leaf)))
 
 
 def key_reach(resolved, walker=False):
@@ -402,8 +419,12 @@ COMPARISON = re.compile(r"^-[ic]?(?:like|notlike|match|notmatch|eq|ne|contains|n
 ITEM = r"\$(?:_|psitem)(?:\.\w+)*(?:\.(?:ToLower|ToUpper)\(\)|\.Substring\(\d{1,4},\d{1,4}\))?"       # `$_.Hash.ToLower()`, `$_.Hash.Substring(0,16)`; no other call, no variable argument
 PIPELINE_ITEM = re.compile(rf"^{ITEM}$", re.I)
 # orch#392: a double-quoted word that is only item interpolations and inert separators (`"$($_.Hash) $($_.Path)"`). Data only as the whole body of a
-# scriptblock (see _scriptblock_words); a `;`, `|`, `$` or any other text keeps the word judged.
-PIPELINE_STRING = re.compile(rf'^"(?:[ \t,:=-]*\$\({ITEM}\))+[ \t,:=-]*"$', re.I)
+# scriptblock (see _scriptblock_words); a `;`, `$` or any other text keeps the word judged. P54-6: an interpolation is an ITEM or the
+# spelled leaf-name fragment `$($_.Path | Split-Path -Leaf)`; that is the only `|` the string may hold, and its spacing and `-Leaf` are exact.
+# P54-7 (orch#538): the same read-only operation spelled verb first, `$(Split-Path $_.Path -Leaf)`, as chairs and the Validator write it: the
+# one other exact spelling, no `|`, no other flag.
+LEAF_ITEM = r"(?:\$_\.Path \| Split-Path -Leaf|Split-Path \$_\.Path -Leaf)"
+PIPELINE_STRING = re.compile(rf'^"(?:[ \t,:=-]*\$\((?:{ITEM}|{LEAF_ITEM})\))+[ \t,:=-]*"$', re.I)
 # orch#392: the one calculated property whose braces are glued (`@{n='File';e={Split-Path $_.Path -Leaf}}`), as three words. Only
 # the middle word, the pipeline item, is data; nothing else in the property is lifted.
 CALC_PROPERTY = re.compile(r"@\{n='[A-Za-z]{1,20}';e=\{Split-Path \$_\.Path -Leaf\}\}", re.I)
@@ -459,8 +480,10 @@ def _glued_words(command):
 
 
 # orch#400: a git `--format=`/`--pretty=` value of listed placeholders and plain text is data. cmd reads `%h%x20%ad%` as variables, and
-# git has no placeholder that reads a file. Not listed: %G* (gpg program), %w, %C, %<, %(, any other %x, `$`, backtick, quote.
-GIT_FORMAT = re.compile(r"(?:%(?:H|h|T|t|P|p|s|f|b|B|an|ae|aE|ad|ai|aI|as|ar|at|cn|ce|cE|cd|ci|cI|cs|cr|ct|d|D|n|x20|x09)|[A-Za-z0-9 _.,:/-])+")
+# git has no placeholder that reads a file. `%<(N)` and `%<(N,trunc|ltrunc|mtrunc)` only pad or cut the next placeholder, N 1-999.
+# Not listed: %G* (gpg program), %w, %C, %>, %(, any other %<, any other %x, `$`, backtick, quote.
+GIT_FORMAT = re.compile(r"(?:%(?:H|h|T|t|P|p|s|f|b|B|an|ae|aE|ad|ai|aI|as|ar|at|cn|ce|cE|cd|ci|cI|cs|cr|ct|d|D|n|x20|x09)"
+                        r"|%<\([1-9][0-9]{0,2}(?:,(?:l|m)?trunc)?\)|[A-Za-z0-9 _.,:/=-])+")
 
 
 # The same for `date`: the `+FORMAT` operand of listed conversions and plain text is data (cmd reads `%dT%` as a variable). Only that
@@ -1190,8 +1213,10 @@ def _assign_pieces(command, bash):
     """The texts to judge in place of `command` when it opens with literal path assignments (see above): each VALUE, then the
     rest with every `$NAME` replaced, a lone loop in it unrolled by _loop_pieces. None when the call is not exactly that shape,
     and a loop that either grammar will not read is None too, never the bound text with its loop left in."""
-    if not bash or not isinstance(command, str) or len(command) > LOOP_CAP:
+    if not isinstance(command, str) or len(command) > LOOP_CAP:
         return None
+    if not bash:
+        return _ps_assign_pieces(command)
     bound, at = {}, 0
     while len(bound) < ASSIGN_MAX and (m := ASSIGN_HEAD.match(command, at)):
         if m["name"] in bound:
@@ -1213,6 +1238,45 @@ def _assign_pieces(command, bash):
     if pieces is None:
         return None
     return [*("echo " + v for v in bound.values()), *pieces]       # an operand, not a command word, so the tokenizer yields it as a path
+
+
+# P54-7 (orch#538): the PowerShell sibling. Leading `$name = '<absolute literal path>';` statements bind `$name` for judgment only, as above;
+# the bytes that run are untouched and the P29-5 command-word check still reads the original text. The value is single-quoted, a drive path
+# with forward slashes and no quote, space, backslash, `$`, glob or `,` `@` `+` (a bare PowerShell `a,b` is a list, so those would judge other
+# text than runs). A name binds once (PowerShell names ignore case). Anything else returns None and the call asks as before: a reassignment of
+# any kind anywhere in the rest (`=` `+=` `-=` `*=` `/=` `%=` `??=` `++` `--`, `${w}` too, also as one target of a list), a variable-changing
+# word outside quotes (PS_BAIL; the word `for` inside a python -c string is data), a use `_bind` cannot replace whole (`$w.Length`, `$w:x`).
+PS_ASSIGN_HEAD = re.compile(r"[ \t]*\$(?P<name>[A-Za-z_]\w*)[ \t]*=[ \t]*'(?P<value>[A-Za-z]:/[A-Za-z0-9_.-][A-Za-z0-9_./-]*)'[ \t]*(?:;|\n)")
+
+
+def _ps_reassigned(rest, name):
+    """Whether `rest` can change `$name`: it is the target of an assignment operator (alone or in a list) or of ++ or --."""
+    var = r"(?:\$" + re.escape(name) + r"(?!\w)|\$\{" + re.escape(name) + r"\})"
+    return bool(re.search(var + r"(?:[ \t]*,[ \t]*\$\{?\w+\}?)*[ \t]*(?:[-+*/%]|\?\?)?=(?!=)|" + var + r"[ \t]*(?:\+\+|--)|(?:\+\+|--)[ \t]*" + var,
+                          rest, re.I))
+
+
+def _ps_assign_pieces(command):
+    """_assign_pieces for PowerShell: each VALUE as an operand, then the rest with every bound `$name` replaced. None when the call is
+    not exactly that shape."""
+    bound, at = {}, 0
+    while len(bound) < ASSIGN_MAX and (m := PS_ASSIGN_HEAD.match(command, at)):
+        if m["name"].lower() in bound:
+            return None
+        bound[m["name"].lower()], at = m["value"], m.end()
+    if len(bound) == ASSIGN_MAX and PS_ASSIGN_HEAD.match(command, at):
+        return None                                  # a ninth leading assignment: none of the form binds, so no value goes unjudged
+    rest = command[at:].strip()
+    codes = _contexts(rest, False) if bound and rest else None
+    if codes is None or any(codes[m.start()] not in "sd" for m in PS_BAIL.finditer(rest)):
+        return None
+    for name, value in bound.items():
+        if _ps_reassigned(rest, name):
+            return None
+        rest = _bind(rest, name, value, False)
+        if rest is None:
+            return None
+    return [*("echo " + v for v in bound.values()), rest]
 
 
 # P29-5: an expansion where a command word stands. _scan_words skips the first word of every judged text as the verb, so a command word

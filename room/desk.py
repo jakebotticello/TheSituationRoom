@@ -34,20 +34,26 @@ def ask_type(ev):
     return APPROVAL if any(it["text"].startswith("allow ") for it in parse_ask(ev.get("body") or "")[0]) else DECISION
 
 
+def irrevocable(answer):
+    """Whether `answer` closes the items it names under ANY role table: the owner's, an import, a withdrawal, an administrative
+    close. The one clause of `closes` that does not read the live config, so a closure by it can never reopen."""
+    m = answer.get("meta") or {}
+    return bool(answer.get("from") == "jake" or m.get("source_file") or m.get("disposition") == "withdrawn" or m.get("administrative"))
+
+
 def closes(answer, ask):
     """Whether `answer` closes Desk items of `ask`: the owner's, an import (import_relay authorized it: the owner's file or the
     asker's relay-closes), a withdrawal (anyone's, with a reason), an OC/DESK administrative close (oc#55), or a chair
     the ask was addressed to, by name or by a role it holds. Any other chair's answer hides nothing (cxc2 room:21881)."""
-    m, frm = answer.get("meta") or {}, answer.get("from")
-    if frm == "jake" or m.get("source_file") or m.get("disposition") == "withdrawn" or m.get("administrative"):
+    if irrevocable(answer):
         return True
     from .bridge import _addressed_to       # the one addressing predicate (occ F1); bridge imports desk, so at call time
-    return _addressed_to(ask, frm)
+    return _addressed_to(ask, answer.get("from"))
 
 
 def answered(answers, ask, tag=None):
     """The first of `answers` (answer events that ref `ask`, in log order) that counts against `ask`, or against its
-    item `tag`: a whole-ask answer counts against every item, and with no tag any answer counts. On an ask to jake
+    item `tag`: a whole-ask answer counts against every item, and with no tag any answer counts. On an ask to the owner
     only an answer `closes` honors counts; on any other ask, every answer does. The ONE reader of "is this answered"
     (oc#87): the Desk, the answer tool and the owner's cockpit all ask it, so none can count an answer another ignores."""
     jake = "jake" in (ask.get("to") or [])
@@ -136,11 +142,6 @@ def import_relay(store, log, arc):
     asks = {f: e for e in evs if _is_room(e) and e.get("kind") == "ask" for f in ask_files(e)}
     carried = {(e.get("meta") or {}).get(k) for e in evs if _desk_event(e) for k in ("source_file", "relay_file")}
     carried |= {f"{e.get('arc')}/{f}" for e in evs if _is_room(e) for f in (e.get("meta") or {}).get("relay_files") or []}
-    prior = {}                                         # ask id -> its room answers in log order, read by `answered`
-    for e in evs:
-        if _is_room(e) and e.get("kind") == "answer":
-            for r in e.get("refs") or []:
-                prior.setdefault(r, []).append(e)
     made, diagnostics = [], []
     files = sorted((e for e in evs if (e.get("source") or {}).get("type") == "relay_file" and e.get("arc") == arc),
                    key=lambda e: (e.get("ts") or "", e["id"]))
@@ -165,13 +166,13 @@ def import_relay(store, log, arc):
             if ask is None:
                 diagnostics.append(f"{rel}: names {item_id}, which is not an ask in the log")
                 continue
-            # Already closed, by the Desk's own reading (oc#87 F1): a stranger's answer must not swallow the owner's file.
-            if answered(prior.get(ask["id"], []), ask, tag):
+            # Already closed, by the Desk's own reading (oc#87 F1): a stranger's answer must not swallow the owner's file. The answers are
+            # the log's, so an answer the Store no longer holds counts, and one this pass just made is already there.
+            if answered(log.answers_of(ask["id"]), ask, tag):
                 continue
             made.append(db.record(log, store, frm=answer["by"], to=[ask["from"]], kind="answer", arc=arc,
                                   body=answer["text"] or answer["disposition"], refs=[ask["id"]],
                                   meta={"tag": tag, "disposition": answer["disposition"], "source_file": rel}))
-            prior.setdefault(ask["id"], []).append(made[-1])
     return made, diagnostics
 
 
@@ -244,13 +245,20 @@ def on_desk(ev):
     return not (ev.get("meta") or {}).get("push_approval")
 
 
-def _ask_row(ev, answers):
-    """One ask as the Desk shows it: its items, each open or closed by `answered`, and how many are open."""
+def _item_rows(ev):
+    """An ask's Desk item rows before any answer: each parsed item, and the unparsed "X" row when the body has no item or has
+    a candidate line that is not one. The one source of an ask's tags, for `_ask_row` and the Desk fold alike."""
     items, candidates = parse_ask(ev.get("body") or "")
     rows = [{"tag": it["tag"], "pane": it["pane"], "text": it["text"], "options": it["options"]} for it in items]
     if not items or candidates:
         rows.append({"tag": "X", "pane": "unparsed", "options": [],
                      "text": candidates[0] if candidates else (ev.get("subject") or "")})
+    return rows
+
+
+def _ask_row(ev, answers):
+    """One ask as the Desk shows it: its items, each open or closed by `answered`, and how many are open."""
+    rows = _item_rows(ev)
     for it in rows:
         a = answered(answers.get(ev["id"], []), ev, it["tag"])
         # meta.reply is the owner's bare reply (the body also carries the item title, P37-16); older and seat-authored rows have only the body
@@ -270,13 +278,63 @@ def _ask_row(ev, answers):
     return row
 
 
+def desk_rows(asks, answers):
+    """The Desk's rows from asks to the owner and {ask id: its answers in log order}: the judgment `build_desk` runs over events,
+    for a caller that already has the pair (the Desk fold, the log's own read)."""
+    desk = [row for row in (_ask_row(ev, answers) for ev in asks if on_desk(ev)) if row["open"]]
+    desk.sort(key=lambda r: (r["written_at"] or "", r["id"]))
+    return desk
+
+
 def build_desk(events):
     """DESK rows from the ROOM LOG: every ask to `jake` the Desk reads (on_desk) with at least one open item, oldest first.
     events: store.events.values(). Relay files count only once imported. -> (desk_rows, diagnostics)."""
-    asks, answers = _asks_to_jake(events)
-    desk = [row for row in (_ask_row(ev, answers) for ev in asks if on_desk(ev)) if row["open"]]
-    desk.sort(key=lambda r: (r["written_at"] or "", r["id"]))
-    return desk, []
+    return desk_rows(*_asks_to_jake(events)), []
+
+
+def open_tops(rows):
+    """{"D": n, "A": n}: the highest OPEN tag number of each letter on the Desk, all arcs (0 when none): what `retag` numbers above."""
+    top = {"D": 0, "A": 0}
+    for row in rows:
+        for it in row["items"]:
+            if it["state"] == "open" and it["tag"][0] in top:
+                top[it["tag"][0]] = max(top[it["tag"][0]], int(it["tag"][1:]))
+    return top
+
+
+def open_wait(rows, arc):
+    """The open items of `arc`'s Desk asks as sorted "<ask id>:<tag>": the room's explicit owner-wait (silence._jake_wait)."""
+    return sorted(f"{row['id']}:{it['tag']}" for row in rows if row.get("arc") == arc
+                  for it in row["items"] if it["state"] == "open")
+
+
+def open_a_items(ev, answers):
+    """The `- A<n>:` item texts of `ev` the Desk still counts open, each tag judged by `answered` over `answers` (pager.open_items)."""
+    return [it["text"] for it in parse_ask(ev.get("body") or "")[0]
+            if it["tag"].startswith("A") and answered(answers, ev, it["tag"]) is None]
+
+
+def fold_set(store):
+    """The Desk fold's open set as (asks, {ask id: answers}), hidden asks included (desk_rows filters on_desk itself), as copies; None
+    when no fold is registered or a desk_fold error is named (the error is set on a mismatch, a raise or a failed cross-check, and
+    nothing clears it, so one error keeps every reader on the log until restart). Call under the store's lock, so the check and the
+    read share one acquisition."""
+    fold = store.eager("desk")
+    if fold is None or "desk_fold" in store.errors:
+        return None
+    return fold.candidates(), {eid: list(answers) for eid, answers in fold.answers.items() if answers}
+
+
+def open_set(store):
+    """What every Desk reader judges, as (asks, {ask id: answers in log order}): `fold_set`, else the log's own all-arc read (Store.cold,
+    never under the store's lock), else, with no cold reader (the Store then evicts nothing, so the hot events are complete), the hot
+    events. A SQL raise reaches the reader: never an empty Desk."""
+    with store.lock:
+        got, cold = fold_set(store), store.cold
+        events = store.all_events() if got is None and cold is None else None
+    if got is not None:
+        return got
+    return cold.jake_asks_all() if cold is not None else _asks_to_jake(events)
 
 
 ASK_LOCK = threading.Lock()     # one chair or guest ask at a time from numbering through record, so two never take the same tag
@@ -285,14 +343,9 @@ ASK_LOCK = threading.Lock()     # one chair or guest ask at a time from numberin
 def retag(store, items):
     """A decision ask to the owner's items, numbered on the Desk's own count (owner 1220942, revw3 room:1221311): each item
     keeps its letter, text, options and order, and takes the next number above the highest OPEN tag of that letter on the
-    Desk (D1 again when the Desk has none open). Hold ASK_LOCK from this call through the record. -> the items, retagged."""
-    with store.lock:
-        events = list(store.events.values())
-    top = {"D": 0, "A": 0}
-    for row in build_desk(events)[0]:
-        for it in row["items"]:
-            if it["state"] == "open" and it["tag"][0] in top:
-                top[it["tag"][0]] = max(top[it["tag"][0]], int(it["tag"][1:]))
+    Desk (D1 again when the Desk has none open). Hold ASK_LOCK from this call through the record. -> the items, retagged.
+    The open set is `open_set`'s."""
+    top = open_tops(desk_rows(*open_set(store)))
     out = []
     for item in items:
         top[item[0]] += 1
@@ -314,37 +367,18 @@ def build_answered(events, arc, limit):
 
 def answered_view(log, arc, limit):
     """build_answered off the log's jake_asks and answer_refs (L2a): the same rows, order and total, from only the arc's
-    asks to jake and their answers instead of every event. The judgment (_ask_row, answered, closes) is the same code."""
+    asks to the owner and their answers instead of every event. The judgment (_ask_row, answered, closes) is the same code."""
     asks, answers = log.jake_asks(arc)
     return _answered_rows(asks, answers, arc, limit)
 
 
 def served_answered(store, log, arc, limit):
-    """The Desk's answered view as the route serves it: the Store's (build_answered) while answered_view runs in SHADOW (L2a, oc
-    193379, REV 193343). The two are compared on a stable snapshot only, the log head unmoved and nothing pending around both
-    reads, and counted in the store's `desk_shadow` (compared, mismatched, inconclusive, nonzero: the sample's denominators;
-    never a body). L2b removes the Store path after a working session shows 0 mismatches on a NONZERO sample."""
-    before = (log.head(), bool(log.pending)) if log is not None else None
-    rows, total = build_answered(store.all_events(), arc, limit)
+    """The Desk's answered view as the route serves it: the log's (answered_view), which still holds every ask and answer once the
+    Store has evicted its copies. With no log (a no-room server, tests) nothing is evicted, so the Store's own events
+    (build_answered) are the whole view. A SQL raise propagates: the route fails, never an empty list."""
     if log is None:
-        return rows, total
-    tally = store.desk_shadow
-    try:
-        got = answered_view(log, arc, limit)
-    except Exception as e:                                     # noqa: BLE001: the shadow never fails the route
-        tally["errors"] += 1
-        store.set_error("desk_shadow", f"{type(e).__name__}: {e}")
-        return rows, total
-    if before != (log.head(), bool(log.pending)) or before[1]:
-        tally["inconclusive"] += 1
-        return rows, total
-    strip = lambda rs: [{k: v for k, v in r.items() if k != "age_s"} for r in rs]        # age_s moves with the clock
-    tally["compared"] += 1
-    tally["nonzero"] += bool(total)
-    if (strip(got[0]), got[1]) != (strip(rows), total):
-        tally["mismatched"] += 1
-        store.set_error("desk_shadow", f"{arc}: the log read answered {got[1]} item(s), the Store read {total}")
-    return rows, total
+        return build_answered(store.all_events(), arc, limit)
+    return answered_view(log, arc, limit)
 
 
 def _answered_rows(asks, answers, arc, limit):

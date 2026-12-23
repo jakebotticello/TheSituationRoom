@@ -59,6 +59,7 @@ class Tool(unittest.TestCase):
         rest ={"restart": {"restarting": True, "op_id": OP}, "start": {"room": {"id": body["room"]}},
                 "stop": {"room": {"id": body["room"]}, "stopped": True, "proof": "six checks passed"},
                 "hide": {"room": {"id": body["room"], "hidden": body.get("hidden")}},
+                "mode": {"room": {"id": body["room"]}, "mode": {"mode": body.get("mode"), "since": 1, "by": "steward", "source": "state"}},
                 "unregister": {"room": {"id": body["room"]}, "credential": "revoked", "steward_link": {"room": body["room"], "state": "revoked", "left": []},
                                "note": "registration removed; files and scheduled task kept"},
                 "configure": {"room": {"id": body["room"], "display_name": str(body.get("display_name")).strip(),
@@ -832,6 +833,94 @@ class Tool(unittest.TestCase):
         self.assertEqual(set(switchboard_steward.OPS), set(link.LIFECYCLE_TIMEOUT_S))
         self.assertTrue({"discard", "resume", "create_status", "gh_account", "accounts", "creates"} <= set(switchboard_steward.OPS))
         self.assertEqual(mcp.NO_ROOM_OPS, ("create", "discard", "resume"))
+
+    # P23-267: the Steward's mode op (orch#498, revw3 PLAN YES 1419238)
+
+    def mode(self, **args):
+        return self.use(op="mode", mode="dormant", receipt_id=RID, **args)
+
+    def test_a_mode_sends_the_exact_body_records_the_mode_and_a_same_receipt_replays_without_a_second_call(self):
+        out = self.mode()
+        [call] = self.fake.call_args_list
+        self.assertEqual(call.args, ({"op": "mode", "room": "alpha", "receipt_id": RID, "reason": "stuck", "mode": "dormant"}, link.ROOM_PATH, 30))
+        self.assertEqual((out["answer"]["result"]["mode"]["mode"], out["answer"]["result"]["mode"]["source"], out["steward_logged"]), ("dormant", "state", True))
+        [rec] = self.outcomes()
+        self.assertEqual((rec["outcome"], json.loads(rec["detail"])), ("ok", {"mode": "dormant"}))
+        replay = self.mode()
+        self.assertEqual((replay["replayed"], self.fake.call_count), (True, 1))
+
+    def test_a_changed_mode_or_reason_under_a_used_receipt_is_refused_and_sends_nothing(self):
+        self.mode()
+        with self.assertRaisesRegex(mcp.ToolError, "different action"):
+            self.use(op="mode", mode="away", receipt_id=RID)
+        with self.assertRaisesRegex(mcp.ToolError, "different action"):
+            self.mode(reason="another reason")
+        self.assertEqual(self.fake.call_count, 1)
+
+    def test_a_mode_is_checked_before_any_call_unknown_values_by_name_and_the_receipt_is_never_minted(self):
+        for args, said in (({"mode": "sleepy"}, "one of \\['live', 'away', 'dormant'\\].*'sleepy'"), ({"mode": None}, "one of"), ({"mode": ["live"]}, "one of"),
+                           ({"mode": "DORMANT"}, "one of"), ({"mode": 5}, "one of"), ({"mode": ""}, "one of"), ({}, "one of"),
+                           ({"mode": "live", "receipt_id": None}, "explicit receipt_id"), ({"mode": "live", "receipt_id": ""}, "explicit receipt_id"),
+                           ({"mode": "live", "receipt_id": "abc"}, "32 lowercase hex"), ({"mode": "live", "reason": ""}, "reason is 1 to 200"),
+                           ({"mode": "live", "hidden": True}, "hidden"), ({"mode": "live", "room": "steward"}, "never a target"),
+                           ({"mode": "live", "force": True}, "force")):
+            with self.subTest(args=args), self.assertRaisesRegex(mcp.ToolError, said):
+                self.room.call("oc", "room_lifecycle", {"op": "mode", "room": "alpha", "reason": "stuck", **{"receipt_id": RID, **args}})
+        self.fake.assert_not_called()
+        self.assertEqual(self.outcomes(), [])
+
+    def test_a_mode_admission_comes_first_and_an_eng_or_a_non_steward_room_never_reaches_the_switchboard(self):
+        with self.assertRaisesRegex(mcp.ToolError, "current OC holder"):
+            self.mode(chair="eng")
+        with mock.patch.object(steward, "is_steward_room", return_value=False), self.assertRaisesRegex(mcp.ToolError, "only the Steward room"):
+            self.mode()
+        self.fake.assert_not_called()
+
+    def test_a_mode_echo_that_is_not_the_asked_room_mode_and_stored_source_is_unknown_and_stays_pending(self):
+        good = {"mode": "dormant", "since": 1, "by": "steward", "source": "state"}
+        cases = [{"mode": {**good, "mode": "away"}}, {"mode": {**good, "source": "default"}}, {"mode": {**good, "source": "error", "error": "x"}},
+                 {"mode": {k: v for k, v in good.items() if k != "source"}}, {"mode": "dormant"}, {"mode": None}, {}, {"room": {"id": "beta"}, "mode": good},
+                 {"room": "alpha", "mode": good}]
+        for n, result in enumerate(cases):
+            def reply(b, result=result):
+                return 200, {"op": "mode", "room": b["room"], "receipt_id": b["receipt_id"], "reason": b["reason"], "boot_id_before": None, "op_id": None,
+                             "result": {"room": {"id": b["room"]}, **result}}
+            self.reply = reply
+            with self.subTest(result=result), self.assertRaisesRegex(mcp.ToolError, "without the expected echo.*room_state.*do not rerun"):
+                self.use(op="mode", mode="dormant", receipt_id=f"{n + 1:032x}")
+        self.reply = lambda b: (200, {"op": "mode", "room": "beta", "receipt_id": b["receipt_id"], "reason": b["reason"], "boot_id_before": None,
+                                      "op_id": None, "result": {"room": {"id": "beta"}, "mode": good}})      # another room's echo
+        with self.assertRaisesRegex(mcp.ToolError, "without the expected echo"):
+            self.mode()
+        self.assertEqual(self.outcomes(), [])
+
+    def test_a_lost_or_5xx_mode_answer_stays_pending_and_the_same_receipt_is_never_rerun(self):
+        for status in (502, 500, 504):
+            self.reply = lambda b, status=status: (status, {"error": "room alpha answered 200 to the mode change without the expected echo"})
+            rid = f"{status:032x}"
+            with self.subTest(status=status), self.assertRaisesRegex(mcp.ToolError, "unknown.*room_state.*do not rerun"):
+                self.use(op="mode", mode="away", receipt_id=rid)
+            self.reply = None
+            with self.subTest(retry=status), self.assertRaisesRegex(mcp.ToolError, "no outcome.*room_state.*do not rerun"):
+                self.use(op="mode", mode="away", receipt_id=rid)
+        self.assertEqual((self.fake.call_count, self.outcomes()), (3, []))
+
+    def test_a_409_refusal_from_a_down_or_older_room_is_recorded_refused_and_a_new_receipt_may_try_again(self):
+        said = "room alpha answered 404 to the mode change: no such route; nothing was changed; a 404 means the room still runs an older daemon"
+        self.reply = lambda b: (409, {"error": said})
+        with self.assertRaisesRegex(mcp.ToolError, f"mode of alpha refused \\(409\\): room alpha answered 404.*older daemon.*receipt_id {RID}"):
+            self.mode()
+        self.assertEqual(self.outcomes()[-1]["outcome"], "refused")
+        replay = self.mode()      # the same receipt answers the first outcome and sends nothing
+        self.assertEqual((replay["replayed"], replay["outcome"], self.fake.call_count), (True, "refused", 1))
+        self.reply = None
+        out = self.use(op="mode", mode="dormant", receipt_id=OP)
+        self.assertEqual((self.fake.call_count, out["answer"]["result"]["mode"]["mode"]), (2, "dormant"))
+
+    def test_a_mode_is_in_the_tool_schema_and_its_value_has_no_enum_so_a_bad_one_is_refused_by_name(self):
+        props = mcp.Room.TOOLS["room_lifecycle"]["properties"]
+        self.assertIn("mode", props["op"]["enum"])
+        self.assertEqual(props["mode"], {"type": "string"})
 
     # P46-17: the Steward's resume op (orch#366, revw PLAN YES 1019098)
 

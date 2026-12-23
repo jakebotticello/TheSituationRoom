@@ -12,7 +12,7 @@ import types
 import unittest
 from unittest import mock
 
-from room import config, db, mcp, registry, roomconfig, server, steward, steward_export, steward_link as link, steward_seat
+from room import config, db, mcp, parked, registry, roomconfig, server, steward, steward_export, steward_link as link, steward_seat
 from room.seatreg import SeatError
 from room.seating import Seating
 from room.store import Store
@@ -106,7 +106,9 @@ class Routes(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(out["data"]["requests"], {"unknown": "no request store on this daemon"})
         self.assertEqual(out["data"]["approvals"], {"unknown": "no approvals service on this daemon"})
-        roots = out["data"]["roots"]                  # the daemon's own resolved paths and identity, a fixed whitelist
+        park = out["data"]["park"]                    # P55-9 S2: the room's own park gate rides the state export; this fixture has no occupancy, so seats are unknown
+        self.assertEqual((park["v"], park["checked"], any(row.startswith("seats: ") for row in park["unknown"])), (1, list(parked.GATE_ITEMS), True))
+        roots =out["data"]["roots"]                  # the daemon's own resolved paths and identity, a fixed whitelist
         self.assertEqual(set(roots), {"room_id", "boot_id", "code_ref", "home", "chairs", "state"})
         self.assertEqual((roots["room_id"], roots["home"], roots["chairs"], roots["state"]),
                          (config.PROJECT, str(config.ROOM_HOME), str(config.CHAIRS_ROOT), str(config.STATE)))

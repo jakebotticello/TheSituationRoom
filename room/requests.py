@@ -44,7 +44,7 @@ import secrets
 import threading
 import time
 
-from . import commands, config, db, handoff_override, handoff_status, jsonstore, resolve, roles, roomconfig, steward_emit
+from . import chair_tmp, commands, config, db, handoff_override, handoff_status, jsonstore, resolve, roles, roomconfig, steward, steward_emit
 from .adapter import AdapterError
 from .occupancy import LEASE_IDLE_S, RECONCILE_MAX_S, Refused as OccupancyRefused
 from .snapshot import SnapshotError, snapshot_doc
@@ -52,6 +52,8 @@ from .snapshot import SnapshotError, snapshot_doc
 KINDS = ("handoff",)                      # slice 2 adds "tcp"
 SOURCES = ("self", "cockpit", "lifecycle")
 TERMINAL = frozenset({"wrapped", "cancelled", "refused", "failed"})
+SWEEP_EVERY_S = 900                       # P23-269 S2b: how often the pass starts a sweep of retired chair temp roots
+SWEEP_ROWS = 20                           # the most removed / kept rows one log entry carries
 
 
 class Refused(Exception):
@@ -78,6 +80,9 @@ class Requests:
         self._lock = threading.RLock()
         self._cursor = {}                  # request id -> the log rowid its evidence is read to (a restart re-reads)
         self._handoff_closed = set()       # accepted closures only; a restart re-derives these from steward_emit's log
+        self._swept = None                 # time.monotonic() when the last sweep was started; None until the first pass
+        self._sweeping = False             # one sweep in flight at a time
+        self._swept_kept = []              # the kept rows the last sweep logged: an unchanged set is not logged again
         self.status_of = lambda chair: None  # wired to live roster, turn and transcript in __main__
 
     # ---- the record ----------------------------------------------------------------------------------------------
@@ -270,10 +275,20 @@ class Requests:
         with self._lock:
             return copy.deepcopy(self._cached().get(rid))
 
-    def snapshot(self):
-        """Every request record, copied under the lock: the read-only view the Steward's state export projects."""
+    def snapshot(self, strict=False):
+        """Every request record, copied under the lock: the read-only view the Steward's state export projects. `strict` (the park gate's
+        read): an unreadable or malformed store raises instead of reading as empty; a store never written (no file) is no requests."""
         with self._lock:
-            return list(self._all().values())
+            if not strict:
+                return list(self._all().values())
+            try:
+                data = jsonstore.load(self.path, strict=True)
+            except FileNotFoundError:
+                return []
+            table = data.get("requests", {})
+            if not isinstance(table, dict) or not all(isinstance(r, dict) for r in table.values()):
+                raise ValueError("the request store is malformed")
+            return copy.deepcopy(list(table.values()))
 
     def open_for(self, chair):
         """The chair's requests not yet finished, oldest first."""
@@ -676,7 +691,11 @@ class Requests:
 
     # ---- the pass and the boot -------------------------------------------------------------------------------------
     def _handoff_alerts(self):
-        """Project OC episodes from the same evidence as the read. No recovery is performed; transport dedups by request."""
+        """Project OC episodes from the same evidence as the read. No recovery is performed; transport dedups by request. The
+        Steward room emits nothing (steward_emit.emit), so no opening is ever accepted and no closure could be recorded: its
+        pass would re-fold every failed request every bridge pass for a no-op, holding the GIL against every route."""
+        if steward.is_steward_room():
+            return
         failures = [e for e in self.room.store.bucket(*(("event", name) for name in (
             "request_failed", "request_refused", "handoff_exchange_incomplete", "handoff_unreconciled")))
                     if e.get("from") == "room" and ((e.get("meta") or {}).get("event") != "handoff_unreconciled"
@@ -702,7 +721,7 @@ class Requests:
                     self._handoff_closed.add(r["id"])
                 continue
             if arc not in arcs:
-                arcs[arc] = handoff_status.evidence(self.room.store, arc)
+                arcs[arc] = handoff_status.evidence(self.room.store, arc, kinds=handoff_status.ALERT_EVENTS)
             events = arcs[arc]
             alert = handoff_status.fold(r, events)["alert"]
             if alert["state"] == "none":
@@ -752,6 +771,48 @@ class Requests:
                     pass
                 self._update(r, doc_kept=False)
         self._handoff_alerts()
+        self._start_sweep()
+
+    def _start_sweep(self):
+        """P23-269 S2b: at most one sweep of retired chair temp roots every SWEEP_EVERY_S (a monotonic clock), on the stopper's thread so a large
+        delete never holds the bridge pass. The claim is taken under the lock; the filesystem work and the log write run outside it."""
+        with self._lock:
+            now = time.monotonic()
+            if self._sweeping or (self._swept is not None and now - self._swept < SWEEP_EVERY_S):
+                return
+            self._sweeping, self._swept = True, now
+        try:
+            self.occ.stopper(self._sweep_roots)
+        except Exception as err:                       # the thread would not start: the next window tries again, the pass goes on
+            self._sweep_done()
+            self._sweep_log("failed", [], [], f"the sweep did not start: {type(err).__name__}: {err}")
+
+    def _sweep_done(self):
+        with self._lock:
+            self._sweeping = False
+
+    def _sweep_roots(self):
+        removed, kept, failed = [], [], None
+        try:
+            removed, kept = chair_tmp.sweep(self.chairs_root or config.CHAIRS_ROOT)
+        except Exception as err:                       # a sweep failure only logs; the bridge and the lifecycle go on
+            failed = f"{type(err).__name__}: {err}"
+        finally:
+            self._sweep_done()
+        # a retired root still inside its 24 h window is the normal state, not news
+        kept = [k for k in kept if not k["why"].startswith("retired, not yet quiet")]
+        if failed or removed or kept != self._swept_kept:
+            self._swept_kept = kept
+            self._sweep_log("failed" if failed else "swept", removed, kept, failed)
+
+    def _sweep_log(self, outcome, removed, kept, why=None):
+        try:
+            db.record(self.room.log, self.room.store, frm="room", to=["room"], kind="system", arc=config.ROOM_ARC,
+                      body=f"chair temp sweep {outcome}: {len(removed)} removed, {len(kept)} kept" + (f" ({why})" if why else ""),
+                      meta={"event": "temp_sweep", "outcome": outcome, "removed": removed[:SWEEP_ROWS], "kept": kept[:SWEEP_ROWS],
+                            "removed_count": len(removed), "kept_count": len(kept), **({"why": why} if why else {})})
+        except Exception:                              # the log is the receipt; a failed write must not stop the pass
+            pass
 
     def restore(self):
         """At boot, after occupancy.restore: each unfinished request re-reads its evidence from where it was filed. One

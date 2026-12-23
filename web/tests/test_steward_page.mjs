@@ -14,7 +14,7 @@ const reply = (status, body) => ({status, ok: status >= 200 && status < 300, jso
 
 // the Steward card shows only what health reports, short shas, Eastern time
 { const html = stewardView(health);
-  for (const text of ["Running version", "eef6dbe5af2e", "Installed version", "Boot", "262ed66fbc8d", "Process", "36144", "Started"]) assert.ok(html.includes(text), text);
+  for (const text of ["Running Version", "eef6dbe5af2e", "Installed Version", "Boot", "262ed66fbc8d", "Process", "36144", "Started"]) assert.ok(html.includes(text), text);
   assert.ok(!html.includes(health.version), "full sha is shortened");
   assert.equal(fmtEt(health.started, "America/New_York"), "10/19/26 21:09");          // 2026-10-20T01:09:01Z (EDT), the cockpit's mm/dd/yy HH:MM in New York
   assert.equal(fmtEt(Date.UTC(2026, 0, 5, 17, 4) / 1000, "America/New_York"), "01/05/26 12:04");      // EST, and a 24-hour clock
@@ -34,8 +34,8 @@ for (const bad of [null, {}, {...health, boot_id: 5}, {...health, started: "now"
 { const flags = {letters: {on: true, source: "file"}, telegram: {on: false, source: "default"}, universal: {on: true, source: "env"},
                  canon: {on: false, source: "unknown"}};
   const html = settingsView({...health, flags});
-  for (const text of ["Switchboard flags", "Effective since this Steward start", "next Steward start", "Letters between rooms", "Telegram",
-                      "Universal docs", "Canon MCP", "from the flags file", "from a test override", "default", "source unknown"]) assert.ok(html.includes(text), text);
+  for (const text of ["Switchboard Flags", "Effective since this Steward start", "next Steward start", "Letters Between Rooms", "Telegram",
+                      "Universal Docs", "Canon MCP", "from the flags file", "from a test override", "default", "source unknown"]) assert.ok(html.includes(text), text);
   assert.equal(html.match(/class="up">on</g).length, 2); assert.equal(html.match(/class="down">off</g).length, 2);
   const old = settingsView(health);
   assert.match(old, /Unavailable: this Steward does not report its flags/); assert.doesNotMatch(old, /\b(on|off)</);
@@ -218,7 +218,7 @@ for (const bad of [null, {}, {...health, boot_id: 5}, {...health, started: "now"
     updates: [{update_id: 8, dest_room: "tsar", state: "queued", spool_updated_at: "2026-10-20T13:01:00Z"}]}]};
   assert.deepEqual(await queueCard(async () => reply(404, {error: "no such route"}), load), {hidden: true, html: ""});
   const ok = await queueCard(async () => reply(200, snapshot), load);
-  assert.equal(ok.hidden, false); assert.match(ok.html, /Telegram queue/); assert.match(ok.html, /Saved offset: 7/); assert.match(ok.html, /<td>tsar<\/td>/);
+  assert.equal(ok.hidden, false); assert.match(ok.html, /Telegram Queue/); assert.match(ok.html, /Saved offset: 7/); assert.match(ok.html, /<td>tsar<\/td>/);
   for (const [name, fetchFn, pattern] of [["401", async () => reply(401, {error: "not under the cockpit frame"}), /Unavailable: not under the cockpit frame/],
       ["503", async () => reply(503, {error: "telegram queue unreadable"}), /Unavailable: telegram queue unreadable/],
       ["network", async () => { throw new Error("connection refused"); }, /Unavailable: connection refused/],
@@ -232,10 +232,15 @@ for (const bad of [null, {}, {...health, boot_id: 5}, {...health, started: "now"
 // is 'none') and no message box: the owner talks to the Steward in its own window
 { const here = new URL("../switchboard/", import.meta.url);
   const page = readFileSync(new URL("steward.html", here), "utf8"), consolePage = readFileSync(new URL("console.html", here), "utf8");
-  assert.match(page, /<script type="module" src="\/steward\.mjs"><\/script>/);
-  assert.doesNotMatch(page.replace(/<script type="module" src="[^"]*"><\/script>/, ""), /<script/i);
+  const moduleTag = /<script type="module" blocking="render" src="\/steward\.mjs"><\/script>/;
+  assert.match(page.match(/<head>[\s\S]*?<\/head>/)[0], moduleTag);
+  assert.doesNotMatch(page.replace(moduleTag, ""), /<script/i);
   for (const href of ["/console", "/console#projects", "/steward"]) assert.match(page, new RegExp(`<a [^>]*href="${href}"[^>]*>`));
-  for (const id of ["agent-card", "steward-seat", "steward-settings", "steward-restart", "steward-card", "settings-card", "rooms-card"]) assert.match(page, new RegExp(`<section class="card" id="${id}">`));
+  // the pairs in order (P53-7): agent, seat | service, restart | settings, flags | rooms | queue, under the page's own title
+  assert.deepEqual([...page.matchAll(/<section class="card" id="([\w-]+)"/g)].map((m) => m[1]),
+                   ["agent-card", "steward-seat", "steward-card", "steward-restart", "steward-settings", "settings-card", "rooms-card", "telegram-queue"]);
+  assert.match(page, /<main class="steward-grid">\s*<h1>Steward<\/h1>/);
+  assert.match(stewardView(health), /^<h2>Steward Service<\/h2>/);
   assert.doesNotMatch(page, /<(form|textarea|input|button)\b/i);
   assert.doesNotMatch(readFileSync(new URL("steward.mjs", here), "utf8"), /<(form|textarea)\b/i);
   assert.match(consolePage, /<a [^>]*href="\/steward"[^>]*>Steward<\/a>/);

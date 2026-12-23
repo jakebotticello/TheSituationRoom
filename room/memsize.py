@@ -4,8 +4,11 @@ never an event body, id or meta value. It never starts tracemalloc; it reports w
 Sizes are `sys.getsizeof` summed over everything an object reaches, each object once (a string shared by two events is
 counted once, under whichever is walked first). Two views of the same hot events, so a cap decision is not skewed by MAIL
 absorbing another kind's bytes: BY_KEY attributes to the first index key that reaches an event (keys walked largest first),
-BY_KIND groups by the event's own meta.event (else its kind), which does not depend on the index. Every printed event or key
-name comes from KNOWN_EVENTS or a fixed word; anything else is summed as `other` (no metadata value reaches the answer). Whatever is not counted here
+BY_KIND sums those same per-event sizes by the event's own meta.event (else its kind). The grouping is the event's own, but
+the event credited with a string that events share is the one the BY_KEY walk reaches first (largest key first), so BY_KIND's
+bytes depend on the index that far; an event under no key is walked last, on its own. Every printed event or key
+name comes from KNOWN_EVENTS or a fixed word; anything else is summed as `other` (no metadata value reaches the answer). The live events table's own shell is counted as
+`structures.events_table_shell`; the compact copy `dict(store.events)` made for the walk is scratch and is not. Whatever is not counted here
 is `unattributed`: this process's private bytes minus the counted parts. It is not proven non-hot, and the gc census beside it
 (containers only; str and bytes are not gc-tracked) is the only break-out of it.
 """
@@ -18,7 +21,11 @@ import threading
 import tracemalloc
 import types
 
+from .relay import RelayRow
+from .store import Store
+
 TOP = 25
+EVICTABLE = "evictable"          # the guard word for an event `Store.evict_guard` lets go: none failed
 # The only event names the output may print (the room's own lifecycle vocabulary); any other meta.event or event key is
 # summed under OTHER, so no metadata value from a row can reach the answer. A new event name shows as `other` until added.
 KNOWN_EVENTS = frozenset("""
@@ -26,10 +33,10 @@ abort_replay anchor_due anchor_missed anchor_served approval approval_dismissed 
 approval_overrule approval_overrule_consumed approval_overrule_expired approval_pending awaiting_proof batch batch_acked
 batch_bound batch_claim batch_receipt batch_sent batch_settled board boot boot_ack_refused boot_resume_failed
 boot_vendor_error booted cap_flap cap_unknown capped carry_over carry_over_consumed carry_over_late carry_read change
-change_landed changelog_baseline changelog_rendered close cmds codex_ledger_closed codex_orphan_stop_failed
+change_landed changelog_baseline changelog_rendered claude_turn close cmds codex_ledger_closed codex_orphan_stop_failed
 codex_orphan_stopped codex_thread_archive config_applied death_told declined delivered desk_lease detached directive
 directive_jake exited fable fable_due failed final_response frame_action guest_added guest_claimed guest_invited
-guest_revoked guest_wake guest_wake_failed guest_wake_gave_up guest_wake_set guest_wake_stalled guest_wake_unarmed
+guest_revoked guest_wake guest_wake_capped guest_wake_failed guest_wake_gave_up guest_wake_set guest_wake_stalled guest_wake_unarmed
 handoff_exchange_incomplete
 handoff_exchange_prompt handoff_failed handoff_lease_closed handoff_lease_granted handoff_manifest handoff_reconcile_open
 handoff_recovery handoff_refused handoff_reviewed handoff_reviewed_late handoff_reviewing handoff_unreconciled ignition
@@ -77,7 +84,8 @@ def deep(obj, seen, large=None, plain=False):
             large[0] += size
         if isinstance(o, dict):
             stack.extend(o.keys())
-            stack.extend(o.values())
+            # A relay row's own values() answers a decoded copy; what it STORES is what memory holds.
+            stack.extend(dict.values(o) if isinstance(o, RelayRow) else o.values())
         elif isinstance(o, (list, tuple, set, frozenset)):
             stack.extend(o)
         elif not plain and hasattr(o, "__dict__") and not isinstance(o, (type, types.ModuleType)) and not callable(o):
@@ -264,12 +272,16 @@ def allocator_stats():
 def read(store, private_bytes=None, top=TOP, room=None):
     """-> the measurement dict. The lock is held only to copy containers; the walk runs outside it.
     The allocator summary, the set and dict census and the gc census are taken FIRST, before the walk's `seen` sets (millions of
-    ids, hundreds of MB) and copies exist; `probe_scratch` says how big that scratch grows. The census still builds its own lists
+    ids, hundreds of MB) and copies exist; `probe_scratch` says how big that scratch grows. The hot events are walked once:
+    `by_kind_meta_event` sums each event's first-visit bytes from the by_key walk (see the module docstring). The census still builds its own lists
     and tuples while it runs, so an owner label may name that bookkeeping (a row owned by `unowned` or `deep` is not proof of
     anything). `split` divides this process's private bytes into the pymalloc arenas, the event objects over 512 B (malloc), and
     the rest; the parts are measured at different moments (private first), so read them as sizes, not an identity.
     `room`'s ROOT_PATHS containers are walked last with the same `seen` as the Store, so a byte is counted once. If a walk
-    raises mid-root, `seen` keeps its partial ids, so later roots can undercount (the same caveat as the folds)."""
+    raises mid-root, `seen` keeps its partial ids, so later roots can undercount (the same caveat as the folds).
+    `evict_guards` splits each capped key's hot events by the first SHAPE guard `Store.evict_guard` says they fail (`evictable`:
+    none). Its bytes are the by_key walk's first-visit bytes, so one shared event's bytes land under one key only; they are not
+    an exclusive owner's size. A hold, a witness or a cap keeps an event hot beside its guard and is not shown here."""
     try:
         from . import shim
         process = shim.process_memory()
@@ -288,16 +300,25 @@ def read(store, private_bytes=None, top=TOP, room=None):
         parts = {name: getattr(store, name) for name in STRUCTS if hasattr(store, name)}
         folds = {name: state for name, (_, state) in store._eager.items()}
         copies = {name: (dict(v) if isinstance(v, dict) else v) for name, v in parts.items()}
+        capped, paired = frozenset(store._evict), frozenset(store._paired)
+        shell = sys.getsizeof(store.events)                          # the LIVE table: `events` above is a compact probe copy
     seen = {id(store), id(store.cold), id(store.lock), id(events)}
     by_key, by_kind, total, large = {}, {}, 0, [0]
+    guards = {}                                                      # capped key label -> {first failing shape guard: (rows, bytes)}
+    sizes = {}                                                       # event id -> the bytes its first visit counted
     for key, ids in sorted(keys.items(), key=lambda kv: -len(kv[1])):
-        n = sum(deep(events[i], seen, large) for i in ids if i in events)
+        n = 0
+        for i in ids:
+            if i not in events:
+                continue
+            b = deep(events[i], seen, large)
+            sizes.setdefault(i, b)                                   # a later key's visit of the same event counts 0
+            n += b
+            if key in capped:                                        # the same classifier `Store._evictable` uses
+                _add(guards.setdefault(_label(key), {}), Store.evict_guard(events[i], key, paired) or EVICTABLE, 1, b)
         _add(by_key, _label(key), len(ids), n)
         total += n
-    kseen = {id(store), id(store.cold), id(store.lock), id(events)}
-    for ev in events.values():
-        _add(by_kind, _kind_of(ev), 1, deep(ev, kseen))
-    structures, folded = {}, {}
+    structures, folded = {"events_table_shell": shell}, {}
     for name, value in copies.items():
         try:
             structures[name] = deep(value, seen)
@@ -310,11 +331,15 @@ def read(store, private_bytes=None, top=TOP, room=None):
             folded[name] = CHANGED
     runtime = roots_bytes(room, seen) if room is not None else {}
     counted = total + sum(v for v in (*structures.values(), *folded.values(), *runtime.values()) if isinstance(v, int))
+    for i, ev in events.items():                # after `counted`: an event under no key is walked only now, and never counted
+        _add(by_kind, _kind_of(ev), 1, sizes[i] if i in sizes else deep(ev, seen))
     arenas = allocator.get("bytes in allocated arenas")
     out = {"hot_events": len(events), "events_bytes": total, "events_large_object_bytes": large[0],
-           "probe_scratch": {"seen_members": len(seen), "kseen_members": len(kseen)},
+           "probe_scratch": {"seen_members": len(seen)},
            "by_key_first_key_attribution": _ranked(by_key, top),
-           "by_kind_meta_event": _ranked(by_kind, top), "structures": structures, "folds": folded, "runtime_roots": runtime,
+           "by_kind_meta_event": _ranked(by_kind, top),
+           "evict_guards": {label: _ranked(rows, top) for label, rows in guards.items()},
+           "structures": structures, "folds": folded, "runtime_roots": runtime,
            "counted_bytes": counted,
            "gc_containers_by_type": _ranked(census, top), "threads": threading.active_count(),
            "tracemalloc": ({"tracing": True, "current": tracemalloc.get_traced_memory()[0],

@@ -24,7 +24,7 @@ from . import projectmap, resolve
 CANDIDATES_MAX = 10_000
 FILE_BYTES = 1 << 20
 BUILD_BYTES = 32 << 20
-BUDGET_S = 15.0
+BUDGET_S = 40.0                    # each of the inventory and parse windows; a full build of this repo measured 18.8 s (parse about 17.8)
 DEFS_PER_FILE = 300
 SKIP_DIRS = frozenset((".git", "_scratch", "trash", "node_modules", "__pycache__", ".venv", "dist", "build"))
 VENDOR_DIRS = frozenset(("vendor", "xterm"))
@@ -45,8 +45,10 @@ def _line(text, pos):
 
 # ---- inventory ----
 
-def _disposition(root, rel, mark):
-    """('skip', reason) | ('missing',) | ('ok', bytes) for one candidate path."""
+def _disposition(root, rel, mark, root_real, secrets):
+    """('skip', reason) | ('missing',) | ('ok', bytes) for one candidate path. root_real and secrets are the project's canonical
+    root and the secret-folder tuple, read once per inventory: both are the same for every file, and rebuilding them per file
+    cost about 12 s of this repo's 13.5 s inventory."""
     parts = rel.split("/")
     if SKIP_DIRS.intersection(parts):
         return ("skip", "excluded-directory")
@@ -60,9 +62,9 @@ def _disposition(root, rel, mark):
     if "D" in mark or not os.path.lexists(target):
         return ("missing",)
     real = resolve.real(str(target))
-    if not resolve.inside(real, resolve.real(str(root))):
+    if not resolve.inside(real, root_real):
         return ("skip", "escaping-link")
-    if any(resolve.inside(real, secret) for secret in resolve.secret_roots()):
+    if any(resolve.inside(real, secret) for secret in secrets):
         return ("skip", "credential")
     try:
         size = target.stat().st_size
@@ -83,6 +85,7 @@ def inventory(repo, deadline=None):
         out["head"] = git("rev-parse", "HEAD").strip() or None
     except projectmap.GitError:
         out["head"] = None
+    root_real, secrets = resolve.real(str(root)), resolve.secret_roots()
     limit = time.monotonic() + BUDGET_S
     for i, item in enumerate(listing["files"]):
         rel, mark = item["path"], item["mark"]
@@ -92,7 +95,7 @@ def inventory(repo, deadline=None):
         if time.monotonic() > max(limit, git.deadline):
             out["skipped"]["time-budget"] = out["skipped"].get("time-budget", 0) + 1
             continue
-        got = _disposition(root, rel, mark)
+        got = _disposition(root, rel, mark, root_real, secrets)
         if got[0] == "skip":
             out["skipped"][got[1]] = out["skipped"].get(got[1], 0) + 1
         elif got[0] == "missing":

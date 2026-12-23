@@ -17,7 +17,7 @@ function BoardList({store, state}: {store: WorkspaceStore; state: WorkspaceState
   return (
     <ul className="cb-list">
       <li><button type="button" disabled={state.opening} onClick={() => void store.create({kind: "plan"})}>New board</button></li>
-      <li><button type="button" aria-current={!open} onClick={() => void store.open()}>Repository overview</button></li>
+      <li><button type="button" aria-current={!open} onClick={() => void store.open()}>Repository Overview</button></li>
       {state.boards.filter((board) => !board.trashed).map((board) => (
         <li key={board.id}>
           <button type="button" aria-current={board.id === open} onClick={() => void store.open(board.id)}>
@@ -53,7 +53,7 @@ function Header({store, state, drawer, toggle}: {
     <header className="cb-head">
       <button type="button" className="cb-drawer-toggle" aria-expanded={drawer === "catalog"} onClick={() => toggle("catalog")}>Boards</button>
       <div className="cb-identity">
-        <strong>{record ? record.document.title : "Repository overview"}</strong>
+        <strong>{record ? record.document.title : "Repository Overview"}</strong>
         <span>{document ? `${document.project.repo} · ${document.project.arc}` : store.bridge.arc || "no project"}</span>
         <span>{document ? `${describeTarget(document.target)} · ${describePins(document.pins)}` : "revision not read yet"}</span>
         <span>{revision}{store.readOnly && " · read-only"}{state.trashed && " · in Trash"}{state.opening && " · opening…"}</span>

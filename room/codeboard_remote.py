@@ -24,15 +24,14 @@ class LocalPulls:
         head, merge = found = [codeboard_source.commit_id(root, ref) for ref in refs]
         missing = [ref for ref, commit in zip(refs, found) if commit is None]
         if missing:
-            specs = " ".join(f"+{ref}:{ref}" for ref in refs)
             codeboard_source.refuse("unavailable", f"{self.name}: {' and '.join(missing)} not in '{repo}', and the room "
-                                                   f"fetches nothing; run git fetch <remote> {specs} yourself, or use "
+                                                   "fetches nothing (a shell git fetch is denied in the room); use "
                                                    "a commits board")
         # `merge` is an id from here on: a ref that moves meanwhile changes nothing in this answer
         parents = codeboard_source.git(root, "rev-list", "--parents", "-n", "1", merge).decode("ascii").split()[1:]
         if len(parents) != 2 or parents[1] != head:
             codeboard_source.refuse("unavailable", f"{self.name}: {refs[1]} ({merge}) does not have {refs[0]} ({head}) "
-                                                   "as its second parent; fetch both again, or use a commits board")
+                                                   "as its second parent; the two refs in this repository disagree, so use a commits board")
         said = f"{SNAPSHOT} (head {head}, merge {merge}, base parent {parents[0]}; fetch time unknown)"
         return {"base": parents[0], "head": head, "title": said, "note": said}
 

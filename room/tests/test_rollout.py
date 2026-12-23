@@ -16,6 +16,7 @@ import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from unittest import mock
 
 from room import config, db, mcp, rollout, server
 from room.server import make_server
@@ -27,7 +28,7 @@ X1 = "019c0000-0000-7000-8000-000000000001"
 
 
 def render(name, since=0):
-    return TranscriptTailer(rollout.compact_line).read(str(FX / name), since, 2000)["lines"]
+    return TranscriptTailer(rollout.compact_line, raw_call_id=rollout.raw_call_id).read(str(FX / name), since, 2000)["lines"]
 
 
 def texts(lines):
@@ -95,6 +96,124 @@ class RenderTest(unittest.TestCase):
         """The item (line 2) follows its raw call (line 1); a page from line 2 must not draw the call again."""
         t = texts(render("direct_mcp_excerpt.jsonl", since=2))
         self.assertEqual(sum(x.startswith("[tool_use") for x in t), 1)          # only the second call's raw line
+
+    def test_prefix_and_page_readers_keep_independent_positions_across_checkpoints(self):
+        raw = {"type": "response_item", "payload": {"type": "function_call", "call_id": "earlier-call",
+                                                      "name": "fixture", "arguments": "{}"}}
+        records = [raw] + [{"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "AgentMessage", "id": f"message-{n}", "content": [{"text": f"line {n}"}]}}}
+            for n in range(1, 600)]
+        records.append({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "McpToolCall", "id": "earlier-call", "server": "fixture", "tool": "fixture"}}})
+        records += [{"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "AgentMessage", "id": f"after-{n}", "content": [{"text": f"after {n}"}]}}}
+            for n in range(3)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "prefix.jsonl")
+            path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+            warm = TranscriptTailer(rollout.compact_line, raw_call_id=rollout.raw_call_id)
+            warm.read(str(path), limit=2)
+            got = warm.read(str(path), since=599, limit=3)
+            self.assertEqual((got["cursor"], got["total"]), (603, 604))
+            self.assertEqual(texts(got["lines"]), ["line 599", "after 0", "after 1"])
+            self.assertEqual(warm._files[str(path)]["_calls"], {"earlier-call"})
+            self.assertNotIn("lines", warm._files[str(path)])
+            cold = TranscriptTailer(rollout.compact_line, max_bytes=0, raw_call_id=rollout.raw_call_id)
+            self.assertEqual(cold.read(str(path), since=599, limit=3)["lines"], got["lines"])
+            self.assertEqual((cold._files, cold._locks), ({}, {}))
+
+    def test_repeated_late_pages_read_only_the_checkpoint_window(self):
+        records = [{"type": "response_item", "payload": {"type": "function_call", "call_id": "earlier",
+                                                           "name": "fixture", "arguments": "{}"}}]
+        records += [{"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "AgentMessage", "id": f"message-{n}", "content": [{"text": str(n)}]}}} for n in range(1, 4096)]
+        records += [{"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "McpToolCall", "id": "earlier", "server": "fixture", "tool": "fixture"}}},
+            {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": "AgentMessage", "id": "last", "content": [{"text": "last"}]}}}]
+        reads, real_open = [], open
+
+        class Counted:
+            def __init__(self, reader):
+                self.reader = reader
+
+            def __getattr__(self, name):
+                return getattr(self.reader, name)
+
+            def __enter__(self):
+                self.reader.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.reader.__exit__(*args)
+
+            def readline(self, *args):
+                row = self.reader.readline(*args)
+                reads.append(len(row))
+                return row
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "long.jsonl")
+            path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+            tailer = TranscriptTailer(rollout.compact_line, raw_call_id=rollout.raw_call_id)
+            tailer.read(str(path), limit=1)
+            for _ in range(2):
+                reads.clear()
+                with mock.patch("builtins.open", side_effect=lambda *a, **kw: Counted(real_open(*a, **kw))):
+                    got = tailer.read(str(path), since=4090, limit=10)
+                self.assertEqual(texts(got["lines"]), [str(n) for n in range(4090, 4096)] + ["last"])
+                self.assertLess(len(reads), 270, "a warm late page must not read its whole prefix")
+
+    def test_appended_ids_are_indexed_once_after_the_line_completes(self):
+        raw = json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "new-call",
+                          "name": "fixture", "input": "ARG_CONTENT_MARKER" * 100}}).encode() + b"\n"
+        item = {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "McpToolCall", "id": "new-call", "server": "fixture", "tool": "fixture"}}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "append.jsonl")
+            path.write_bytes(raw[:-2])
+            collector = mock.Mock(wraps=rollout.raw_call_id)
+            tailer = TranscriptTailer(rollout.compact_line, raw_call_id=collector)
+            self.assertEqual(tailer.read(str(path))["total"], 0)
+            collector.assert_not_called()
+            with path.open("ab") as output:
+                output.write(raw[-2:] + (json.dumps(item) + "\n").encode())
+            got = tailer.read(str(path))
+            self.assertEqual((got["total"], len(got["lines"])), (2, 1))
+            self.assertEqual(collector.call_count, 2)
+            entry = tailer._files[str(path)]
+            self.assertEqual(entry["_calls"], {"new-call"})
+            self.assertNotIn("ARG_CONTENT_MARKER", repr(entry))
+            retained_bytes = tailer.stats()["cache_bytes"]
+            collector.reset_mock()
+            self.assertEqual(tailer.read(str(path), since=1)["lines"], [])
+            collector.assert_not_called()
+            self.assertEqual(tailer.stats()["cache_bytes"], retained_bytes)
+
+    def test_replacement_and_truncation_discard_the_old_ids(self):
+        def call(identity):
+            return {"type": "response_item", "payload": {"type": "function_call", "call_id": identity,
+                                                          "name": "fixture", "arguments": "{}"}}
+
+        def item(identity):
+            return {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": "McpToolCall", "id": identity, "server": "fixture", "tool": "fixture"}}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "reset.jsonl")
+            for reset in ("truncate", "replace"):
+                with self.subTest(reset=reset):
+                    path.write_text("".join(json.dumps(call("old")) + "\n" for _ in range(20)), encoding="utf-8")
+                    tailer = TranscriptTailer(rollout.compact_line, raw_call_id=rollout.raw_call_id)
+                    tailer.read(str(path))
+                    content = "".join(json.dumps(row) + "\n" for row in (call("new"), item("old"), item("new")))
+                    replacement = pathlib.Path(directory, "replacement.jsonl") if reset == "replace" else path
+                    replacement.write_text(content, encoding="utf-8")
+                    if reset == "replace":
+                        os.replace(replacement, path)
+                    got = tailer.read(str(path))
+                    self.assertEqual(tailer._files[str(path)]["_calls"], {"new"})
+                    self.assertEqual(sum(text.startswith("[tool_use") for text in texts(got["lines"])), 2)
 
     def test_an_unknown_item_type_is_named_not_dropped(self):
         d = {"timestamp": "2026-09-23T16:00:00Z", "type": "event_msg",

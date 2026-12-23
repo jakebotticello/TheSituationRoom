@@ -28,12 +28,15 @@ Who acks: the hook that printed a batch leaves a stamp, and the next PostToolUse
 (Claude; a Stop only fires on a clean stop, so an interrupt or an API error acks nothing); a Codex batch acks on the first
 item or a completed turn of the turn it rode in (`settle_progress`); an inbox read that takes its ids makes it moot.
 """
+import collections
 import hashlib
 import sqlite3
 import time
 
-from . import bridge, db, projections, roomconfig
+from . import bridge, db, projections, roomconfig, scanprobe
 
+BY_ID_KEEP = 1000        # batches kept in `_Batches.by_id`: eviction's hot-event window (CAP + HYSTERESIS); an older one is read from the log
+CLOSED_WORD = 1024       # batch numbers per int in `_Closed.words`
 LEGACY = "hook"          # the transport every chair has until a coordinator fences and enables another (epoch 0)
 CAP_CHARS = 9_000         # Claude Code cuts additionalContext at 10,000 characters (hooks reference): a file path and a preview
 OVERFLOW = "{n} more: call mcp__room__inbox"
@@ -53,26 +56,43 @@ def _key(chair):
 # ---- the ledger's projections (oc#175): each folds one kind of record once, then only what is appended (room/projections.py).
 # The lookups below read them, so none walks a kind's whole bucket. All READ ONLY: the sets and dicts are live.
 class _Closed(projections.Eager):
-    """The batch ids something closed: an ack, a settle (its ids are now delivery unknown) or a human release."""
-    STATE_VERSION = 1
+    """The batch ids something closed: an ack, a settle (its ids are now delivery unknown) or a human release. Every one is
+    kept for the life of the log, so an id `room:<n>` is one bit (bit n % CLOSED_WORD of words[n // CLOSED_WORD]) in place of a
+    string; any other id is kept whole in `odd`."""
+    STATE_VERSION = 2                                # 2: bits in place of a set of strings
 
     def __init__(self, store):
-        self.ids = set()
+        self.words, self.odd = {}, set()
 
     def prepare(self, e):
         batch_id = _m(e).get("batch_id")
         hash(batch_id)
-        return lambda: self.ids.add(batch_id)
+        n = projections._number(batch_id)
+        if n is None:
+            return lambda: self.odd.add(batch_id)
+        word, bit = divmod(n, CLOSED_WORD)
+
+        def apply():
+            self.words[word] = self.words.get(word, 0) | 1 << bit
+        return apply
+
+    def has(self, batch_id):
+        n = projections._number(batch_id)
+        if n is None:
+            return batch_id in self.odd
+        word, bit = divmod(n, CLOSED_WORD)
+        return bool(self.words.get(word, 0) >> bit & 1)
 
 
 class _Batches(projections.Eager):
-    """Every `batch` by id, and each chair's newest. Each is a small record, {"id", "meta"} with only the meta fields the
-    readers use (generation, session, ids, more, body_sha256, transport, epoch), never the event dict: `batch` events are
-    folded as they are appended and may then be evicted from the Store (orch#99 S1)."""
+    """The last BY_ID_KEEP `batch`es by id (insertion order, never refreshed by a read), and each chair's newest. Each is a
+    small record, {"id", "meta"} with only the meta fields the readers use (generation, session, ids, more, body_sha256,
+    transport, epoch), never the event dict: `batch` events are folded as they are appended and may then be evicted from the
+    Store (orch#99 S1). A batch older than the window is not here: unresolved() reads its ids from the log by id (_batch_ids)."""
     KEPT = ("generation", "session", "ids", "more", "body_sha256", "transport", "epoch")
 
     def __init__(self, store):
-        self.by_id, self.newest = {}, {}
+        self.by_id, self.newest = collections.OrderedDict(), {}
 
     def prepare(self, e):
         m = _m(e)
@@ -82,14 +102,20 @@ class _Batches(projections.Eager):
 
         def apply():
             self.by_id[rec["id"]] = self.newest[chair] = rec
+            while len(self.by_id) > BY_ID_KEEP:
+                self.by_id.popitem(last=False)
         return apply
 
 
 class _Claims:
-    """Each chair's `batch_claim`s in log order, and the first claim of each batch."""
+    """Each chair's `batch_claim`s in log order, and the first claim of each batch. `cursor` is chair -> (how many of its claims
+    unresolved() has looked at, those of them still open): a closed batch never reopens, so a call looks only at what was
+    appended since and at what was open. It is read and written under store.lock, which every add runs under. `ids` is chair ->
+    {batch id: the mail ids that batch carries} for the open claims only (a batch's ids never change): _batch_ids fills it after
+    a lookup that succeeded, and _open_claims drops the batches that closed."""
 
     def __init__(self, store):
-        self.by_chair, self.first = {}, {}
+        self.by_chair, self.first, self.cursor, self.ids = {}, {}, {}, {}
 
     def add(self, e):
         self.by_chair.setdefault(_key(_m(e).get("chair")), []).append(e)
@@ -130,48 +156,53 @@ class _Newest:
 
 
 class _Sent(projections.Eager):
-    """batch id -> the meta of its newest `batch_sent`."""
+    """batch id -> (turn, body_sha256) of its newest `batch_sent`: the two fields settle_progress reads."""
 
     def __init__(self, store):
-        self.meta = {}
+        self.by_id = {}
 
     def prepare(self, e):
-        batch_id, meta = _m(e).get("batch_id"), dict(_m(e))
+        m = _m(e)
+        batch_id, sent = m.get("batch_id"), (m.get("turn"), m.get("body_sha256"))
         hash(batch_id)
 
         def apply():
-            self.meta[batch_id] = meta
+            self.by_id[batch_id] = sent
         return apply
 
 
+def _add_turn(turns, e):
+    """-> the apply that files the event's turn under its chair in `turns`, {chair: set of turns}. A set per chair holds one
+    chair string for all of its turns, where a (chair, turn) tuple per entry held its own."""
+    chair, turn = _key(_m(e).get("chair")), _m(e).get("turn")
+    hash(chair), hash(turn)
+    return lambda: turns.setdefault(chair, set()).add(turn)
+
+
 class _Items(projections.Eager):
-    """(chair, turn) pairs with an `item` the model made: not the `userMessage` that is the wake's own input."""
-    STATE_VERSION = 2                                # 2: the chair is its canonical key (_key)
+    """Each chair's turns with an `item` the model made: not the `userMessage` that is the wake's own input."""
+    STATE_VERSION = 3                                # 2: the chair is its canonical key (_key); 3: a set of turns per chair
 
     def __init__(self, store):
-        self.turns = set()
+        self.turns = {}
 
     def prepare(self, e):
         if _m(e).get("item") == "userMessage":
             return lambda: None
-        pair = (_key(_m(e).get("chair")), _m(e).get("turn"))
-        hash(pair)
-        return lambda: self.turns.add(pair)
+        return _add_turn(self.turns, e)
 
 
 class _Completed(projections.Eager):
-    """(chair, turn) pairs with a completed `turn`."""
-    STATE_VERSION = 2                                # 2: the chair is its canonical key (_key)
+    """Each chair's turns with a completed `turn`."""
+    STATE_VERSION = 3                                # 2: the chair is its canonical key (_key); 3: a set of turns per chair
 
     def __init__(self, store):
-        self.turns = set()
+        self.turns = {}
 
     def prepare(self, e):
         if _m(e).get("status") != "completed":
             return lambda: None
-        pair = (_key(_m(e).get("chair")), _m(e).get("turn"))
-        hash(pair)
-        return lambda: self.turns.add(pair)
+        return _add_turn(self.turns, e)
 
 
 def _fold(store, kind, make, name=None):
@@ -179,7 +210,7 @@ def _fold(store, kind, make, name=None):
 
 
 def _is_closed(store, batch_id):
-    return any(batch_id in _fold(store, k, _Closed).ids for k in ("batch_acked", "batch_settled", "batch_released"))
+    return any(_fold(store, k, _Closed).has(batch_id) for k in ("batch_acked", "batch_settled", "batch_released"))
 
 
 def _open(store, chair, generation, session):
@@ -245,21 +276,73 @@ def _stage(store, held):
             else "claimed" if _claim_of(store, held["id"]) else "offered")
 
 
-def unresolved(store, chair):
+def _batch_ids(store, chair, batch_id, probe=None):
+    """The mail ids a batch carries: from the open claims' memo, else the window, else the batch event itself (Store.get: hot, or
+    the evicted row read from SQLite). A batch found nowhere raises: an attempt that cannot be read must never be dropped from
+    unresolved(), or dispatch would go on and resend mail the model may already have. Only a lookup that succeeded is memoised
+    (per chair, in the open claims' fold state, never on the event),
+    so a first read of a missing batch raises every time. The cold read runs with no lock held: store.lock covers only the
+    quick memo read and write, so a wait on the log's writer lock never becomes a stall of the whole Store."""
+    with store.lock:
+        memo = _fold(store, "batch_claim", _Claims).ids.setdefault(_key(chair), {})
+        known = memo.get(batch_id)
+    if known is not None:
+        if probe is not None:
+            probe.counts["hit"] += 1
+        return list(known)
+    rec = _fold(store, "batch", _Batches).by_id.get(batch_id)
+    if rec is None and probe is not None:
+        probe.counts["miss"] += 1
+    ev = rec if rec is not None else store.get(batch_id) if probe is None else store.get(batch_id, probe)
+    if ev is None:
+        raise KeyError(f"batch {batch_id} is named by an open claim and is in neither the window nor the log")
+    ids = tuple(_m(ev).get("ids") or ())
+    with store.lock:
+        return list(memo.setdefault(batch_id, ids))      # a racing first read keeps the first writer's tuple
+
+
+def _open_claims(store, chair, probe=None):
+    """The chair's `batch_claim`s whose batch nothing has closed, in log order: the claims already open at the last look plus
+    those appended since, each tested once more. All under store.lock, so a claim appended between the slice and the cursor
+    cannot be passed over. A call costs O(open + new), where it was O(every claim the chair ever made); the first after a boot or
+    a Fold rebuild still looks at them all once. It also drops the memoised ids of batches that closed. A probe times the wait for
+    the lock apart from the work under it (room/scanprobe.py)."""
+    key = _key(chair)
+    with scanprobe.held(store.lock, probe, "unresolved", "scan", chair):
+        claims = _fold(store, "batch_claim", _Claims)
+        seen, kept = claims.cursor.get(key, (0, ()))
+        every = claims.by_chair.get(key, ())
+        now = len(every)
+        kept = [c for c in (*kept, *every[seen:now]) if not _is_closed(store, _m(c)["batch_id"])]
+        claims.cursor[key] = (now, kept)
+        memo, live = claims.ids.get(key, {}), {_m(c)["batch_id"] for c in kept}
+        for batch_id in [b for b in memo if b not in live]:
+            del memo[batch_id]
+        return list(kept)
+
+
+def unresolved(store, chair, probe=None):
     """-> [{batch_id, claim_id, stage, age_s, bound, ids}] for this chair's native attempts nothing has closed, across
     generations and sessions: a successor inherits them. stage is claimed, accepted or needs_resolve (an ambiguous receipt);
     bound is whether its claim line has been seen in a turn, ids the mail the batch carries. They block new mail (make) and
-    leave only by a bound answer (settled) or a recorded human release."""
-    batches_by_id, out = _fold(store, "batch", _Batches).by_id, []
-    for c in list(_fold(store, "batch_claim", _Claims).by_chair.get(_key(chair), ())):
+    leave only by a bound answer (settled) or a recorded human release. A probe (room/scanprobe.py) is told the open claims
+    and the seconds of the row work after the scan."""
+    out = []
+    claims = _open_claims(store, chair, probe)
+    started = time.perf_counter()
+    for c in claims:
         m = _m(c)
-        if _is_closed(store, m["batch_id"]):
-            continue
-        stage = _stage(store, batches_by_id[m["batch_id"]])
+        ids = _batch_ids(store, chair, m["batch_id"], probe)    # first: a claim whose batch cannot be read raises, it is never skipped
+        stage = _stage(store, {"id": m["batch_id"]})
         ts = bridge.epoch_of(c)
         out.append({"batch_id": m["batch_id"], "claim_id": c["id"], "stage": "needs_resolve" if stage == "ambiguous" else stage,
                     "age_s": None if ts is None else max(0, int(time.time() - ts)),
-                    "bound": _turn_of(store, c["id"]) is not None, "ids": _m(batches_by_id[m["batch_id"]]).get("ids") or []})
+                    "bound": _turn_of(store, c["id"]) is not None, "ids": ids})
+    if probe is not None:
+        rows = time.perf_counter() - started
+        probe.add("unresolved_rows", rows)
+        probe.chair(chair, "unresolved", rows)
+        probe.open[chair] = len(claims)
     return out
 
 
@@ -477,14 +560,14 @@ def settled(store, log, chair, arc, generation, session, claim_id, turn_id, reas
 
 def release(store, log, chair, arc, batch_id, decided_by, decision):
     """Let a stuck attempt go (its ids wait again and the next make offers them fresh). ONLY a recorded risk decision by
-    the owner or OC, `decision` naming its room id: never a chair, a teardown or a successor. -> True when it released."""
+    the owner or OC, `decision` naming its room id: never a chair, a teardown or a successor. -> the `batch_released` event's id when it
+    released (truthy), else False."""
     c = _claim_of(store, batch_id)
     if decided_by not in ("jake", "oc") or not isinstance(decision, str) or not decision or c is None \
             or _key(_m(c).get("chair")) != _key(chair) or _is_closed(store, batch_id):
         return False
-    _record(store, log, "batch_released", chair, arc, None, None, refs=[batch_id, decision], batch_id=batch_id, claim_id=c["id"],
-            decided_by=decided_by, decision=decision)
-    return True
+    return _record(store, log, "batch_released", chair, arc, None, None, refs=[batch_id, decision], batch_id=batch_id, claim_id=c["id"],
+                   decided_by=decided_by, decision=decision)["id"]
 
 
 def receipt_mismatch(store, log):
@@ -530,11 +613,11 @@ def settle_progress(store, log, chair, arc, generation, session, transport=LEGAC
     held = _open(store, chair, generation, session)
     if held is None:
         return False
-    out = _fold(store, "batch_sent", _Sent).meta.get(held["id"], {})
-    turn = out.get("turn")
+    turn, body_sha256 = _fold(store, "batch_sent", _Sent).by_id.get(held["id"], (None, None))
     if turn is None:
         return False
-    pair = (_key(chair), turn)
-    alive = pair in _fold(store, "item", _Items).turns or pair in _fold(store, "turn", _Completed).turns
+    key = _key(chair)
+    alive = (turn in _fold(store, "item", _Items).turns.get(key, ())
+             or turn in _fold(store, "turn", _Completed).turns.get(key, ()))
     return alive and ack(store, log, chair, arc, generation, session, held["id"], via="progress", transport=transport,
-                         epoch=epoch, body_sha256=out.get("body_sha256"), evidence="turn_progress", source=turn)
+                         epoch=epoch, body_sha256=body_sha256, evidence="turn_progress", source=turn)

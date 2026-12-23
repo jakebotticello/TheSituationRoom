@@ -1,0 +1,35 @@
+VENDORED PACKAGE: tzdata==2026.3   (P56-10)
+
+What it is: the IANA time-zone database as a Python package. A clean Windows machine has no system time-zone database and a per-user
+Python has no tzdata package, so zoneinfo cannot build America/New_York and room.config dies at import. room/tzcheck.py puts this
+folder on sys.path (last, so a system database or an installed tzdata still wins) and install refuses to select a release whose
+interpreter cannot resolve the zone.
+
+Source:   https://github.com/python/tzdata  (PyPI: tzdata 2026.3, license Apache-2.0)
+Bytes:    the package folder tzdata/ exactly as installed from the PyPI wheel (627 files, no __pycache__ or .pyc), copied once with robocopy
+          from the local site-packages. Verified file by file against the wheel's own dist-info RECORD hashes: 627 of 627 match,
+          0 mismatched, 0 missing, 0 extras.
+Digest:   TREE_SHA256 eaf59f4e43e1b24c2ed927855d5bad09c544fa6fc52c6ba35aeec924054ca5f0
+          (sha256 of the text "<path> <sha256 of the file>\n" for every file under tzdata/, paths relative to this folder with forward
+          slashes, sorted; test_tzcheck recomputes it, so an edited or line-ending-converted file fails by name. .gitattributes marks
+          vendor/tzdata/** -text for the same reason.)
+To update: replace the folder with a newer wheel's tzdata/ by the same verified copy, update this file's version, count and digest.
+
+License text (the wheel's dist-info/licenses/LICENSE):
+
+Apache Software License 2.0
+
+Copyright (c) 2020, Paul Ganssle (Google)
+Copyright (c) 2026, Stan Ulbrych
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

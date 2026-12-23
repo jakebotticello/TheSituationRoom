@@ -5,6 +5,7 @@ import * as chairPanel from "/web/panels/chair.js";
 import {handoffLabel, mergeRows} from "/web/panels/roster.js";
 import {rowKey as keyOf} from "/web/panel.js";
 import {contextView, meterHtml} from "/web/panels/context-view.mjs";
+import {label as roleLabel} from "/web/panels/roles.js";
 
 const ROLE_ORDER = ["ENG", "REV", "QCA", "OC", "CC", "CX"];
 const ROLE_COLOR = {OC: "#8fb8ff", ENG: "#5b9cff", REV: "#9ab5d8", QCA: "#c6d7ee", CC: "#5b9cff", CX: "#9ab5d8"};
@@ -65,6 +66,10 @@ export function mount(container, ctx) {
   controls.querySelector("[data-show-all]").addEventListener("click", () => {
     ctx.ws.tiles.showAll = !ctx.ws.tiles.showAll; ctx.save(); paint();
   });
+  const before = container.previousElementSibling, intro = before?.matches(".view-intro") ? before : null;
+  if (intro) intro.appendChild(controls); else container.before(controls);      // beside the page's heading, in normal flow
+  const heading = intro?.querySelector("h2");                 // where focus goes when a role that held it leaves and nothing is hidden
+  if (heading) heading.tabIndex = -1;
 
   function paintColor(el, role) {
     const c = roleColor(ctx.ws, role);
@@ -80,21 +85,30 @@ export function mount(container, ctx) {
     const el = document.createElement("section");
     el.className = "panel tile"; el.dataset.panel = "role:" + role; el.dataset.role = role;
     el.setAttribute("aria-label", `${role} role seats`);
-    el.innerHTML = `<header class="tile-head"><span class="role-id"><span class="role-label">role</span><h2>${esc(role)}</h2></span>
-      <span class="spacer"></span><span class="tile-tools"><input type="color" class="swatch" aria-label="${esc(role)} colour"
+    el.innerHTML = `<header class="tile-head"><span class="tile-title"><span class="role-id"><span class="role-label">Role</span><h2>${esc(roleLabel(room.state?.config, role))}</h2></span>
+      <span class="tile-tools"><input type="color" class="swatch" aria-label="${esc(role)} colour"
         title="${esc(role)} colour (saved per workspace)" list="role-favs"><a class="pop" target="_blank"
-        aria-label="open selected ${esc(role)} seat" title="open this seat's full shoulder-surf">↗</a></span>
-      <span class="seat-tabs" role="tablist" aria-label="${esc(role)} seats"></span></header><div class="body"></div>`;
+        title="open this seat's full shoulder-surf">Open seat window</a></span></span>
+      <span class="seat-tabs" role="tablist" aria-label="${esc(role)} seats"></span><span class="seat-summary"></span></header><div class="body"></div>`;
     const sw = el.querySelector(".swatch");
     sw.value = roleColor(ctx.ws, role);
     sw.addEventListener("input", () => { ctx.ws.colors[role] = sw.value; paintColor(el, role); ctx.save(); });
     sw.addEventListener("change", () => { store.set("role.favs", [sw.value, ...favs().filter((c) => c !== sw.value)].slice(0, 8)); paintFavs(); });
     const info = chairPanel.mount(el.querySelector(".body"), {compact: true, chair: "", events: ""});
     const out = {el, info, role, rows: [], key: "", paneKey: ""};
-    el.querySelector(".seat-tabs").addEventListener("click", (e) => {
+    const strip = el.querySelector(".seat-tabs");
+    strip.addEventListener("click", (e) => {
       const b = e.target.closest("[data-seat-key]");
       if (!b) return;
       ctx.ws.tiles.pick[role] = b.dataset.seatKey; ctx.save(); select(out);
+    });
+    strip.addEventListener("keydown", (e) => {                 // one tab stop; the arrows, Home and End select as they move
+      const tabs = [...strip.children], at = tabs.indexOf(e.target);
+      const to = {ArrowLeft: at - 1 + tabs.length, ArrowRight: at + 1, Home: 0, End: tabs.length - 1}[e.key];
+      if (at < 0 || to === undefined) return;
+      e.preventDefault();
+      const tab = tabs[to % tabs.length];
+      tab.click(); tab.focus();
     });
     paintColor(el, role);
     return out;
@@ -106,26 +120,33 @@ export function mount(container, ctx) {
     const key = chairKey(row), paneKey = keyOf(row), view = seatView(row);
     ctx.ws.tiles.pick[t.role] = key;
     t.el.dataset.state = view.state; t.el.dataset.seat = row.instance;
-    t.el.querySelectorAll("[data-seat-key]").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.seatKey === key)));
+    t.el.querySelectorAll("[data-seat-key]").forEach((b) => {
+      const on = b.dataset.seatKey === key;
+      b.setAttribute("aria-selected", String(on)); b.tabIndex = on ? 0 : -1;
+    });
+    t.el.querySelector(".seat-summary").innerHTML = `<span class="seat-line"><strong>${esc(view.id)}</strong><small class="seat-state ${esc(view.state)}">${esc(view.stateText)}</small></span>
+      <span class="seat-task">${esc(view.task)}</span>${meterHtml(contextView(row), {unit: "headroom", unknown: "context unknown"})}`;
     t.key = key;
     if (t.paneKey !== paneKey) { t.paneKey = paneKey; t.info.setChair(paneKey, row.instance); }
-    t.el.querySelector("a.pop").href = `/web/chair.html?chair=${encodeURIComponent(paneKey)}&label=${encodeURIComponent(row.instance)}${FIX_Q ? "&fixtures=1" : ""}`;
+    const pop = t.el.querySelector("a.pop");
+    pop.href = `/web/chair.html?chair=${encodeURIComponent(paneKey)}&label=${encodeURIComponent(row.instance)}${FIX_Q ? "&fixtures=1" : ""}`;
+    pop.setAttribute("aria-label", `Open seat window for ${row.instance}`);
   }
   function paintTabs(t) {
-    t.el.querySelector(".seat-tabs").innerHTML = t.rows.map((row) => {
-      const v = seatView(row), c = contextView(row), key = chairKey(row);
-      return `<button type="button" class="seat-tab" role="tab" data-seat-key="${esc(key)}" title="${esc(v.id + " · " + v.stateText + " · " + v.task)}">
-        <span class="dot ${esc(v.state)}"></span><strong>${esc(v.id)}</strong><small class="tab-state ${esc(v.state)}">${esc(v.stateText)}</small><span class="tab-task">${esc(v.task)}</span>
-        ${meterHtml(c, {unit: "headroom", unknown: "context unknown"})}</button>`;
+    const strip = t.el.querySelector(".seat-tabs"), held = strip.contains(document.activeElement);
+    strip.innerHTML = t.rows.map((row) => {
+      const v = seatView(row), tip = `${v.id} · ${v.stateText} · ${v.task}`;
+      return `<button type="button" class="seat-tab" role="tab" data-seat-key="${esc(chairKey(row))}" title="${esc(tip)}" aria-label="${esc(tip)}">
+        <span class="dot ${esc(v.state)}"></span><strong>${esc(v.id)}</strong></button>`;
     }).join("");
     select(t);
+    if (held) strip.querySelector('[aria-selected="true"]')?.focus({preventScroll: true});
   }
   // G97: paint() runs on every roster push and state refetch. A pass whose rendered inputs are the same as the last one's does nothing:
-  // rebuilding every tab and re-reading the container's height after those writes forced a layout each time (Steward trace 11-5:
-  // 6.3 s of self time and 16.8 s of native layout in 60 s). A resize, or a changed set of role cards, still re-measures.
-  let lastSig = "", lastRoles = null;
-  function paint(force = false) {
-    force = force === true;                                   // room.on hands its payload as the first argument
+  // rebuilding every tab each time forced a layout (Steward trace 11-5: 6.3 s of self time and 16.8 s of native layout in 60 s).
+  // A card is inserted or removed on its own and never re-attached, so the others keep their reader's place.
+  let lastSig = "";
+  function paint() {
     const all = seatsOf(room.state?.roster || [], ctx.arc(), ctx.exclude(), true);
     const seats = seatsOf(room.state?.roster || [], ctx.arc(), ctx.exclude(), !!ctx.ws.tiles.showAll);
     const hidden = all.length - seats.length;
@@ -133,7 +154,7 @@ export function mount(container, ctx) {
       seats.map((row) => { const role = row.role || row.seat || "OTHER";
         return [chairKey(row), keyOf(row), row.instance, role, roleColor(ctx.ws, role), seatView(row), contextView(row)]; }),
       [...new Set(seats.map((row) => row.role || row.seat || "OTHER"))].map((role) => ctx.ws.tiles.pick[role] || "")]);
-    if (!force && sig === lastSig) return;
+    if (sig === lastSig) return;
     lastSig = sig;
     controls.querySelector("[data-hidden-count]").textContent = hidden ? `${hidden} inactive hidden` : "";
     controls.querySelector("[data-show-all]").textContent = ctx.ws.tiles.showAll ? "hide inactive" : "show all";
@@ -144,25 +165,23 @@ export function mount(container, ctx) {
       if (!groups.has(role)) groups.set(role, []);
       groups.get(role).push(row);
     }
-    for (const [role, t] of cards) if (!groups.has(role)) { t.info.stop(); t.el.remove(); cards.delete(role); }
-    const roles = [...groups.keys()];
-    for (const role of roles) {
+    let lost = false;                                          // a role that held focus left: send it to the page's toolbar
+    for (const [role, t] of cards) if (!groups.has(role)) {
+      lost ||= t.el.contains(document.activeElement); t.info.dispose(); t.el.remove(); cards.delete(role);
+    }
+    let empty = container.querySelector(":scope > .empty");
+    if (groups.size) empty?.remove();
+    else {
+      if (!empty) { empty = document.createElement("div"); empty.className = "empty"; container.appendChild(empty); }
+      empty.textContent = `no active seats on ${ctx.arc() || "any arc"} besides the center`;
+    }
+    [...groups.keys()].forEach((role, i) => {
       const t = cards.get(role) || (cards.set(role, card(role)), cards.get(role));
+      if (container.children[i] !== t.el) container.insertBefore(t.el, container.children[i] || null);
       t.rows = groups.get(role); paintColor(t.el, role); paintTabs(t);
-    }
-    const rolesKey = roles.join("\u0001") + (roles.length ? "" : "\u0002" + ctx.arc());
-    if (force || rolesKey !== lastRoles) {                    // the card set, or the window size, moved: re-measure and re-attach
-      lastRoles = rolesKey;
-      const cardRows = Math.ceil(roles.length / 2), available = container.clientHeight - 25 - Math.max(0, cardRows - 1) * 16;
-      container.classList.toggle("short-cards", !!cardRows && available / cardRows <= 90);
-      container.replaceChildren(controls, ...roles.map((role) => cards.get(role).el));
-      if (!roles.length) {
-        const d = document.createElement("div"); d.className = "empty";
-        d.textContent = `no active seats on ${ctx.arc() || "any arc"} besides the center`;
-        container.appendChild(d);
-      }
-    }
+    });
+    if (lost) { const show = controls.querySelector("[data-show-all]"); (show.hidden ? heading : show)?.focus(); }
   }
-  paintFavs(); room.on("state", () => paint()); room.on("roster", () => paint()); addEventListener("resize", () => paint(true));
+  paintFavs(); room.on("state", () => paint()); room.on("roster", () => paint());
   return {title: "Roles", paint};
 }

@@ -64,9 +64,31 @@ class Gate(Base):
     def test_the_private_set_is_exactly_the_reviewed_one(self):
         self.assertEqual(sorted(server.PRIVATE_GET), sorted({
             "/api/state", "/api/phases", "/api/notices", "/api/stream", "/events", "/api/activity", "/api/projectmap", "/api/conversation",
-            "/api/huddle", "/api/huddle/cross", "/api/guests", "/api/keys", "/api/desk/answered", "/api/lists", "/api/cmds", "/api/progress",
-            "/api/directives", "/api/spawns", "/api/away", "/api/approvals", "/api/steward/topbar", "/api/remote", "/api/steward/pushlog", "/api/push/status"}))
+            "/api/huddle", "/api/huddle/cross", "/api/guests", "/api/logins", "/api/keys", "/api/desk/answered", "/api/lists", "/api/cmds", "/api/progress",
+            "/api/directives", "/api/spawns", "/api/away", "/api/approvals", "/api/steward/topbar", "/api/remote", "/api/steward/pushlog", "/api/push/status",
+            "/api/cinder/pairing", "/api/provider-auth"}))
         self.assertEqual(sorted(server.TOAST_GET), ["/api/notices", "/api/phases", "/api/state"])
+
+
+class CinderStub(Base):
+    """D12/S21: this distribution has no Cinder gateway. Both routes answer 404 "not available" to a GET and to a POST, with the token a real
+    caller holds (and the Origin a browser POST carries): one stub, nothing of the gateway behind it."""
+
+    def answer(self, path, method):
+        headers = {"X-Room-Token": self.srv.token, "Origin": self.srv.origin, "Content-Type": "application/json"}
+        request = urllib.request.Request(self.url + path, headers=headers, method=method, data=b"{}" if method == "POST" else None)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_both_routes_say_not_available_to_a_get_and_to_a_post(self):
+        for path in ("/api/cinder/pairing", "/api/steward/cinder"):
+            for method in ("GET", "POST"):
+                with self.subTest(path=path, method=method):
+                    status, body = self.answer(path, method)
+                    self.assertEqual((status, body["error"]), (404, "not available"))
 
 
 class FrameHost(Base):

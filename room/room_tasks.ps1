@@ -437,7 +437,9 @@ function ProofBatch($rows) {
     # that exited or whose pid is reused is gone (positive evidence only); the same process now readable replaces its row, so every
     # projection below reads its line; anything else (still null, a failed read, no creation time to compare) stays a named blocker.
     # This never says a global null is unrelated to a room, and a process that starts after the final snapshot is not guaranteed caught.
-    $nullLines = @(); $nullGone = 0; $nullResolved = 0; $fresh = @{}
+    # A still-null row whose SessionId reads exactly 0 on BOTH reads goes to null_session0 instead: room_stop sets it aside only for a room
+    # whose run task is Interactive (task_logon below), whose seats then cannot be in session 0, and never when it owns THIS room's listener.
+    $nullLines = @(); $nullSession0 = @(); $nullGone = 0; $nullResolved = 0; $fresh = @{}
     foreach ($p in @($procs | Where-Object { $_.Name -match '^(python|pythonw|wt|claude|node|codex)\.exe$' -and $null -eq $_.CommandLine })) {
         $made = $(if ($p.CreationDate) { $p.CreationDate.ToFileTimeUtc() } else { $null })
         $again = $null; $read = $true
@@ -446,7 +448,9 @@ function ProofBatch($rows) {
         if ($read -and $again.Count -eq 0) { $nullGone++; continue }
         if ($made -and $made2 -and $made -ne $made2) { $nullGone++; continue }
         if ($made -and $made2 -and $null -ne $again[0].CommandLine) { $fresh[[int]$p.ProcessId] = $again[0]; $nullResolved++; continue }
-        $nullLines += [ordered]@{ name = [string]$p.Name; pid = [int]$p.ProcessId; created = $made }
+        $unread = [ordered]@{ name = [string]$p.Name; pid = [int]$p.ProcessId; created = $made }
+        if ($made -and $made2 -and [string]$p.SessionId -ceq '0' -and [string]$again[0].SessionId -ceq '0') { $nullSession0 += $unread }
+        else { $nullLines += $unread }
     }
     if ($fresh.Count) { $procs = @($procs | ForEach-Object { if ($fresh.ContainsKey([int]$_.ProcessId)) { $fresh[[int]$_.ProcessId] } else { $_ } }) }
     $rooms = [ordered]@{}
@@ -471,6 +475,7 @@ function ProofBatch($rows) {
             }
         }
         $rooms[$Id] = [ordered]@{ task_state = $(if ($task) { [string]$task.State } else { 'Missing' });
+            task_logon = $(if ($task -and $task.Principal) { [string]$task.Principal.LogonType } else { $null });
             helper_running = [bool]($helper -and [string]$helper.State -eq 'Running');
             listener = [bool]@($listen | Where-Object { $_.LocalPort -eq $Port }).Count;
             listener_pid = @($listen | Where-Object { $_.LocalPort -eq $Port } | ForEach-Object { [int]$_.OwningProcess } | Sort-Object -Unique);
@@ -478,7 +483,7 @@ function ProofBatch($rows) {
     }
     [ordered]@{ controls = [ordered]@{ pid_seen = [bool]($procs | Where-Object { $_.ProcessId -eq $PID });
                                        port_135 = [bool]@($listen | Where-Object { $_.LocalPort -eq 135 }).Count;
-                                       null_lines = @($nullLines); null_gone = $nullGone; null_resolved = $nullResolved;
+                                       null_lines = @($nullLines); null_session0 = @($nullSession0); null_gone = $nullGone; null_resolved = $nullResolved;
                                        null_kept = @($nullLines).Count };
                 rooms = $rooms }
 }

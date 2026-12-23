@@ -1,4 +1,5 @@
-"""P52-14: how the runtime builds the Code Map's services, against a temporary database. Never state\\room.db."""
+"""test_codeboard_runtime.py v1.0: runtime service wiring against temporary databases."""
+import ast
 import inspect
 import json
 import pathlib
@@ -61,6 +62,7 @@ class CodeboardWiring(unittest.TestCase):
         self.addCleanup(log.close)
         self.store = Store()
         built = runtime.codeboard_services(log, self.store)
+        self.built = built
         self.tool, self.held["codeboard"], self.held["languages"] = built.tool, built.semantic, built.languages
         return log, built.handlers
 
@@ -156,6 +158,21 @@ class CodeboardWiring(unittest.TestCase):
             self.assertEqual((row["state"], row["detail"]),
                              ("unavailable", "the language runtime is not installed: 'node/node.exe' is missing"), row)
 
+    def test_memory_roots_uses_the_same_owners_as_the_bound_handlers(self):
+        self.boot()
+        self.assertIs(self.built.overview, self.built.handlers["map.overview"].__self__)
+        self.assertIs(self.built.presence, self.built.handlers["activity.list"].__self__)
+        tree = ast.parse(inspect.getsource(runtime._boot))
+        assignment = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Attribute) and target.attr == "memory_roots_reader"
+                                  for target in node.targets))
+        sizing, room, fleet = mock.Mock(), mock.Mock(), mock.Mock()
+        reader = eval(compile(ast.Expression(body=assignment.value), runtime.__file__, "eval"),
+                      {"mem_stage1": sizing, "room": room, "fleet": fleet, "code": self.built})
+        self.assertIs(reader(), sizing.read.return_value)
+        sizing.read.assert_called_once_with(room, fleet, self.built.languages,
+                                            overview=self.built.overview, presence=self.built.presence)
+
     def test_a_stop_closes_the_semantic_workers_and_the_language_servers_before_the_listener(self):
         self.boot()
         names = [name for name, _ in runtime.RELEASE]
@@ -174,8 +191,20 @@ class CodeboardWiring(unittest.TestCase):
         self.assertLess(src.index('held["srv"] = srv'), made)
         self.assertLess(made, held)
         self.assertLess(held, src.index("srv.codeboard, room.codeboard, srv.shares = code.handlers, code.tool, code.shares"))
-        self.assertIn('args=("codeboard_lsp", 60, code.languages.sweep, store, stop)', src)
+        self.assertIn('args=("codeboard_lsp", 60, sweep_caches, store, stop)', src)
         self.assertLess(held, src.index("remote.start(store, room, seating, srv.shares)"))
+
+    def test_existing_maintenance_callback_sweeps_both_vendor_tailers(self):
+        # Compile only the actual callback, so this exercises its wiring without booting a daemon.
+        tree = ast.parse(inspect.getsource(runtime._boot))
+        callback = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "sweep_caches")
+        scope = {name: mock.Mock() for name in ("code", "adapter", "codex")}
+        exec(compile(ast.Module(body=[callback], type_ignores=[]), runtime.__file__, "exec"), scope)
+        scope["sweep_caches"]()
+        scope["code"].languages.sweep.assert_called_once_with()
+        scope["code"].presence.sweep.assert_called_once_with()
+        scope["adapter"].ClaudeAdapter.TAILER.sweep.assert_called_once_with()
+        scope["codex"].CodexAdapter.TAILER.sweep.assert_called_once_with()
 
 
 if __name__ == "__main__":

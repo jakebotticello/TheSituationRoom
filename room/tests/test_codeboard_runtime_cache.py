@@ -8,9 +8,12 @@ import io
 import json
 import pathlib
 import shutil
+import ssl
+import subprocess
 import tarfile
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from unittest import mock
 
@@ -209,6 +212,76 @@ class Runtime(unittest.TestCase):
         with self.assertRaises(cache.CacheError) as caught:
             self.prepare()
         self.assertNotIsInstance(caught.exception, cache.FetchError)
+
+    # P56-3: a certificate refusal from Python's TLS is retried once through the OS's TLS; the pins still decide
+    def refusing(self, failure):
+        def dropped(request, timeout):
+            raise failure
+        return dropped
+
+    @staticmethod
+    def cert_failure(wrapped=True):
+        err = ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get local issuer certificate")
+        return urllib.error.URLError(err) if wrapped else err
+
+    def test_a_certificate_refusal_is_fetched_again_through_the_os_and_the_cache_verifies(self):
+        for wrapped in (True, False):
+            shutil.rmtree(self.cache, ignore_errors=True)
+            through = []
+
+            def through_os(url, dest):
+                through.append(url)
+                pathlib.Path(dest).write_bytes(self.served[url])
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                done = cache.prepare(self.manifest, self.cache, open_url=self.refusing(self.cert_failure(wrapped)), os_fetch=through_os)
+            self.assertEqual(set(done.values()), {"fetched"})
+            self.assertEqual(said.getvalue().count("Python's TLS refused the certificate"), 4)     # the line a walk captures: one per fetched artifact
+            self.assertEqual(sorted(through), sorted(self.served))
+            cache.verify(self.manifest, self.cache)
+
+    def test_bytes_from_the_os_fallback_that_are_not_the_pin_are_refused_and_not_kept(self):
+        def tampered(url, dest):
+            pathlib.Path(dest).write_bytes(b"tampered")
+        with self.assertRaises(cache.CacheError) as caught:
+            cache.prepare(self.manifest, self.cache, open_url=self.refusing(self.cert_failure()), os_fetch=tampered)
+        self.assertNotIsInstance(caught.exception, cache.FetchError)
+        self.assertRegex(str(caught.exception), "sha256 is not the pinned one; the download from https://nodejs.org/.* was not kept")
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_a_failed_os_fallback_is_one_fetch_error_naming_both_causes_and_leaves_no_part_file(self):
+        for failure in (OSError("PowerShell exited 1: name could not be resolved"), subprocess.TimeoutExpired("powershell.exe", 900)):
+            def broken(url, dest, failure=failure):
+                pathlib.Path(dest).write_bytes(b"half")
+                raise failure
+            with self.assertRaises(cache.FetchError) as caught:
+                cache.prepare(self.manifest, self.cache, open_url=self.refusing(self.cert_failure()), os_fetch=broken)
+            text = str(caught.exception)
+            self.assertIn("could not be fetched from https://nodejs.org/", text)
+            self.assertIn("certificate verify failed: unable to get local issuer certificate", text)
+            self.assertIn(str(failure), text)
+            self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_any_other_failure_is_not_retried_through_the_os(self):
+        for failure in (urllib.error.URLError(ConnectionResetError("reset")), urllib.error.URLError(ssl.SSLError("handshake failure")),
+                        OSError("no route"), http.client.IncompleteRead(b"x")):
+            through = mock.Mock()
+            with self.assertRaisesRegex(cache.FetchError, "could not be fetched from https://nodejs.org/"):
+                cache.prepare(self.manifest, self.cache, open_url=self.refusing(failure), os_fetch=through)
+            through.assert_not_called()
+
+    def test_the_os_fetch_carries_the_url_and_path_in_the_environment_and_names_a_failure(self):
+        target = self.base / "x.part"
+        with mock.patch.object(cache.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            cache._os_fetch("https://example.test/a b.zip", target)
+        command, options = run.call_args[0][0], run.call_args[1]
+        self.assertEqual(command[:3], ["powershell.exe", "-NoProfile", "-NonInteractive"])
+        self.assertNotIn("example.test", " ".join(command))
+        self.assertEqual((options["env"]["TSAR_FETCH_URL"], options["env"]["TSAR_FETCH_OUT"]), ("https://example.test/a b.zip", str(target)))
+        failed = subprocess.CompletedProcess([], 1, "", "Invoke-WebRequest : The remote\nname could not be resolved")
+        with mock.patch.object(cache.subprocess, "run", return_value=failed), \
+                self.assertRaisesRegex(OSError, "PowerShell exited 1: Invoke-WebRequest : The remote name could not be resolved"):
+            cache._os_fetch("https://example.test/a.zip", target)
 
     def run_cli(self, *args):
         manifest = self.base / "manifest.json"

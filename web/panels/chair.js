@@ -6,6 +6,7 @@ import {room, api, esc, md, fmtTime, shortId, chairColor, showError, errorLabel,
 import {followTail, rowKey as keyOf} from "/web/panel.js";
 import {selects} from "/web/panels/conversation-select.mjs";
 import * as drafts from "/web/panels/drafts.js";
+import {zoneLabel} from "../time.js";
 
 const POLL_MS = 2000;
 const nameOf = (file) => file.name || "screenshot.png";
@@ -102,11 +103,17 @@ function renderDaemonLine(ln) {
   return [d];
 }
 
+// P54-42: the header line of one Conversation message: Time (in the machine's zone, labeled), Turn, Generation, Message #. Time and the message number
+// (the room id) are on every event; Turn (ev.turn) and Generation (ev.meta.generation) come from the sender's chair and are
+// left off when the event has none, which is the owner's own message and any send from before they were stamped. Never a guess.
+const positiveInt = (v) => Number.isInteger(v) && v > 0 ? v : null;
 function chatStamp(ev) {
-  const time = fmtTime(ev.ts);
-  const turn = Number(ev.turn);
-  const marker = ev.turn != null && Number.isFinite(turn) && turn > 0 ? `<b>(Turn #${esc(turn)})</b><i>|</i>` : "";
-  return `<span class="t">${marker}${esc(time)}</span>`;
+  const parts = [`<span>${esc(fmtTime(ev.ts))} ${esc(zoneLabel)}</span>`];
+  const turn = positiveInt(ev.turn), generation = positiveInt(ev.meta?.generation);
+  if (turn) parts.push(`<span>Turn: ${turn}</span>`);
+  if (generation) parts.push(`<span>Generation: ${generation}</span>`);
+  parts.push(`<span>Message #: ${esc(String(ev.id ?? "").replace(/^room:/, ""))}</span>`);
+  return `<span class="t">${parts.join("<i>|</i>")}</span>`;
 }
 
 // The two-lane reader (Activity | divider | Conversation) and its Conversation bubbles. The Huddle tab draws with these
@@ -204,16 +211,18 @@ export function mount(body, opts = {}) {
       <span class="note" data-sid></span><span style="flex:1"></span><span class="note" data-count></span></div>
     ${transcript}
     ${splitTranscript ? "" : composer}`;
-  const sel = body.querySelector("[data-chair]"), scroll = body.querySelector("[data-conversation]"), activityScroll = body.querySelector("[data-activity]"), sidEl = body.querySelector("[data-sid]"), countEl = body.querySelector("[data-count]"), jump = body.querySelector(".jump");
-  const activityCountEl = body.querySelector("[data-activity-count]"), conversationCountEl = body.querySelector("[data-conversation-count]");
-  const chairStateEl = body.querySelector("[data-chair-state]");
-  const sayRow = body.querySelector("[data-say]"), msgEl = body.querySelector("[data-msg]"), sayBtn = sayRow.querySelector("[data-send]"), sayResult = sayRow.querySelector(".result");
-  const orderWrap = sayRow.querySelector("[data-orderwrap]"), orderEl = sayRow.querySelector("[data-order]");
-  const attachWrap = sayRow.querySelector("[data-attachwrap]"), attachEl = sayRow.querySelector("[data-attach]"), filesEl = sayRow.querySelector("[data-files]");
+  let sel = body.querySelector("[data-chair]"), scroll = body.querySelector("[data-conversation]"), activityScroll = body.querySelector("[data-activity]"), sidEl = body.querySelector("[data-sid]"), countEl = body.querySelector("[data-count]"), jump = body.querySelector(".jump");
+  let activityCountEl = body.querySelector("[data-activity-count]"), conversationCountEl = body.querySelector("[data-conversation-count]");
+  let chairStateEl = body.querySelector("[data-chair-state]");
+  let sayRow = body.querySelector("[data-say]"), msgEl = body.querySelector("[data-msg]"), sayBtn = sayRow.querySelector("[data-send]"), sayResult = sayRow.querySelector(".result");
+  let orderWrap = sayRow.querySelector("[data-orderwrap]"), orderEl = sayRow.querySelector("[data-order]");
+  let attachWrap = sayRow.querySelector("[data-attachwrap]"), attachEl = sayRow.querySelector("[data-attach]"), filesEl = sayRow.querySelector("[data-files]");
   // The Conversation lane's target: the bound route (option 0, named for whoever is bound) or a broadcast to the whole arc.
   // Nothing about it is stored, so every mount, send and reload starts on the bound route.
-  const targetEl = sayRow.querySelector("[data-target]"), flagsEl = sayRow.querySelector("[data-bc-flags]");
-  const priEl = sayRow.querySelector("[data-bc-priority]"), supEl = sayRow.querySelector("[data-bc-supersedes]"), supLabel = sayRow.querySelector("[data-bc-suplabel]");
+  let targetEl = sayRow.querySelector("[data-target]"), flagsEl = sayRow.querySelector("[data-bc-flags]");
+  let priEl = sayRow.querySelector("[data-bc-priority]"), supEl = sayRow.querySelector("[data-bc-supersedes]"), supLabel = sayRow.querySelector("[data-bc-suplabel]");
+  let disposed = false;
+  const unsubs = [];
   let files = [], sending = false, bcChair = "", bcArc = "", bcArcs = null;
   const broadcasting = () => splitTranscript && targetEl.value === "broadcast";
   const supersedeTarget = () => ((bcArcs || room.state?.arcs || []).find((a) => a.arc === room.arc) || {}).supersede_target || null;
@@ -255,7 +264,8 @@ export function mount(body, opts = {}) {
   let ringTimer = null, ring = null, ringBusy = false;   // P36-34: the Steward window's live Activity feed (GET /api/activity); ring = {chair, boot, cursor, active, shown}
   let pendingEchoes = [];
   let conversationLoad = 0;
-  const tail = followTail(scroll, jump);
+  const current = (loadId) => !disposed && loadId === conversationLoad;
+  let tail = followTail(scroll, jump);
   // P20-9: the Conversation keeps the reader's place across a repaint of the same conversation. `shownId` names what is painted
   // (arc|chair); `resume` is the place captured before start() clears the box.
   let shownId = "", resume = null;
@@ -267,22 +277,24 @@ export function mount(body, opts = {}) {
   const place = {top: 0, follow: true, row: null, off: 0};
   let hidden = false;
   scroll.addEventListener("scroll", () => {
-    if (hidden || !scroll.clientHeight) return;
+    if (disposed || hidden || !scroll.clientHeight) return;
     const kids = scroll.children, top = scroll.scrollTop;
     let lo = 0, hi = kids.length;                                    // offsetTop only grows down the box: first row ending below the top
     while (lo < hi) { const mid = (lo + hi) >> 1; if (kids[mid].offsetTop + kids[mid].offsetHeight > top) hi = mid; else lo = mid + 1; }
     place.top = top; place.follow = tail.following;
     place.row = kids[lo] || null; place.off = place.row ? top - place.row.offsetTop : 0;
   }, {passive: true});
-  new ResizeObserver(() => {
+  let observer = new ResizeObserver(() => {
+    if (disposed) return;
     if (!scroll.clientHeight) { hidden = true; return; }
     if (!hidden) { if (tail.following) tail.pin(); return; }          // a width change rewraps the rows taller and the browser anchors scrollTop: a reader at the tail stays there; one scrolled up is left alone
     hidden = false;
     if (place.follow) { tail.follow(); tail.pin(); return; }
     tail.release();                                                  // the re-show scroll may have set following; the reader was up the box
     scroll.scrollTop = place.row?.isConnected ? place.row.offsetTop + place.off : place.top;
-  }).observe(scroll);
-  const activityTail = activityScroll ? followTail(activityScroll) : null;
+  });
+  observer.observe(scroll);
+  let activityTail = activityScroll ? followTail(activityScroll) : null;
   // P23-67: activity lines keep only the newest MAX_ACTIVITY, as the Huddle's merged lane does (huddle-activity.js), so a
   // long session's tool output doesn't pile up in the page. In a one-scroll pane only the lines marked data-lane="activity"
   // are trimmed here. A line above the cut says how many went. Conversation lines have their own cap (trimConversation).
@@ -368,6 +380,7 @@ export function mount(body, opts = {}) {
     chairStateEl.setAttribute("aria-label", state || "vacant");
   }
   function fillChairs() {
+    if (disposed) return;
     if (opts.bind) return fillBound();
     const chairs = (room.state?.roster || []).filter((r) => r.instance);
     if (!chair) chair = keyOf(chairs.find((r) => r.status === "busy") || chairs[0] || {}) || "";
@@ -384,6 +397,7 @@ export function mount(body, opts = {}) {
   // The center: the picker reads "auto: <why>" or a pin, and the bound chair follows the roster.
   let boundWhy = "", boundArc = null;
   function fillBound() {
+    if (disposed) return;
     const b = opts.bind();
     const arcChanged = boundArc !== room.arc;
     boundArc = room.arc;
@@ -405,6 +419,7 @@ export function mount(body, opts = {}) {
   // The pane's own window (↗). The cockpit's bound OC pane opens with split=1 so the popout reads the owner's Conversation (P37-24);
   // a shoulder-surf of any other chair stays the plain transcript. Built live: the OC is bound after mount.
   function popHref() {
+    if (disposed) return "";
     return `/web/chair.html?chair=${encodeURIComponent(chair)}${opts.bind && chair ? "&split=1" : ""}`
       + `${opts.bind && label ? `&label=${encodeURIComponent(label)}` : ""}${FIX_Q ? "&fixtures=1" : ""}`;
   }
@@ -433,6 +448,7 @@ export function mount(body, opts = {}) {
     if (key === boxKey && msgEl.value.trim() === text) msgEl.value = "";
   }
   function paintSay() {
+    if (disposed) return;
     if (!opts.compact) syncDraft();
     const r = rowFor(chair);
     const can = !!(r && r.instance && (isRoom(r) || r.declared));
@@ -468,6 +484,7 @@ export function mount(body, opts = {}) {
   // The same POST and payload the dashboard's Broadcast card sends. The box is what you see is what is sent: switching
   // target never touched the text or the chair's draft, and queued files block the send rather than being dropped.
   async function sayBroadcast() {
+    if (disposed) return;
     const sentText = msgEl.value.trim(), sentKey = draftKey(), arc = room.arc;
     if (sending || !sentText) return;
     const fail = (text) => { sayResult.className = "note result bad"; sayResult.textContent = text; };
@@ -480,19 +497,22 @@ export function mount(body, opts = {}) {
     let sent = false, line = "", bad = false;
     try {
       const r = await api.post("/api/broadcast", payload); sent = true;
+      if (disposed) return;
       // Sent is sent: the box is cleared before anything else can fail, so one Enter never sends it twice.
       sentDraft(sentKey, sentText); sizeComposer(); resetTarget();
       if (payload.supersedes && !r.supersedes) throw new Error("message sent, but the supersede was not recorded");
       line = r.room ? `Sent as ${r.room} #${r.seq}` : `Sent ${r.filename || r.path}${r.supersedes ? " · retired " + r.supersedes : ""}`;
-    } catch (e) { line = sent ? e.message : `NOT SENT: ${e.message}`; bad = true; }
+    } catch (e) { if (disposed) return; line = sent ? e.message : `NOT SENT: ${e.message}`; bad = true; }
     if (sent) {
       try { bcArcs = (await api.get("/api/state")).arcs || null; }
       catch (e) { line += ` · state not refreshed: ${e.message}`; }   // the send's own colour stands
     }
+    if (disposed) return;
     sayResult.className = "note result " + (bad ? "bad" : "ok"); sayResult.textContent = line;
     sending = false; paintSay(); refocus(held);
   }
   async function say() {
+    if (disposed) return;
     if (broadcasting()) return sayBroadcast();
     const held = document.activeElement;
     const r = rowFor(chair), sentText = msgEl.value.trim(), sentFiles = files.slice(), sentKey = draftKey();
@@ -505,8 +525,9 @@ export function mount(body, opts = {}) {
       if (isRoom(r)) {
         const kind = orderEl.checked ? "order" : "say";
         const ids = [];
-        for (const file of sentFiles) { sayResult.textContent = `uploading ${nameOf(file)}…`; ids.push(await upload(file)); }
+        for (const file of sentFiles) { sayResult.textContent = `uploading ${nameOf(file)}…`; ids.push(await upload(file)); if (disposed) return; }
         const out = await api.post("/api/say", {chair: r.instance, kind, body: sentText, ...(ids.length ? {attachments: ids} : {})});
+        if (disposed) return;
         // The echo is the answer: a 200 without the seq and kind it logged did not log anything we can see.
         if (!out || out.seq == null || out.kind !== kind) {
           discardEcho(optimistic);
@@ -520,13 +541,15 @@ export function mount(body, opts = {}) {
         orderEl.checked = false; sizeComposer();
       } else {
         const out = await api.post("/api/broadcast", {arc: r.arc, target: r.instance, kind: "report", body: sentText});
+        if (disposed) return;
         sayResult.className = "note result ok"; sayResult.textContent = `wrote ${out.filename || out.path}`;
         sentDraft(sentKey, sentText); sizeComposer();
       }
-    } catch (e) { discardEcho(optimistic); sayResult.className = "note result bad"; sayResult.textContent = `NOT SENT: ${e.message}`; }
-    finally { sending = false; paintSay(); refocus(held); }
+    } catch (e) { if (!disposed) { discardEcho(optimistic); sayResult.className = "note result bad"; sayResult.textContent = `NOT SENT: ${e.message}`; } }
+    finally { sending = false; if (!disposed) { paintSay(); refocus(held); } }
   }
   function start() {
+    if (disposed) return;
     if (files.length) { files = []; paintFiles(); sayResult.className = "note result"; sayResult.textContent = "attachments cleared when changing chairs"; }
     if (shownId && scroll.clientHeight) resume = {id: shownId, top: scroll.scrollTop, follow: tail.following};   // before the clear below; a second start() before the load lands keeps the first capture
     shownId = "";
@@ -564,6 +587,7 @@ export function mount(body, opts = {}) {
     scroll.prepend(d);
   }
   async function loadRoomConversation(loadId) {
+    if (!current(loadId)) return;
     const identity = conversationIdentity();
     if (!identity) return;
     let nextOlder = null, viaRoute = false;   // `older` is set only once this load is known current (a stale load must not clobber it)
@@ -572,18 +596,19 @@ export function mount(body, opts = {}) {
       if (isOcRow(identity.row)) {
         try {
           const r = await conversationPage(identity);
-          if (loadId !== conversationLoad) return;
+          if (!current(loadId)) return;
           if (r?.identity?.arc !== identity.arc || r?.identity?.chair !== identity.chair)
             throw new Error(r?.identity?.chair ? `the room's OC is ${r.identity.chair} on ${r.identity.arc || "another arc"}, not ${identity.chair} on ${identity.arc}` : `No OC seated on ${identity.arc}`);
           events = (r.events || []).filter((ev) => directConversationEvent(ev, identity));
           nextOlder = r.more ? r.older_before : null; viaRoute = true;
         } catch (e) {
+          if (!current(loadId)) return;
           if (opts.bind && /No OC seated on /.test(e.message)) { events = []; emptyMessage = ocEmpty(e.message); }
           else note = `older history unavailable: ${e.message}`;
         }
       }
       if (!events) events = await streamConversation(identity);
-      if (loadId !== conversationLoad) return;
+      if (!current(loadId)) return;
       older = nextOlder; pagedFromRoute = viaRoute; convCap = MAX_CONVERSATION; convTrimmed = 0;
       // A row the append handler added while the fetch was in flight is newer than the page; and an optimistic echo is not in it until
       // its own event is. Both survive the repaint (an echo only when the page does not already carry the owner's same text).
@@ -604,15 +629,16 @@ export function mount(body, opts = {}) {
       tail.repainted();
       if (same && !resume.follow) scroll.scrollTop = resume.top;
       shownId = id; resume = null;
-    } catch (e) { if (loadId === conversationLoad) showError(body, e, "conversation unreadable"); }
+    } catch (e) { if (current(loadId)) showError(body, e, "conversation unreadable"); }
   }
   async function loadOlder(button) {
+    if (disposed) return;
     const identity = conversationIdentity(), loadId = conversationLoad, before = older;
     if (!identity || !before) return;
     button.disabled = true;
     try {
       const r = await conversationPage(identity, before);
-      if (loadId !== conversationLoad) return;
+      if (!current(loadId)) return;
       if (r?.identity?.arc !== identity.arc || r?.identity?.chair !== identity.chair) throw new Error(`conversation identity changed on ${identity.arc}`);
       const height = scroll.scrollHeight, top = scroll.scrollTop, frag = document.createDocumentFragment();
       const events = (r.events || []).filter((ev) => directConversationEvent(ev, identity));
@@ -626,7 +652,7 @@ export function mount(body, opts = {}) {
       if (conversationCountEl) conversationCountEl.textContent = conversationCount();
       paintOlder("");
       scroll.scrollTop = top + (scroll.scrollHeight - height);     // the reader stays on the message they were reading
-    } catch (e) { if (loadId === conversationLoad) { older = null; paintOlder(`older page unavailable: ${e.message}`); } }
+    } catch (e) { if (current(loadId)) { older = null; paintOlder(`older page unavailable: ${e.message}`); } }
   }
   scroll.addEventListener("click", (e) => { const b = e.target.closest("[data-load-older]"); if (b && !b.disabled) loadOlder(b); });
   // ---- the room-events feed: what the log says this chair did, for a chair with no transcript ----
@@ -659,13 +685,14 @@ export function mount(body, opts = {}) {
     return d;
   }
   async function toEvents(why) {
+    if (disposed) return;
     const loadId = conversationLoad, arc = opts.bind ? room.arc : "";
     clearInterval(timer); timer = null; clearInterval(ringTimer); ringTimer = ring = null; mode = "events"; if (!splitTranscript) { scroll.replaceChildren(); conversationLines = 0; convCap = MAX_CONVERSATION; convTrimmed = 0; }
     if (activityScroll) activityScroll.replaceChildren(); lines = 0; activityLines = 0; trimmed = 0;
     sidEl.textContent = `${opts.events} · room events (${why})`;
     try {
       const r = await api.get(`/api/stream?from=${encodeURIComponent(opts.events)}&limit=${TAIL}${arc ? `&arc=${encodeURIComponent(arc)}` : ""}`);
-      if (loadId !== conversationLoad) return;
+      if (!current(loadId)) return;
       const evs = (r.events || []).filter((ev) => (!arc || ev.arc === arc) && !isRoomInboxWake(ev.body) && !(splitTranscript && directConversationEvent(ev))).slice(-TAIL);
       for (const ev of evs) {
         if (body.querySelector(`[data-id="${CSS.escape(ev.id)}"]`)) continue;   // an append that landed while this page was in flight (cc1#13)
@@ -681,24 +708,24 @@ export function mount(body, opts = {}) {
       if (activityCountEl) activityCountEl.textContent = activityCount();
       tail.repainted(); if (activityTail) activityTail.repainted();
       if (opts.steward?.() && activityScroll) { pollRing(loadId); ringTimer = setInterval(() => room.whenFree(() => pollRing(loadId)), POLL_MS); }
-    } catch (e) { if (loadId === conversationLoad) showError(body, e, `room events unreadable for ${opts.events}`); }
+    } catch (e) { if (current(loadId)) showError(body, e, `room events unreadable for ${opts.events}`); }
   }
   // P36-34: in the Steward window the Activity lane shows what the seat is doing (the room's per-chair ring: text, tool calls,
   // results), not its mail. Ring items replace the room-event rows once the ring returns any; an empty or failed read leaves the
   // room events. The ring's ids restart with the daemon, so a new boot_id or a different bound chair starts the cursor over.
   async function pollRing(loadId) {
-    if (loadId !== conversationLoad || mode !== "events") return;
+    if (!current(loadId) || mode !== "events") return;
     const target = opts.events;
     if (!target) return;
     if (ring && ring.chair !== target) ring = null;
     if (ringBusy) return; ringBusy = true;   // one read in flight, as poll() keeps
     try {
       let r = await api.get(`/api/activity?chair=${encodeURIComponent(target)}&since=${ring ? ring.cursor : 0}`);
-      if (loadId !== conversationLoad || mode !== "events") return;
+      if (!current(loadId) || mode !== "events") return;
       if (ring && ring.boot !== r.boot_id) {
         r = await api.get(`/api/activity?chair=${encodeURIComponent(target)}&since=0`);
-        if (loadId !== conversationLoad || mode !== "events") return;
-        if (ring.active && !(r.items || []).length) return void setTimeout(() => toEvents("ring restarted, no items yet"));   // a restarted host's ring starts empty: the room events come back, not a blank lane
+        if (!current(loadId) || mode !== "events") return;
+        if (ring.active && !(r.items || []).length) return void setTimeout(() => { if (current(loadId) && mode === "events") toEvents("ring restarted, no items yet"); });   // a restarted host's ring starts empty: the room events come back, not a blank lane
         if (ring.active) { activityScroll.replaceChildren(); activityLines = 0; trimmed = 0; ring.shown = 0; }
       }
       ring = ring || {chair: target, boot: r.boot_id, cursor: 0, active: false, shown: 0};
@@ -719,7 +746,8 @@ export function mount(body, opts = {}) {
     } catch (_) { /* a failed ring read never blanks the lane: the room events stay */ }
     finally { ringBusy = false; }
   }
-  room.on("append", (ev) => {
+  unsubs.push(room.on("append", (ev) => {
+    if (disposed) return;
     if (splitTranscript && directConversationEvent(ev) && !scroll.querySelector(`[data-id="${CSS.escape(ev.id)}"]`)) {
       const empty = scroll.querySelector(".empty"); if (empty) empty.remove();
       if (ev.from === "jake") {
@@ -739,13 +767,13 @@ export function mount(body, opts = {}) {
     if (activity) trimActivity(); else trimConversation();
     countEl.textContent = `${lines} room events`; activity ? activityTail?.added(1) : tail.added(1);
     if (activityCountEl) activityCountEl.textContent = activityCount();
-  });
+  }));
   async function poll() {
-    if (inflight || !chair || mode !== "transcript") return; inflight = true;
+    if (disposed || inflight || !chair || mode !== "transcript") return; inflight = true;
     const loadId = conversationLoad, polledChair = chair, arc = opts.bind ? room.arc : "";
     try {
       const r = await api.get(`/api/chair/${encodeURIComponent(polledChair)}/transcript?since=${cursor}&limit=${TAIL}${arc ? `&arc=${encodeURIComponent(arc)}` : ""}`);
-      if (loadId !== conversationLoad || polledChair !== chair) return;
+      if (!current(loadId) || polledChair !== chair) return;
       clearError(body);
       if (r.chair) label = r.chair;
       const seatLabel = r.chair && (room.state?.roster || []).find((x) => x.chair === r.chair && x.seat_label)?.seat_label;
@@ -791,14 +819,14 @@ export function mount(body, opts = {}) {
       // vendor bookkeeping lines, so `lines` can be short while `cursor` still moves.
       if (cursor > before && ((r.total != null && cursor < r.total) || (r.lines || []).length >= TAIL)) { inflight = false; return poll(); }
     } catch (e) {
-      if (loadId !== conversationLoad || polledChair !== chair) return;
+      if (!current(loadId) || polledChair !== chair) return;
       // No transcript to read (a Codex chair has none, or the daemon cannot map this session): the log
       // still knows what the chair did. Only a chair that was handed `opts.events` falls back; the
       // plain shoulder-surf keeps its loud error.
       if (opts.events && !lines) { inflight = false; return toEvents(e.message.slice(0, 80)); }
       showError(body, e, `transcript unreadable for ${chair}`);
     }
-    finally { if (loadId === conversationLoad) inflight = false; }
+    finally { if (current(loadId)) inflight = false; }
   }
   sel.addEventListener("change", () => {
     if (opts.bind) { if (opts.onPin) opts.onPin(sel.value); fillBound(); return; }
@@ -823,12 +851,45 @@ export function mount(body, opts = {}) {
     e.preventDefault(); say();
   });
   sizeComposer();
-  room.on("state", () => { bcArcs = null; fillChairs(); if (!timer && mode === "transcript") start(); });
-  room.on("roster", fillChairs);
-  room.on("reset", () => { clearInterval(timer); timer = null; showError(body, new Error("daemon restarted: re-reading the transcript"), "stale"); });
-  room.on("error", (e) => showError(body, e, errorLabel(e)));
+  unsubs.push(room.on("state", () => { if (disposed) return; bcArcs = null; fillChairs(); if (!timer && mode === "transcript") start(); }));
+  unsubs.push(room.on("roster", fillChairs));
+  unsubs.push(room.on("reset", () => { if (disposed) return; clearInterval(timer); timer = null; showError(body, new Error("daemon restarted: re-reading the transcript"), "stale"); }));
+  unsubs.push(room.on("error", (e) => { if (!disposed) showError(body, e, errorLabel(e)); }));
+  // P54-43: a window resize, or a return to the window (focus, or the page turning visible), takes the Conversation and the
+  // Activity lanes to their newest entry, even from a scrolled-up place. The ResizeObserver above leaves a reader scrolled up
+  // alone on purpose, so this is its own trigger. One frame batches the events one gesture fires together.
+  let snapFrame = 0;
+  const snap = () => {
+    if (disposed || snapFrame) return;
+    snapFrame = requestAnimationFrame(() => {
+      snapFrame = 0;
+      if (disposed || !scroll.clientHeight) return;                 // a hidden pane has no layout to scroll; it keeps its place
+      for (const t of [tail, activityTail]) if (t) { t.follow(); t.pin(); }
+    });
+  };
+  const snapIfShown = () => { if (!document.hidden) snap(); };
+  window.addEventListener("resize", snap); window.addEventListener("focus", snap); document.addEventListener("visibilitychange", snapIfShown);
+  unsubs.push(() => {
+    window.removeEventListener("resize", snap); window.removeEventListener("focus", snap); document.removeEventListener("visibilitychange", snapIfShown);
+    cancelAnimationFrame(snapFrame); snapFrame = 0;
+  });
+  function stop() { clearInterval(timer); timer = null; clearInterval(ringTimer); ringTimer = null; mode = "stopped"; }
+  function dispose() {
+    if (disposed) return;
+    disposed = true; conversationLoad++;
+    stop();
+    for (const off of unsubs.splice(0)) off();
+    observer.disconnect(); observer = null;
+    tail.release(); activityTail?.release();
+    files = []; pendingEchoes = []; bcArcs = ring = resume = place.row = null; older = boxKey = null;
+    chair = shownId = ""; opts = {};
+    body.replaceChildren(); body = null;
+    sel = scroll = activityScroll = sidEl = countEl = jump = activityCountEl = conversationCountEl = chairStateEl = null;
+    sayRow = msgEl = sayBtn = sayResult = orderWrap = orderEl = attachWrap = attachEl = filesEl = null;
+    targetEl = flagsEl = priEl = supEl = supLabel = tail = activityTail = null;
+  }
   return {title: opts.bind ? "OC" : "Shoulder-surf", pop: popHref(), popHref,
           // A tile switching instance: the chair key, and the instance whose room events stand in for it.
-          setChair(c, events) { if (events !== undefined) opts.events = events; chair = c; fillChairs(); start(); },
-          rebind() { if (opts.bind) fillBound(); },          stop() { clearInterval(timer); timer = null; clearInterval(ringTimer); ringTimer = null; mode = "stopped"; }};
+          setChair(c, events) { if (disposed) return; if (events !== undefined) opts.events = events; chair = c; fillChairs(); start(); },
+          rebind() { if (!disposed && opts.bind) fillBound(); }, stop, dispose};
 }

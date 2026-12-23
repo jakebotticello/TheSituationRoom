@@ -45,7 +45,7 @@ def _event(client, tx, result, pending, key):
         body = (f"- A1: Push access for room {client.room_id}: {result['destination']} (fast-forward only). "
                 f"Branches: {branches}. Workspace: {result['workspace']}. First commit: {result['commit_oid']}. "
                 "Approve one 24-hour repo grant, with no automatic renewal; the push requires explicit resubmission. "
-                "Choose here or on the original phone prompt within 30 minutes; first answer wins.")
+                "Choose with the Approve or Deny buttons on the phone prompt, or on the cockpit's Push Broker card, within 30 minutes; first answer wins.")
         event = tx.event(frm="room", to=["jake"], kind="ask", arc=client.arc, body=body,
                          meta={"event": "push_broker", key: request, "ask_type": desk.APPROVAL,
                                "expires_utc": result["expires_utc"]})
@@ -222,7 +222,7 @@ UNCONFIRMED = "extension unconfirmed; read the card before tapping again"
 
 def extend(client, body):
     """The owner's +4h or +24h on this room's own live grant (P36-63), /api/push/extend {hours, expires_utc}: one broker call, never replayed.
-    expires_utc is the expiry the card showed. Answers `extended` or the broker's `refused` with its reason, each only for exactly this
+    expires_utc is the expiry his card showed. Answers `extended` or the broker's `refused` with its reason, each only for exactly this
     ask; a reply that is lost or does not match is a 503 unconfirmed, and no error text leaves with it."""
     from pushbroker.grants import ROOM_HOURS
     from pushbroker.policy import Refused

@@ -150,8 +150,8 @@ class Claims(Room):
         for event, extra in (("item", {"item": "agentMessage"}), ("turn", {"status": "completed"})):
             db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=ARC, body=event,
                       meta=dict(event=event, chair="oc", turn="t1", **extra))
-        self.assertIn(("stew", "t1"), batches._fold(self.store, "item", batches._Items).turns)
-        self.assertIn(("stew", "t1"), batches._fold(self.store, "turn", batches._Completed).turns)
+        self.assertIn("t1", batches._fold(self.store, "item", batches._Items).turns["stew"])
+        self.assertIn("t1", batches._fold(self.store, "turn", batches._Completed).turns["stew"])
 
 
 class Mail(Room):

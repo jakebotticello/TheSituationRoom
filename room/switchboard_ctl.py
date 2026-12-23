@@ -14,6 +14,7 @@ stop a process it doesn't know, upgrade and rollback alike; both ports must then
 flip name the phase and the live state and do not undo the selection (room.install owns the pointer). The task scripts run the
 way room_tasks runs its script; `runner`, `health` and `probe` are injectable so no test touches the real Steward.
 """
+import functools
 import json
 import pathlib
 import re
@@ -29,7 +30,7 @@ LAUNCHER = "run_switchboard.vbs"
 HELPER = "restart_switchboard.vbs"
 SCRIPT = "switchboard_task.ps1"
 EXE_SOURCE = "launcher_src/TsarLaunch.cs"      # install.EXE_SOURCE: a version with it has scripts that accept the exe task action (P49-24)
-TIMEOUT_S = 90
+TIMEOUT_S = 180    # one whole script run: its start waits up to 120 s (switchboard_task.ps1 $startWaitSeconds) after up to 10 s for the task to idle
 SHA = re.compile(r"[0-9a-f]{40}")
 # After a hand-over's stop, the Steward's port must REFUSE within FREE_S, the ps1's own wait for 8780. Windows refuses a closed
 # loopback port only after ~2 s (2.042 s measured, room:585490), so each probe gets PROBE_S, capped to the time left.
@@ -40,27 +41,41 @@ class SwitchboardError(RuntimeError):
     pass
 
 
-def _health(port=switchboard_port.PORT):
-    """-> the Steward's /api/health dict, or None when nothing listens. Anything else answering is a SwitchboardError."""
+class HealthTimeout(SwitchboardError):
+    """The health call ran out of time: the port may hold this very switchboard, still binding before it serves (switchboard_task.ps1). A caller
+    that must tell the product from a stranger (room.install's port step) reads this type, never the message."""
+
+
+def _health(port=None):
+    """-> the Steward's /api/health dict, or None when nothing listens. Anything else answering is a SwitchboardError (a timeout, the subclass
+    HealthTimeout). No port means this process's switchboard port."""
+    port = port or switchboard_port.PORT
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3) as response:
             data = json.loads(response.read())
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, ConnectionRefusedError):
             return None
-        raise SwitchboardError(f"port {port} did not answer /api/health cleanly ({type(exc.reason).__name__}); not touching it") from None
+        kind = HealthTimeout if isinstance(exc.reason, TimeoutError) else SwitchboardError
+        raise kind(f"port {port} did not answer /api/health cleanly ({type(exc.reason).__name__}); not touching it") from None
     except (OSError, ValueError) as exc:
-        raise SwitchboardError(f"port {port} did not answer /api/health cleanly ({type(exc).__name__}); not touching it") from None
+        kind = HealthTimeout if isinstance(exc, TimeoutError) else SwitchboardError
+        raise kind(f"port {port} did not answer /api/health cleanly ({type(exc).__name__}); not touching it") from None
     if not isinstance(data, dict) or data.get("service") != SERVICE:
         raise SwitchboardError(f"port {port} is held by something that is not the switchboard")
     return data
 
 
-def _run(script, action, root):
+def _run(script, action, root, port=None):
+    """Run the task script's `action`; `-Port` names the switchboard's port (this process's, unless a caller that has just resolved the machine's
+    ports names its own), because the script's own default is 8780."""
     args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script),
-            "-Action", action, "-AppRoot", str(root)]
+            "-Action", action, "-AppRoot", str(root), "-Port", str(port or switchboard_port.PORT)]
     try:
         done = subprocess.run(args, capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        raise SwitchboardError(f"{action}: the task script was killed after {TIMEOUT_S} s"
+                               + ("; the host may still be starting" if action == "start" else "")) from None
     except (OSError, subprocess.SubprocessError) as exc:
         raise SwitchboardError(f"{action}: {type(exc).__name__}") from None
     if done.returncode:
@@ -98,8 +113,13 @@ def _components(up):
 
 
 class Controller:
-    def __init__(self, root, runner=_run, health=_health, probe=local_http.identity, clock=time.monotonic, sleep=time.sleep):
-        self.root, self.runner, self.health, self.probe = pathlib.Path(root), runner, health, probe
+    def __init__(self, root, runner=None, health=None, probe=local_http.identity, clock=time.monotonic, sleep=time.sleep, port=None):
+        """`port` is the switchboard's: this process's unless the caller (room.install, which has just resolved the machine's ports) names it.
+        The default runner and health read it from here, so one install uses one port from preflight to report."""
+        self.port = port or switchboard_port.PORT
+        self.root, self.probe = pathlib.Path(root), probe
+        self.runner = runner or functools.partial(_run, port=self.port)
+        self.health = health or functools.partial(_health, self.port)
         self.clock, self.sleep = clock, sleep
 
     def forms(self):
@@ -164,7 +184,7 @@ class Controller:
         try:
             self.runner(script, "stop", self.root)
             if self.health() is not None:
-                raise SwitchboardError(f"port {switchboard_port.PORT} still answers after the stop")
+                raise SwitchboardError(f"port {self.port} still answers after the stop")
             self._refuses(port)
         except SwitchboardError as exc:
             try:

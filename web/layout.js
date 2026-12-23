@@ -25,6 +25,11 @@ export const DEFAULT = {
   tab: "center",
   collapsed: {left: false, center: false, right: false},   // P39: a pane folded to its rail; cols keep the width to restore
 };
+// P54-2: a monitor with no saved workspace and a window under SMALL_WIDTH starts with a wider center. 40/20/40 leaves the OC conversation
+// about 20% of the shell (217 px at 1280), too narrow for its title and composer. 30/33/37 (measured on the fixtures page: center 358 px and right
+// 402 px at 1280, 293 and 328 at 1081) keeps the Control pane's four tabs whole at 1280. A saved workspace keeps its own split.
+export const SMALL_WIDTH = 1700;
+export const SMALL_COLS = [0.30, 0.33, 0.37];
 export const RAIL = {left: 144, center: 28, right: 124};    // px a folded pane keeps: its title rail plus the 96px summary column
 const PANES = ["left", "center", "right"];
 
@@ -36,8 +41,9 @@ export const workspaceKey = (arc, mon = monitorKey()) => `ws.${arc || "*"}.${mon
 
 // A saved workspace is merged over the default, so a key added later never reads as undefined.
 export function loadWorkspace(key) {
-  const saved = store.get(key, null) || {};
+  const raw = store.get(key, null), saved = raw || {};
   const ws = structuredClone(DEFAULT);
+  if (raw == null && globalThis.innerWidth < SMALL_WIDTH) ws.cols = [...SMALL_COLS];
   for (const k of Object.keys(ws)) if (saved[k] != null) ws[k] = typeof ws[k] === "object" && !Array.isArray(ws[k]) ? {...ws[k], ...saved[k]} : saved[k];
   if (!Array.isArray(ws.cols) || ws.cols.length !== 3 || ws.cols.some((f) => !Number.isFinite(f) || !(f > 0))) ws.cols = [...DEFAULT.cols];
   else ws.cols = normalise(ws.cols, MIN_REGION);

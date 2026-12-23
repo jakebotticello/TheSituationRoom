@@ -149,14 +149,15 @@ function StartSelected {
     Enable-ScheduledTask -TaskName $taskName | Out-Null
     WaitTaskIdle
     Start-ScheduledTask -TaskName $taskName
+    $startWaitSeconds = 120    # a Steward host answered /api/identity at +70.9 s on a healthy boot (room:1441334); switchboard_ctl.TIMEOUT_S must stay above this
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $current = SwitchboardState -Started
         if ($current.up) { return }
         if ($current.error) { throw $current.error }
         Start-Sleep -Milliseconds 250
-    } while ($clock.Elapsed.TotalSeconds -lt 30)
-    throw "the switchboard did not answer on port $Port within 30 seconds"
+    } while ($clock.Elapsed.TotalSeconds -lt $startWaitSeconds)
+    throw "the switchboard did not answer on port $Port within $startWaitSeconds seconds; the host may still be starting"
 }
 function StopSelected {
     $before = SwitchboardState

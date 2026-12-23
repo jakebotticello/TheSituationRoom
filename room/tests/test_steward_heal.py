@@ -347,6 +347,123 @@ class Alarm(unittest.TestCase):
         self.assertEqual(self.alarms, [("oc", "dead")])
 
 
+class Revival(Rig):
+    """P54-44: Revive, the non-Steward rooms' one boot-time heal of a dead OC, over the same Heal."""
+
+    def setUp(self):
+        super().setUp()
+        self.heal = heal.Heal(self.act, lambda oc: self.epoch, lambda text, meta: self.rows.append((text, meta)), clock=self.clock,
+                              left_vacant=lambda oc: self.own, label="OC revive")
+        self.own, self.settled, self.holders, self.reads = False, True, ["oc"], []
+        self.seat = None
+        self.revive = heal.Revive(lambda: self.holders, self.read, self.heal, lambda: self.settled)
+
+    def read(self, oc):
+        self.reads.append(oc)
+        return self.seat
+
+    def run_passes(self, how, n=1, step=30):
+        self.seat = how
+        for _ in range(n):
+            self.revive.pass_()
+            self.clock.t += step
+
+    def test_a_dead_oc_after_boot_is_resumed_once_and_the_row_says_oc_revive(self):
+        self.run_passes("dead")
+        self.assertEqual(self.acts, [1000.0])
+        self.assertTrue(self.rows[0][0].startswith("OC revive oc: "))
+        self.run_passes("up", n=3)
+        self.assertEqual(len(self.acts), 1, "it is back: no second spawn")
+
+    def test_nothing_is_read_or_done_before_the_boot_resume_settles(self):
+        self.settled = False
+        self.run_passes("dead", n=3)
+        self.assertEqual((self.reads, self.acts), ([], []))
+        self.settled = True
+        self.run_passes("dead")
+        self.assertEqual(len(self.acts), 1)
+
+    def test_an_oc_that_is_up_at_the_first_read_ends_the_driver_and_a_later_death_is_not_revived(self):
+        self.run_passes("up")
+        self.assertTrue(self.revive.done)
+        self.run_passes("dead", n=5)
+        self.assertEqual((self.acts, self.reads), ([], ["oc"]), "after done it does not even read")
+
+    def test_a_seat_empty_by_a_stop_stays_down_and_one_the_room_left_empty_is_resumed(self):
+        self.run_passes("vacant", n=3)
+        self.assertEqual((self.acts, self.revive.done), ([], True))
+        self.setUp()
+        self.own = True
+        self.run_passes("vacant")
+        self.assertEqual(len(self.acts), 1)
+
+    def test_an_unknown_read_neither_acts_nor_ends_the_driver(self):
+        self.run_passes(None, n=3)
+        self.assertEqual((self.acts, self.revive.done), ([], False))
+        self.run_passes("dead")
+        self.assertEqual(len(self.acts), 1)
+
+    def test_no_holder_or_two_holders_do_nothing(self):
+        for holders in ([], ["oc", "oc2"]):
+            with self.subTest(holders=holders):
+                self.setUp()
+                self.holders = holders
+                self.run_passes("dead", n=3)
+                self.assertEqual((self.reads, self.acts, self.revive.done), ([], [], False))
+
+    def test_a_stop_that_reaches_the_seat_drops_the_episode_and_the_seat_stays_down(self):
+        self.run_passes("dead")
+        self.epoch = 1                                          # an explicit stop
+        self.run_passes("dead", n=5)
+        self.assertEqual((len(self.acts), self.revive.done), (1, True))
+        self.assertEqual(self.outcomes()[-1], "dropped")
+
+    def test_it_gives_up_after_REVIVE_ATTEMPTS_refused_tries_and_names_it(self):
+        self.fail = RuntimeError("no thread")
+        self.run_passes("dead", n=100)                          # 50 minutes of 30 s passes
+        self.assertEqual(len(self.acts), heal.REVIVE_ATTEMPTS)
+        self.assertTrue(self.revive.done)
+        self.assertEqual(self.outcomes()[-1], "dropped")
+        self.assertIn("gave up after 5 attempts", self.rows[-1][0])
+
+    def test_five_accepted_then_dead_tries_are_never_followed_by_a_sixth(self):
+        """The budget is checked before Heal.step can dispatch: an accepted try that dies again, past the 900 s backoff, was retried."""
+        self.run_passes("dead", n=200)                         # every try is accepted, and the seat is dead again at the next read
+        self.assertEqual(len(self.acts), heal.REVIVE_ATTEMPTS)
+        self.assertTrue(self.revive.done)
+        self.assertEqual(self.outcomes()[-1], "dropped")
+        self.assertIn("gave up after 5 attempts", self.rows[-1][0])
+
+    def test_a_stop_after_the_budget_is_spent_is_dropped_by_heal_not_called_a_give_up(self):
+        self.run_passes("dead", n=31)                          # the fifth accepted try is made at 1900 s, in the 31st pass; the next read would give up unless a stop moved first
+        self.assertEqual(self.heal.ep["attempts"], heal.REVIVE_ATTEMPTS)
+        self.epoch = 1
+        self.run_passes("dead")
+        self.assertIn("explicit stop", self.rows[-1][0])
+        self.assertNotIn("gave up", self.rows[-1][0])
+        self.assertEqual((len(self.acts), self.revive.done), (heal.REVIVE_ATTEMPTS, True))
+
+    def test_a_holder_change_after_the_budget_is_spent_takes_heals_own_drop_path(self):
+        self.run_passes("dead", n=31)
+        self.holders = ["oc2"]
+        self.run_passes("dead")
+        self.assertIn("holder changed", self.rows[-2][0])      # the old episode is dropped by Heal, not given up on
+        self.assertNotIn("gave up", " ".join(text for text, _ in self.rows))
+        self.assertEqual(self.heal.ep["oc"], "oc2")            # and the new holder's own episode is the deferred F4: pinned as it is
+
+    def test_unknown_reads_keep_the_episode_open_and_a_later_dead_read_is_still_within_its_budget(self):
+        self.run_passes("dead")
+        self.run_passes(None, n=40)                            # 20 minutes of unknown reads: the episode stays open
+        self.assertFalse(self.revive.done)
+        self.run_passes("dead", n=60)
+        self.assertLessEqual(len(self.acts), heal.REVIVE_ATTEMPTS)
+
+    def test_a_resume_that_holds_ends_the_episode_and_the_driver(self):
+        self.run_passes("dead")
+        self.run_passes("up", n=heal.STABLE_S // 30 + 3)
+        self.assertEqual((len(self.acts), self.revive.done), (1, True))
+
+
 class Resume(unittest.TestCase):
     """The act: a dead occupant goes through recover, a vacant seat through a vacant-only resume spawn."""
 

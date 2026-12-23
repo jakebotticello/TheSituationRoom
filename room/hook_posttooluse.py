@@ -204,8 +204,10 @@ def run():
     # `emitted` marker nor clears it, and confirms no inbox read. The main thread's next call still does (P37-2 #1).
     sent = None if agent else hook_batch.emitted()    # a batch an earlier hook printed: this call is the proof it landed
     rid = None if agent else response_id(event)
+    ms = event.get("duration_ms")    # P54-19: the harness's own tool run time, when the event carries one; the room validates it
     body = {**{k: event.get(k) for k in ("session_id", "tool_name", "tool_use_id")}, **({"emitted": sent} if sent else {}),
-            **({"response_id": rid} if rid else {}), **({"agent_id": agent} if agent else {})}
+            **({"response_id": rid} if rid else {}), **({"agent_id": agent} if agent else {}),
+            **({"duration_ms": ms} if ms is not None else {})}
     began = time.monotonic()
     try:
         status, raw = hook_batch.call("/api/chair/posttool", body, TIMEOUT_S)

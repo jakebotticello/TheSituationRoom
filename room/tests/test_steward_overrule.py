@@ -8,7 +8,7 @@ import json
 import re
 from unittest import mock
 
-from room import config, mcp, steward_link, steward_overrule
+from room import config, mcp, overcap, steward_link, steward_overrule
 from room.tests.test_approval_overrule import OverruleRig
 from room.tests.test_slice3 import ARC
 from room.writes import RoomError
@@ -83,7 +83,8 @@ class Preview(Rail):
         open deny, by the exact recorded id. An unflagged one and an unknown id (a bare number) are each refused by name."""
         self.payload.update(tool_name="Bash", tool_input={"command": "curl -X POST http://example.com/" + "z" * mcp.BODY_CAP})
         self.a._target = lambda chair, verdict: "oc"
-        out = self.decide()
+        with mock.patch.object(overcap, "save", side_effect=OSError("disk full")):   # P54-17: only an unsavable call is denied
+            out = self.decide()
         self.assertEqual(out["decision"], "deny", out)
         (target,) = re.findall(r"\(approval (room:\d+)\)", out["reason"])         # the id the deny names to the chair
         self.refused(lambda: steward_overrule.preview(self.ov, ARC, {"approval": target}), 409, "not an open deny")

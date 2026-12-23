@@ -14,6 +14,10 @@ ARC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9 ._&'-]{1,40}$")
 COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 FIELDS = ("project_name", "theme_color", "repo_root", "canon_foundation")
+# The hours fields in an arc's record, kept across an identity edit; SHOWN reaches the page. seated_hours is the Agent Hours card's
+# figure (seatedcard.py). agenthours.py's two, seat tenure and finished-turn time, serve the OC's hours tool and are drawn nowhere.
+COUNTERS = ("agent_hours", "agent_hours_cursor", "work_hours", "work_hours_cursor", "seated_hours")
+SHOWN = ("seated_hours",)
 KEEP = object()
 _lock = threading.Lock()
 
@@ -96,7 +100,7 @@ def set_identity(arc, project_name=KEEP, theme_color=KEEP, path=None, *, repo_ro
     with _lock:
         data = load(path)
         entry = {f: v for f, v in dict(data.get(arc) or {}, **checked).items()
-                 if (f in FIELDS and v) or f in ("agent_hours", "agent_hours_cursor")}
+                 if (f in FIELDS and v) or f in COUNTERS}
         if entry:
             data[arc] = entry
         else:
@@ -105,10 +109,21 @@ def set_identity(arc, project_name=KEEP, theme_color=KEEP, path=None, *, repo_ro
     return _record(entry)
 
 
+def put_seated(figures, path=None):
+    """Replace every arc's `seated_hours` with `figures` ({arc: entry}), keeping the rest of each record."""
+    path = path or PATH
+    with _lock:
+        data = load(path)
+        for entry in data.values():
+            entry.pop("seated_hours", None)
+        for arc, entry in figures.items():
+            data.setdefault(arc, {})["seated_hours"] = entry
+        jsonstore.write_atomic(path, data)
+
+
 def annotate(arcs, path=None):
     data = load(path)
     return [dict(a, **{f: (data.get(a.get("arc")) or {}).get(f) for f in ("project_name", "theme_color")},
-                 **({"agent_hours": data[a.get("arc")]["agent_hours"]}
-                    if "agent_hours" in (data.get(a.get("arc")) or {}) else {}))
+                 **{k: data[a.get("arc")][k] for k in SHOWN if k in (data.get(a.get("arc")) or {})})
             if isinstance(a, dict) else a
             for a in arcs or []]

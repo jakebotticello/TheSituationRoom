@@ -196,8 +196,13 @@ export function writerFor(actions: BlockActions, boardId: string): Writer {
   return writer;
 }
 
+/** Does this block, or one inside it, carry a drawing's markup and script? */
+export const holdsDrawing = (block: Block): boolean =>
+  "drawing" in block || (block.kind === "section" && block.children.some(holdsDrawing));
+
 export interface Clip {
   boardId: string;
+  imported: boolean;                                       // copied from an imported board: its drawings must not become ours
   block: Block;
   cut: boolean;                                            // pasted on its own board, a cut block moves, ids and all
 }

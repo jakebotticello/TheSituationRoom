@@ -284,12 +284,14 @@ def name_problems(rel, text, allowed):
 
 def name_table():
     """-> {path: {shape: count}}: the table's classes (principal, identifier, relay, rung, bare, oracle, legacy, frozen) summed, each entry a
-    reviewed use. frozen: the prose inside the built Code Map trees, which ship byte-equal to the source they are stamped from."""
+    reviewed use. frozen: the prose inside the built Code Map trees, which ship byte-equal to the source they are stamped from. A table path
+    that holds the name is written with {n} and expanded only for lookup, as the key table does, so the table never spells it."""
     merged = {}
     for rows in json.loads(NAME_TABLE.read_text(encoding="utf-8")).values():
         for rel, shapes in rows.items():
+            path = rel.replace("{n}", NAME_TEXT)
             for shape, n in shapes.items():
-                merged.setdefault(rel, {})[shape] = merged.get(rel, {}).get(shape, 0) + n
+                merged.setdefault(path, {})[shape] = merged.get(path, {}).get(shape, 0) + n
     return merged
 
 

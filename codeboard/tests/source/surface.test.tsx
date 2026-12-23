@@ -4,8 +4,9 @@ import {createRoot, type Root} from "react-dom/client";
 import {afterEach, describe, expect, it, vi} from "vitest";
 import {WorkspaceStore} from "../../src/app/store.ts";
 import type {HostBridge} from "../../src/contracts/bridge.ts";
-import type {BlockActions, SurfaceProps} from "../../src/contracts/renderers.ts";
+import type {BlockActions, SurfaceModule, SurfaceProps} from "../../src/contracts/renderers.ts";
 import type {SourceRef} from "../../src/contracts/types.ts";
+import {surface as languages} from "../../src/languages/index.tsx";
 import {surface} from "../../src/source/index.ts";
 import {base, head, record} from "../changes/fixture.ts";
 
@@ -28,6 +29,8 @@ function room() {
       return {rev: args.rev, path: args.path, status: "ok", text: "a\nb\nc\n", totalLines: 3, language: "python"};
     }
     if (name === "source.tree") return {rev: args.rev, truncated: false, entries: [{path: "logo.png", type: "file"}]};
+    if (name === "source.search") return {rev: args.rev, truncated: false, matches: [{path: "app/util.py", line: 3, text: "c"}]};
+    if (name === "lsp.status") return {servers: [{language: "python", state: "ready"}]};
     if (name === "lsp.query") return {status: "unavailable", locations: [], symbols: [], detail: "no Python server is installed"};
     throw new Error(`unexpected ${name}`);
   });
@@ -44,23 +47,45 @@ afterEach(() => {
   Object.assign(reader, {line: 2, selection: [2, 3]});
 });
 
-function show(bridge: HostBridge, selection?: SurfaceProps["selection"]) {
+/** `beside` is a second surface drawn from the same selection, as the workspace draws the panels beside the pane. */
+function show(bridge: HostBridge, selection?: SurfaceProps["selection"], beside?: SurfaceModule) {
   const body = document.body.appendChild(document.createElement("div"));
   const store = new WorkspaceStore(bridge);   // the workspace's own openSource: a move comes back as it does there
   const openSource = (to: SourceRef) => { store.openSource(to); follow(store.snapshot().selection); };
   const actions = {ask: vi.fn(), openSource} as unknown as BlockActions;
+  const draw = (to: SurfaceProps["selection"]) => (
+    <>
+      <surface.Component bridge={bridge} record={record} readOnly={false} selection={to} actions={actions} />
+      {beside && <beside.Component bridge={bridge} record={record} readOnly={false} selection={to} actions={actions} />}
+    </>
+  );
   root = createRoot(body);
-  root.render(<surface.Component bridge={bridge} record={record} readOnly={false} selection={selection} actions={actions} />);
+  root.render(draw(selection));
   const says = (text: string) => vi.waitFor(() => expect(body.textContent).toContain(text));
   const button = (text: string) => vi.waitFor(() => {
     const found = [...body.querySelectorAll("button")].find((item) => item.textContent === text && !item.disabled);
     expect(found, text).toBeTruthy();
     return found!;
   });
-  const follow = (to: SurfaceProps["selection"]) =>
-    root.render(<surface.Component bridge={bridge} record={record} readOnly={false} selection={to} actions={actions} />);
+  const follow = (to: SurfaceProps["selection"]) => root.render(draw(to));
   const moved = () => store.snapshot().selection?.ref;    // what the other surfaces are on
-  return {body, actions, says, button, follow, moved};
+  const search = async (text: string, hit: string) => {   // the browser's own search box, then the match that starts with `hit`
+    (await button("Files and search")).click();
+    const box = await vi.waitFor(() => {
+      const found = body.querySelector<HTMLInputElement>('input[aria-label="Search this revision"]');
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(box, text);
+    box.dispatchEvent(new Event("input", {bubbles: true}));
+    (await button("Search")).click();
+    (await vi.waitFor(() => {
+      const found = [...body.querySelectorAll<HTMLButtonElement>(".cb-browse .cb-list button")].find((item) => item.textContent?.startsWith(hit));
+      expect(found, hit).toBeTruthy();
+      return found!;
+    })).click();
+  };
+  return {body, actions, says, button, follow, moved, search};
 }
 
 const ref = {path: "app/main.py", side: "head" as const, startLine: 2, endLine: 3, pin: head, quote: {first: "b", last: "c"}};
@@ -95,6 +120,31 @@ describe("source inspector", () => {
     expect(view.body.textContent).not.toContain("· lines");
     view.follow({ref: {path: "logo.png", side: "head", startLine: 1, endLine: 1, pin: head}});    // from outside it cites line 1
     await view.says("· lines 1-1");
+  });
+
+  it("moves the workspace to a search match, on the line the match is on", async () => {
+    const {bridge, call} = room();
+    const view = show(bridge, {ref});
+    await view.search("c", "app/util.py:3");
+    await vi.waitFor(() => expect(view.moved()).toMatchObject({path: "app/util.py", side: "head", pin: head, startLine: 3, endLine: 3}));
+    expect(call).toHaveBeenCalledWith("source.search", {rev: head, query: "c"});
+    await view.says("· lines 3-3");
+  });
+
+  it("keeps the language panel on the file, side and revision the pane is on, whichever way the pane moves", async () => {
+    const view = show(room().bridge, {ref}, languages);
+    const named = () => view.body.querySelector(".cb-lsp header p")?.textContent;
+    const says = (text: string) => vi.waitFor(() => expect(named()).toBe(text));
+    await says(`app/main.py · head @ ${head.commit!.slice(0, 8)}`);
+    (await view.button("Files and search")).click();
+    (await view.button("logo.png")).click();                                      // from the file list
+    await says(`logo.png · head @ ${head.commit!.slice(0, 8)}`);
+    await view.search("c", "app/util.py:3");                                      // from a search match
+    await says(`app/util.py · head @ ${head.commit!.slice(0, 8)}`);
+    (await view.button("base")).click();                                          // across to the base
+    await says(`app/util.py · base @ ${base.commit!.slice(0, 8)}`);
+    (await view.button("head")).click();                                          // and back
+    await says(`app/util.py · head @ ${head.commit!.slice(0, 8)}`);
   });
 
   it("warns when the pinned lines are not what the link quoted, and names an unavailable language service", async () => {

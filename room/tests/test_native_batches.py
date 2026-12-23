@@ -330,6 +330,12 @@ class HookSubagent(unittest.TestCase):
             body, cleared = self.run_hook({"session_id": "S", "tool_name": "Bash", "tool_use_id": "t", **extra})
             self.assertEqual((body.get("emitted"), "agent_id" in body, cleared), ("room:5", False, [True]))
 
+    def test_the_harness_run_time_is_sent_only_when_the_event_carries_one(self):
+        call = {"session_id": "S", "tool_name": "Bash", "tool_use_id": "t"}
+        self.assertEqual(self.run_hook({**call, "duration_ms": 61000})[0]["duration_ms"], 61000)
+        for event in (call, {**call, "duration_ms": None}):
+            self.assertNotIn("duration_ms", self.run_hook(event)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

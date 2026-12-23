@@ -56,7 +56,7 @@ const reporter = (id, extra = {}) => ({id, label: id === "claude" ? "Claude" : "
 
 test("weekly usage draws only the weekly windows of each vendor's reporter, titled Weekly usage, with the source room in the hover", () => {
   const html = usageCard({usage: {reporters: [reporter("claude"), reporter("codex")]}}, NOW);
-  assert.match(html, /<span class="telemetry-kicker">Weekly usage<\/span>/);
+  assert.match(html, /<span class="telemetry-kicker">Weekly Usage<\/span>/);
   assert.equal((html.match(/usage-gauge-wrap/g) || []).length, 2);
   assert.match(html, /data-window-id="claude-7d"/);
   assert.match(html, /data-window-id="codex-7d"/);
@@ -73,7 +73,7 @@ test("a reporter's refresh flag survives to the gauge's freshness: an on_turn re
 
 test("no reporter, none with a weekly window, or no usage key is unavailable", () => {
   const none = {id: "claude", label: "Claude", windows: [{id: "5h", label: "Session", minutes: 300, used_pct: 1}]};
-  for (const data of [{}, {usage: {}}, {usage: {reporters: []}}, {usage: {reporters: [none]}}]) assert.match(usageCard(data, NOW), /Weekly usage<\/span><p class="tb-unavailable">Unavailable: /);
+  for (const data of [{}, {usage: {}}, {usage: {reporters: []}}, {usage: {reporters: [none]}}]) assert.match(usageCard(data, NOW), /Weekly Usage<\/span><p class="tb-unavailable">Unavailable: /);
 });
 
 const rooms = [{id: "steward", status: {up: true}}, {id: "tsar", display_name: "The Situation Room", status: {up: true}}, {id: "jade", display_name: "Jade Lab", status: {up: false}},

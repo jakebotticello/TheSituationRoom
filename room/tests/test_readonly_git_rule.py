@@ -22,7 +22,7 @@ ALLOWED = [
     r"git -C C:/projects/sample/tsar switch other",
     r"git -C C:/projects/sample/tsar rebase main",
     r"git -C C:/projects/sample/tsar merge other",
-    r"git -C C:/projects/sample/tsar -c core.pager=calc log",
+    r"git -C C:/projects/sample/tsar -c core.pager=calc diff --stat",           # a -c before log/show asks since P23-260 (git read effects)
     r"git -C C:/projects/sample/tsar worktree remove C:/projects/sample/tsar/_scratch/wt/x",
     r"git -C C:/Users/someone log",
     r"git -C C:/projects/sample/tsar checkout --ours -- room/x.py",     # not destructive; `checkout -- f` still asks

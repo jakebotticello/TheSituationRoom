@@ -10,7 +10,7 @@ verified guest id, and never a room handler, so no chair is forged and no relay 
 """
 import threading
 
-from . import board, bridge, canon, config, db, hidden_seats, mcp, roomconfig
+from . import board, bridge, canon, config, db, hidden_seats, jake_say, mcp, roomconfig
 from .desk import ASK_LOCK, DECISION, item_tags, retag
 from .mcp import ToolError
 
@@ -21,9 +21,13 @@ class GuestRoom:
     TOOLS = {
         "say": {"description": "Send a message as yourself. to: room, a chair, @ROLE, jake or another guest (a list is allowed). "
                                f"Local direct addresses also accept name@{config.ROOM_TAG}. "
-                               "Words only: it never acts for you. Not huddle, phone, foreign tags or qualified roles.",
+                               "Words only: it never acts for you. Not huddle, phone, foreign tags or qualified roles. "
+                               "A say to jake is refused as a routine wrap-up (SOP #1: your reply already shows in his Conversation "
+                               "pane) unless it cites a message of his to you in refs, or carries alert=true (an urgent alert; to "
+                               "jake only). A decision goes through ask.",
                 "properties": {"to": {"type": ["string", "array"]}, "body": {"type": "string"},
-                               "refs": {"type": "array", "items": {"type": "string"}}},
+                               "refs": {"type": "array", "items": {"type": "string"}},
+                               "alert": {"type": "boolean"}},
                 "required": ["to", "body"]},
         "ask": {"description": "Ask for a decision. items: lines like 'D1: text' or 'A1: text'; an item may add one line "
                                "'\\n  options: a | b' (two or more different choices), which the Desk shows as buttons. to: as say. The answer arrives "
@@ -49,8 +53,9 @@ class GuestRoom:
                     "properties": {"limit": {"type": "integer"}}, "required": []},
         "log": {"description": "Read the room's stream on your arc. Filters: since, from, kind, q, limit. With NONE of since, "
                                "from, kind or q you get the NEWEST page (tail: true). The cursor is a seq of THIS boot "
-                               "(boot_id): to page on, pass since=<cursor> AND boot=<boot_id>. A page ends at whole events "
-                               "near 16 KB; `more` says there is a next page.",
+                               "(boot_id): to page on, pass since=<cursor> AND boot=<boot_id>. A call examines a bounded "
+                               "stretch of the log, so a page can be EMPTY with more=true: keep paging with the cursor. A page "
+                               "ends at whole events near 16 KB; `more` says there is a next page.",
                 "properties": {"since": {"type": "integer"}, "boot": {"type": "string"}, "from": {"type": "string"},
                                "kind": {"type": "string"}, "q": {"type": "string"}, "limit": {"type": "integer"}},
                 "required": []},
@@ -142,7 +147,11 @@ class GuestRoom:
 
     def _say(self, name, a):
         to = self._targets(name, a.get("to"))
-        ev = self._record(name, to, mcp._body(a.get("body"), "say"), mcp._refs(a, "say"), "say")
+        refs, alert = mcp._refs(a, "say"), a.get("alert")
+        refused = jake_say.check(self.room.store, name, self.guests.arc_of(name), to, refs, alert)     # P57-5: SOP #1 at the owner-directed send
+        if refused:
+            raise ToolError(refused)
+        ev = self._record(name, to, mcp._body(a.get("body"), "say"), refs, "say", {"alert": True} if alert else None)
         return {"id": ev["id"], "to": ev["to"], "kind": "say"}
 
     def _ask(self, name, a):

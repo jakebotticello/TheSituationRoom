@@ -20,9 +20,10 @@ A persisted projection is deferred (oc room:41417): HOME this module, TRIGGER a 
 import os
 import re
 
-from . import board, canon, config, db, directives, phase_check, projections, prompts, reviews, roles, roomconfig, steward, voice
+from . import board, canon, chair_tmp, config, db, directives, phase_check, projections, prompts, reviews, roles, roomconfig, steward, voice
 from .phases import BOARD_KEY
 from .roles import is_owner
+from .store import StoreError
 
 
 def _same(a, b):
@@ -31,6 +32,8 @@ def _same(a, b):
     return roomconfig.canonical_chair(a) == roomconfig.canonical_chair(b)
 
 EVENT = "note"
+TEMP_EVENT = "temp_block"      # P23-269 S3b: one per non-OC (chair, generation), written by handoff_temp.settle before the manifest
+TEMP_BYTES = 1536              # the rendered Temp block's share of ROWS_BYTES
 FLAG = "⚠ no notes recorded this generation"
 SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 ROOM_ID = re.compile(r"^room:\d+$")
@@ -100,8 +103,8 @@ def check(args, cap=None):
 def owned(store, chair, arc, ids):
     """Each of `ids` is a note of `chair`'s in `arc`, any generation of that chair: the line a successor may retire
     (oc room:133298). Anyone else's row, another arc's row or a non-note is refused by name."""
-    with store.lock:
-        events = [store.events.get(i) for i in ids]
+    got = _hydrate(store, ids)
+    events = [got.get(i) for i in ids]
     bad = [i for i, e in zip(ids, events) if not e or e.get("arc") != arc or (e.get("meta") or {}).get("event") != EVENT
            or not _same(e["meta"].get("chair"), chair)]
     if bad:
@@ -141,6 +144,73 @@ def _note_row(e):
             "retire": bool(m.get("retire"))}
 
 
+class _Notes(projections.Eager):
+    """Each arc's notes, first sight first, as the fields a reader picks rows by. The text (ruling, why, refs, ts, from)
+    stays in the log, so the Store may drop a note's dict (P55-3 rank 3); `_fill` reads it back for the rows shown."""
+
+    def __init__(self, store):
+        self.by_arc = {}
+        self._shared = {}                       # one copy of each repeated arc, chair and roles tuple
+
+    def prepare(self, e):
+        m = projections.meta_of(e)
+        ident, arc, chair, generation = e["id"], e.get("arc"), m.get("chair"), m.get("generation")
+        held, none, retire = tuple(m.get("roles") or ()), bool(m.get("none")), bool(m.get("retire"))
+        canon_sha, supersedes = m.get("canon"), tuple(m.get("supersedes") or ())
+        hash((ident, arc, chair, generation, held, canon_sha, supersedes))
+
+        def apply():
+            one = self._shared.setdefault
+            self.by_arc.setdefault(one(arc, arc), []).append(
+                (ident, one(chair, chair), generation, one(held, held), none, retire, canon_sha, supersedes))
+        return apply
+
+
+def _notes(store):
+    return projections.fold(store, "notes", ("event", EVENT), _Notes).by_arc
+
+
+def _meta_row(rec):
+    """A note row without its text. A reader that shows a row and skips `_fill` gets a KeyError, never a blank."""
+    ident, chair, generation, held, none, retire, canon_sha, supersedes = rec
+    return {"id": ident, "chair": chair, "generation": generation, "roles": list(held), "none": none, "retire": retire,
+            "canon": canon_sha, "supersedes": list(supersedes)}
+
+
+def _arc_notes(store, arc):
+    """The arc's note rows, oldest first, without their text: project()['notes'] before any `_fill`."""
+    with store.lock:
+        return [_meta_row(r) for r in _notes(store).get(arc, ())]
+
+
+def _chair_notes(store, chair, generation):
+    """One (chair, generation)'s note rows in every arc, without their text."""
+    with store.lock:
+        return [_meta_row(r) for recs in _notes(store).values() for r in recs if r[1] == chair and r[2] == generation]
+
+
+def _hydrate(store, ids):
+    """{id: event} for `ids`, from memory or the log. An id the Store knows and the log no longer holds raises by name,
+    never a shorter answer; an id it never saw is left out."""
+    got = store.get_many(ids)
+    lost = [i for i in ids if i not in got and store.known(i)]
+    if lost:
+        raise StoreError(f"the log no longer holds {lost}")
+    return got
+
+
+def _fill(store, rows):
+    """Add its text to each row in `rows`, by one read. -> rows."""
+    got = _hydrate(store, [r["id"] for r in rows])
+    for r in rows:
+        r.update(_note_row(got[r["id"]]))
+    return rows
+
+
+def _num(row):
+    return int(row["id"][5:])
+
+
 def _peer_row(e):
     """A vendor_prompt row filed as the owner's before oc#288 that is really a peer session's message: its text is sorted by
     prompts.peer, the only classifier. A row filed since carries origin_kind, and a peer one is a room system line the caller
@@ -150,12 +220,28 @@ def _peer_row(e):
             and prompts.peer(e.get("body") or "") is not None)
 
 
-def project(store, arc, upto=None, relay=None):
+def _project_notes(store, notes, upto, own):
+    """project()'s share of the note rows -> (rows at or before `upto`, the promoted note's event or None, rulings)."""
+    if upto is not None:
+        notes = [n for n in notes if _num(n) <= upto]
+    mark = next((n for n in reversed(notes) if n["canon"]), None)
+    # read back whole: the owner's words are compared against its rowid, or its ts for a relay file
+    promoted = _hydrate(store, [mark["id"]])[mark["id"]] if mark else None
+    rulings = [n for n in notes if not n["none"] and not n["canon"] and (mark is None or _num(n) > _num(mark))]
+    if own:
+        _fill(store, [n for n in notes if (n["chair"], n["generation"]) == own])
+    return notes, promoted, rulings
+
+
+def project(store, arc, upto=None, relay=None, own=None):
     """The projection of one snapshot of the store (see the module doc). Pure: the same events give the same result.
     `upto`: a handoff's high-water rowid; only room events at or before it count, so a review minutes later reads the
     rows the chair handed off, not the ones since. A relay file has no rowid, and its own `ts` is the author's, not its
-    arrival: it counts only when its id is in `relay`, the ids the manifest recorded as visible then (cxqc F1)."""
-    events = store.all_events()
+    arrival: it counts only when its id is in `relay`, the ids the manifest recorded as visible then (cxqc F1).
+    `notes` and `rulings` come without their text; `own`, a (chair, generation), gets its notes' text."""
+    with store.lock:
+        events, notes = store.all_events(), _arc_notes(store, arc)
+    notes, promoted, rulings = _project_notes(store, notes, upto, own)
     if upto is not None:
         events = [e for e in events if (_rowid(e) <= upto if _rowid(e) is not None
                                         else relay is None or e["id"] in relay)]
@@ -168,24 +254,22 @@ def project(store, arc, upto=None, relay=None):
         touched.setdefault(e["meta"]["key"], set()).add((e.get("from"), e["meta"].get("generation")))
     rows = [{"item": it["key"], "lede": it.get("lede") or "", "state": it["section"], "owner": it["owner"],
              "evidence": last[it["key"]]["id"] if it["key"] in last else "", "next": it.get("trigger") or "",
-             "touched": touched.get(it["key"], set()), "at": _rowid(last[it["key"]]) if it["key"] in last else 0}
+             "touched": touched.get(it["key"], set()), "at": _rowid(last[it["key"]]) if it["key"] in last else 0,
+             "temp_path": it.get("temp_path"), "temp_blocker": it.get("temp_blocker")}
             for b in board.build_board(boardev)["boards"] if b["arc"] == arc
             for it in b["items"] if it["section"] in OPEN]
     rows.sort(key=lambda r: (OPEN.index(r["state"]), r["item"]))
     rows += [{"item": f"review {d['review_id']} {d['file']}", "lede": d["path"], "state": "due", "owner": d.get("seat"),
               "evidence": d["sha"][:16], "next": "the reviewer's result", "touched": set(), "at": 0}
              for d in reviews.project(events, arc)["due"]]
-    notes = [e for e in here if (e.get("meta") or {}).get("event") == EVENT]
-    promoted = next((e for e in reversed(notes) if e["meta"].get("canon")), None)
-    rulings = [_note_row(e) for e in notes if not e["meta"].get("none") and not e["meta"].get("canon")
-               and _after(e, promoted)]
     said = sorted((e for e in here if e.get("from") == "jake" and e.get("kind") != "system" and _after(e, promoted)
                    and not _peer_row(e)),
                   key=lambda e: (e.get("ts") or "", _rowid(e) or 0))       # a rowid, never the id's text: room:10 < room:9
     jake = [{"id": e["id"], "ts": e.get("ts"), "body": e.get("body") or ""} for e in said]
     return {"arc": arc, "cursor": cursor, "rows": rows, "rulings": rulings, "jake": jake,
             "promoted": _note_row(promoted) if promoted else None,
-            "notes": [_note_row(e) for e in notes]}
+            "notes": notes,
+            "temp": [e["meta"] for e in here if (e.get("meta") or {}).get("event") == TEMP_EVENT]}
 
 
 # ---- rendering -------------------------------------------------------------------------------------------------------
@@ -267,6 +351,32 @@ def check_next(next_):
                           "your scratch that next points at")
 
 
+def _temp_block(p, chair, generation):
+    """-> (the `## Temp` lines, their bytes): what the room measured of this generation's own temp at its handoff (handoff_temp), from the
+    logged temp_block event, so the same events render the same bytes. Cut to TEMP_BYTES; empty without an event (an OC, a doc= file)."""
+    ev = next((m for m in reversed(p.get("temp") or []) if m.get("chair") == chair and m.get("generation") == generation), None)
+    if ev is None:
+        return [], 0
+    body = [f"- {clip(chair_tmp.describe(pl), 240)}" for pl in ev["places"]] or ["- no temp root"]
+    if ev.get("pad") != "found":
+        body.append(f"- session scratchpad: {'several, none picked' if ev.get('pad') == 'several' else 'none found'}")
+    head = "## Temp (measured by the room at handoff; lstat only, no link followed)"
+    kept, over, rest = _fit(body, TEMP_BYTES - POINTER_BYTES - len(head.encode("utf-8")) - 16, str, lambda s: s[:40])
+    lines = [head, *kept, *_omitted("temp lines", over, rest, f"`log kind=system q=temp_block` for {chair}"), ""]
+    return lines, len("\n".join(lines).encode("utf-8")) + 1
+
+
+def temp_block_of(store, chair, generation):
+    """The (chair, generation)'s temp_block event, or None: handoff_temp.settle's reuse key."""
+    return next((e for e in store.bucket(("event", TEMP_EVENT))
+                 if e["meta"].get("chair") == chair and e["meta"].get("generation") == generation), None)
+
+
+def own_note_texts(store, chair, generation):
+    """Each note this chair's generation recorded, ruling and why in one string: where a temp disposition may be written."""
+    return [f"{n['ruling'] or ''} {n['why']}" for n in _fill(store, _chair_notes(store, chair, generation))]
+
+
 def render(p, chair, generation, next_, flag=False, changelog=None, drift=None):
     """The handoff document from one projection: a short action doc (note 73581, cxc2 73676). Next, this generation's
     notes one line each, and the open board rows the chair owns or touched this generation, each section cut to its
@@ -289,6 +399,7 @@ def render(p, chair, generation, next_, flag=False, changelog=None, drift=None):
         kept, d_over, d_rest = _fit(items, cap, str, lambda s: s[:40])
         review = [head, *kept, *_omitted("review lines", d_over, d_rest, f"the room's say to {chair} that filed this"),
                   ""]
+    temp_lines, temp_bytes = _temp_block(p, chair, generation)
     gone = {i for n in p["notes"] for i in n["supersedes"]}
     mine = [n for n in p["notes"] if n["chair"] == chair and n["generation"] == generation and n["id"] not in gone
             and not n["retire"]]
@@ -298,9 +409,11 @@ def render(p, chair, generation, next_, flag=False, changelog=None, drift=None):
                                  lambda n: f"- {n['id']} · " + ("no material change" if n["none"] else
                                                                f"{clip(n['ruling'])} · refs {clip(', '.join(n['refs']))}"),
                                  lambda n: n["id"])
-    lines, r_over, r_rest = _fit(rows, config.ROWS_BYTES - POINTER_BYTES - (config.DRIFT_BYTES if drift else 0) - phase_bytes,
+    lines, r_over, r_rest = _fit(rows, config.ROWS_BYTES - POINTER_BYTES - (config.DRIFT_BYTES if drift else 0) - phase_bytes - temp_bytes,
                                  lambda r: f"- {r['item']} {clip(r['lede'])} · {r['state']} · {r['owner']} · "
-                                           f"{r['evidence']}" + (f" · next: {clip(r['next'])}" if r["next"] else ""),
+                                           f"{r['evidence']}" + (f" · next: {clip(r['next'])}" if r["next"] else "")
+                                           + (f" · temp {clip(r['temp_path'])} " + (f"OC-HELD: {clip(r['temp_blocker'])}" if r["temp_blocker"]
+                                                                                    else "OPEN") if r.get("temp_path") else ""),
                                  lambda r: r["item"])
     out = [f"# Room handoff · {chair} g{generation} · {p['arc']} · log cursor room:{p['cursor']}"]
     if flag:
@@ -309,7 +422,7 @@ def render(p, chair, generation, next_, flag=False, changelog=None, drift=None):
             "doesn't hold."]
     if changelog:
         out.append(f"Proposed changelog digest: {changelog}. OC edits it into canon/changelog/; the Desk commits.")
-    out += ["", f"## Next, from {chair}", next_.strip(), "", *review, *phase_lines,
+    out += ["", f"## Next, from {chair}", next_.strip(), "", *review, *phase_lines, *temp_lines,
             f"## Notes this generation ({len(notes)} of {len(mine)}, newest first)", *(notes or ["(none)"]), "",
             f"## Open board rows {chair} owns or touched this generation ({len(lines)} of {len(rows)}, newest first)",
             *(lines or ["(none)"]), "", "## Elsewhere",
@@ -351,6 +464,7 @@ def boot_slice(store, arc, notes=None, jake=None, cap=None):
     p = project(store, arc)
     gone = {i for n in p["notes"] for i in n["supersedes"]}
     live = [n for n in p["notes"] if n["id"] not in gone and not n["retire"]]
+    _fill(store, live[-notes:] if notes else [])
     shown, older = _capped(live, notes, cap, _ruling)
     out = [f"# Room context · {arc} · log cursor room:{p['cursor']}",
            "The room's projection of its log (oc#96): the owner's standing orders and the current goals, whole; the newest notes; "
@@ -371,6 +485,7 @@ def seat_slice(store, arc, chair):
     since = [] if steward.is_steward_room() and chair == steward.REVIEWER else _since(store, arc, chair)
     if not live and not since:
         return None
+    _fill(store, live[-config.CONTEXT_NOTES:] if config.CONTEXT_NOTES else [])
     shown, older = _capped(live, config.CONTEXT_NOTES, config.CONTEXT_BYTES, _ruling)
     out = [f"# Room context · {chair} · {arc} · log cursor room:{p['cursor']}",
            f"Your seat's own notes, newest last ({len(shown)} shown, {older} older: `rows chair={chair}`).", "", *shown]
@@ -553,10 +668,12 @@ def window_start(store, chair, generation):
     return {"since": 0, "gen": None, "basis": "log start"}
 
 
-def _cleared(events, changes, items, view, since):
+def _cleared(events, ruled, changes, items, view, since):
     """The board keys a ledger mutation (check, defer, amend, or an update whose result is not open) on an item that holds the key has dealt with since the
     key's newest window activity: its newest landing receipt or board move. Any such mutation counts; none has to cite the
-    sha (orch 466533). An amend between a row's authoring and its landing is before the landing receipt, so it clears nothing."""
+    sha (orch 466533). An amend between a row's authoring and its landing is before the landing receipt, so it clears nothing.
+    `ruled`: (rowid, meta) of every arc's phase_rule row after `since` up to the snapshot's cutoff, from the log: the Store
+    keeps only the newest of them. Every key here moved after `since`, so an older ruling could clear none."""
     keyed = {c["id"]: c["key"] for c in changes if c["key"]}
     active = {}
     for e in events:
@@ -571,10 +688,9 @@ def _cleared(events, changes, items, view, since):
         for o in p["observations"]:
             for k in o["board_keys"]:
                 holders.setdefault(k, set()).add(o["item_id"])
-    rules = [(_rowid(e), e["meta"]["payload"].get("item_id")) for e in events
-             if e.get("meta", {}).get("event") == "phase_rule"
-             and (e["meta"].get("op") in ("check", "defer", "amend")
-                  or (e["meta"].get("op") == "update" and e["meta"]["payload"].get("state") != "open"))]    # an update that leaves a row open deals with nothing
+    rules = [(rowid, meta["payload"].get("item_id")) for rowid, meta in ruled
+             if meta.get("op") in ("check", "defer", "amend")
+             or (meta.get("op") == "update" and meta["payload"].get("state") != "open")]    # an update that leaves a row open deals with nothing
     return {k for k, at in active.items() if any(r > at and i in holders.get(k, ()) for r, i in rules)}
 
 
@@ -606,7 +722,8 @@ def phase_snapshot(store, arc, upto=None, rows=None, phase_service=None, window=
         view = phase_service.snapshot(upto, include_board_keys=True)
         source.update(version=view["version"], cursor=view["cursor"])
         if window:
-            done = _cleared(events, changes, items, view, since)
+            ruled = phase_service.log.lifecycle_between(("phase_rule",), since, upto + 1)
+            done = _cleared(events, ruled, changes, items, view, since)
             changes = [c for c in changes if c["key"] not in done]
             items = [i for i in items if i["key"] not in done]
             # P37-12: a landing attested as awaiting its live proof drops out of the window, keyed on the EXACT landing event: a
@@ -624,25 +741,29 @@ def phase_snapshot(store, arc, upto=None, rows=None, phase_service=None, window=
                 "error": f"{type(e).__name__}: {e}"}
 
 
-def _arc_notes(store, arc):
-    """The arc's note rows, the same set and shape as project()['notes'], from the note bucket alone: project() sieves every hot event,
-    builds the board and the review card, and only then hands these over."""
-    return [_note_row(e) for e in store.bucket(("event", EVENT)) if e.get("arc") == arc]
+def _page_text(store, shown, bare):
+    """Text and refs for the note rows among `shown`, by one read; `bare`: note id -> its row without them."""
+    notes = [r for r in shown if r["kind"] == "note"]
+    for r, n in zip(notes, _fill(store, [bare[r["id"]] for r in notes])):
+        r.update(text=n["ruling"] + (f" — {n['why']}" if n["why"] else ""), refs=n["refs"])
 
 
 def rows_view(store, arc, chair=None, role=None, kind="all", history=False, limit=20):
     """One arc's rows, newest first: notes and change rows, for one chair or a role's cohort across chairs and
     generations (by the roles each row recorded; a legacy row records none). Never crosses arcs. A retired or
-    superseded row and a tombstone show only with `history`, marked. A notes-only ask reads the arc's note bucket, not the whole-log
-    projection (orch#154: the Steward brief's notes section grew with every hot event); the other kinds still project."""
-    notes = _arc_notes(store, arc) if kind == "note" else project(store, arc)["notes"]
+    superseded row and a tombstone show only with `history`, marked. Every kind reads the arc's note fold, not the whole-log
+    projection (orch#154: the Steward brief's notes section grew with every hot event; with no `upto` or `own` the
+    projection's notes ARE this fold).
+    A note's text is read after the cut, for the rows shown."""
+    notes = _arc_notes(store, arc)
     retired = {i: n["id"] for n in notes for i in n["supersedes"]}
-    out = []
+    out, bare = [], {}
     for n in notes if kind in ("all", "note") else []:
         if n["none"] or (not history and (n["retire"] or n["id"] in retired)):
             continue
+        bare[n["id"]] = n
         out.append({"id": n["id"], "kind": "note", "chair": n["chair"], "generation": n["generation"],
-                    "roles": n["roles"], "text": n["ruling"] + (f" — {n['why']}" if n["why"] else ""), "refs": n["refs"],
+                    "roles": n["roles"],
                     **({"retired_by": retired[n["id"]]} if n["id"] in retired else {}),
                     **({"tombstone": True} if n["retire"] else {})})
     for r in change_rows(store, arc) if kind in ("all", "change") else []:
@@ -652,7 +773,9 @@ def rows_view(store, arc, chair=None, role=None, kind="all", history=False, limi
            and (role is None or roles.role_key(role) in map(roles.role_key, r["roles"]))]
     out.sort(key=lambda r: -int(r["id"][5:]))
     limit = max(1, min(limit, ROWS_MAX))
-    cut = [dict(r, text=r["text"] if len(r["text"]) <= 600 else r["text"][:599] + "…") for r in out[:limit]]
+    shown = out[:limit]
+    _page_text(store, shown, bare)
+    cut = [dict(r, text=r["text"] if len(r["text"]) <= 600 else r["text"][:599] + "…") for r in shown]
     return {"arc": arc, "rows": cut, "more": max(0, len(out) - limit)}
 
 
@@ -719,8 +842,7 @@ def _write(ws, name, text):
 
 def noted(store, chair, generation):
     """Whether this chair's generation recorded a note (a ruling or none: true)."""
-    return any((e.get("meta") or {}).get("chair") == chair and e["meta"].get("generation") == generation
-               for e in store.bucket(("event", EVENT)))
+    return bool(_chair_notes(store, chair, generation))
 
 
 def handoff_doc(log, store, arc, chair, generation, next_, ws, oc=False, drift=None):
@@ -728,7 +850,7 @@ def handoff_doc(log, store, arc, chair, generation, next_, ws, oc=False, drift=N
     changelog}: an OC's handoff also gets its PROPOSED changelog digest beside it (note 73581), else None. A non-OC
     generation that left no note is flagged at the top and told once, loudly (oc room:41345); an OC's is refused before
     it gets here (mcp._handoff). A failure raises, and the handoff tool refuses by name. `drift`: render's."""
-    p = project(store, arc, **handoff_bound(store, chair, generation))          # as of the manifest, not as of now
+    p = project(store, arc, own=(chair, generation), **handoff_bound(store, chair, generation))   # as of the manifest, not now
     if oc:
         manifest = manifest_of(store, chair, generation)
         p["phase_manifest"] = manifest["id"] if manifest else "unavailable"
@@ -749,5 +871,5 @@ def handoff_doc(log, store, arc, chair, generation, next_, ws, oc=False, drift=N
 
 def snapshot(store, arc, chair, generation, ws, n):
     """The projection rendered at an OC compaction (cxc2 room:41233). The caller turns a failure into one warning."""
-    return _write(ws, f"{chair}_g{generation}_compact{n}.md",
-                  render(project(store, arc), chair, generation, f"(a snapshot at compaction {n}; {chair} is still working)"))
+    return _write(ws, f"{chair}_g{generation}_compact{n}.md", render(
+        project(store, arc, own=(chair, generation)), chair, generation, f"(a snapshot at compaction {n}; {chair} is still working)"))

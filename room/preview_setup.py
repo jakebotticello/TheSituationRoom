@@ -64,10 +64,11 @@ CHUNK = 1 << 20
 FETCH_TIMEOUT_S = 120
 RUN_TIMEOUT_S = 60
 PROBE_TIMEOUT_S = 15                      # a status poll must not wait on a hung CLI; a timeout is the probe's "failed"
+ISSUE = "open an issue on GitHub (the README says what to include)"      # the recovery step a hint gives when running setup again cannot fix it; a hint stays under 200 characters
 
 
 class Notice(Exception):
-    """What a step answers to its caller instead of success. `hint` is what the person or the Desk does next."""
+    """What a step answers to its caller instead of success. `hint` is what the person does next."""
 
     def __init__(self, message, hint=""):
         super().__init__(message)
@@ -166,7 +167,7 @@ def probe(provider, runner=run_command, local=None):
     """-> one of PROBE_STATES, and never the CLI's own text. The provider's reader judges the exit code and words (_read_claude, _read_codex); no recorded
     CLI is missing_cli; a CLI that will not run or answers anything else is failed, never signed_in. Raises Refusal for a provider with no status command."""
     if provider not in VENDOR_CLI:
-        raise Refusal(f"{provider}: it has no signed-in status command", "show the Desk")
+        raise Refusal(f"{provider}: it has no signed-in status command", ISSUE)
     exe = vendor_exe(provider, local)
     if exe is None:
         return "missing_cli"
@@ -183,7 +184,7 @@ def start_login(provider, popen=subprocess.Popen, local=None):
     """Open the vendor's own sign-in and return at once: the person completes it in their browser, and the caller reads the result with probe().
     Every call is a fresh attempt. Raises Refusal for a provider with no sign-in command, Failed when there is no recorded CLI or it will not start."""
     if provider not in VENDOR_CLI:
-        raise Refusal(f"{provider}: it has no sign-in command", "show the Desk")
+        raise Refusal(f"{provider}: it has no sign-in command", ISSUE)
     exe = vendor_exe(provider, local)
     if exe is None:
         raise Failed(f"{provider}'s sign-in would not start (no installed command line)", "install its command line first")
@@ -203,7 +204,7 @@ def _fetch(pin, dest, progress, open_url=os_tls.urlopen):
             while chunk := response.read(CHUNK):
                 got += len(chunk)
                 if got > pin["size"]:
-                    raise Failed("the download is larger than the pinned size", "run setup again; if it repeats, show the Desk")
+                    raise Failed("the download is larger than the pinned size", f"run setup again; if it repeats, {ISSUE}")
                 out.write(chunk)
                 if progress:
                     progress(got, pin["size"])
@@ -220,7 +221,7 @@ def _verify(path, pin):
     except OSError as exc:
         raise Failed(f"the download could not be read ({type(exc).__name__})", "run setup again") from None
     if size != pin["size"] or digest != pin["sha256"]:
-        raise Failed("the download is not the pinned file", "nothing was installed; run setup again, and if it repeats show the Desk")
+        raise Failed("the download is not the pinned file", f"nothing was installed; run setup again, and if it repeats {ISSUE}")
 
 
 def _signature(path):
@@ -246,10 +247,10 @@ def _unpack(archive, dest):
         with tarfile.open(archive, "r:gz") as tar:
             members = tar.getmembers()
             if sum(member.size for member in members) > UNPACK_MAX:
-                raise Failed("the package unpacks larger than allowed", "run setup again; if it repeats, show the Desk")
+                raise Failed("the package unpacks larger than allowed", f"run setup again; if it repeats, {ISSUE}")
             tar.extractall(dest, members=members, filter="data")
     except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:
-        raise Failed(f"the package would not unpack ({type(exc).__name__})", "run setup again; if it repeats, show the Desk") from None
+        raise Failed(f"the package would not unpack ({type(exc).__name__})", f"run setup again; if it repeats, {ISSUE}") from None
 
 
 def install_step(provider, ctx=None, *, fetch=None, signature=None):
@@ -259,16 +260,16 @@ def install_step(provider, ctx=None, *, fetch=None, signature=None):
     did not finish or did not verify. Either way a version already installed is untouched."""
     pin = VENDOR_INSTALL.get(provider)
     if pin is None:
-        raise Refusal(f"{provider}: no command line is pinned for it", "show the Desk")
+        raise Refusal(f"{provider}: no command line is pinned for it", ISSUE)
     if not (pin["url"].startswith("https://") and re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]) and isinstance(pin["size"], int) and pin["size"] > 0):
-        raise Refusal(f"{provider}: its pin is incomplete", "show the Desk")
+        raise Refusal(f"{provider}: its pin is incomplete", ISSUE)
     local, runner, progress = getattr(ctx, "local", None), getattr(ctx, "runner", None) or run_command, getattr(ctx, "progress", None)
     if vendor_exe(provider, local):
         return "present"
     target = _folder(provider, local)
     root = target.parent
     if target.exists():
-        raise Refusal(f"{target} is there but is not a complete install of {provider} {pin['version']}", "setup does not replace it; show the Desk")
+        raise Refusal(f"{target} is there but is not a complete install of {provider} {pin['version']}", f"setup does not replace it; {ISSUE}")
     try:
         root.mkdir(parents=True, exist_ok=True)
         for left in root.glob(".tmp-*"):                  # a killed attempt's staging folder (this step is the only writer here, one run at a time)
@@ -283,21 +284,21 @@ def install_step(provider, ctx=None, *, fetch=None, signature=None):
         if pin["kind"] == "exe":
             status, subject = (signature or _signature)(download)
             if not status:
-                raise Failed(f"the signature check could not run ({subject[:200] or 'no output'})", "nothing was installed; run setup again, and if it repeats show the Desk")
+                raise Failed(f"the signature check could not run ({subject[:200] or 'no output'})", f"nothing was installed; run setup again, and if it repeats {ISSUE}")
             if status != "Valid" or pin["publisher"] not in subject:
-                raise Failed("the download is not signed by its publisher", "nothing was installed; run setup again, and if it repeats show the Desk")
+                raise Failed("the download is not signed by its publisher", f"nothing was installed; run setup again, and if it repeats {ISSUE}")
             os.replace(download, stage / pin["exe"])
         else:
             _unpack(download, stage)
             download.unlink()
             if not all((stage / name).is_file() for name in pin["layout"]):
-                raise Failed("the package is missing files it should hold", "nothing was installed; run setup again, and if it repeats show the Desk")
+                raise Failed("the package is missing files it should hold", f"nothing was installed; run setup again, and if it repeats {ISSUE}")
         try:
             code, text = runner([str(stage / pin["exe"]), "--version"], timeout=RUN_TIMEOUT_S)
         except (OSError, subprocess.SubprocessError) as exc:
             raise Failed(f"{provider}'s command line would not start ({type(exc).__name__})", "run setup again") from None
         if code or not re.search(rf"(?<![\d.]){re.escape(pin['version'])}(?![\d.])", text):
-            raise Failed(f"{provider}'s command line is not the pinned version", "nothing was installed; run setup again, and if it repeats show the Desk")
+            raise Failed(f"{provider}'s command line is not the pinned version", f"nothing was installed; run setup again, and if it repeats {ISSUE}")
         (stage / MARKER).write_text(json.dumps({key: pin[key] for key in ("version", "sha256", "size")}), encoding="utf-8")
         os.rename(stage, target)
     except BaseException as exc:
@@ -316,5 +317,5 @@ def read_seed(local=None):
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        raise Refusal(f"bundled_room.json will not read ({type(exc).__name__})", "do not delete it; show the Desk") from None
+        raise Refusal(f"bundled_room.json will not read ({type(exc).__name__})", f"do not delete it; {ISSUE}") from None
     return {key: doc.get(key) for key in ("state", "create_id", "preference", "first", "auto_start")}

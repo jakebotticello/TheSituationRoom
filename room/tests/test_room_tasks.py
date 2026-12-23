@@ -978,12 +978,15 @@ NULL_RECHECK = r'''
 function Get-CimInstance {
     [CmdletBinding()] param($ClassName, $Filter)
     $t1 = [datetime]'2026-10-24T05:00:00Z'; $t2 = [datetime]'2026-10-24T05:30:00Z'
-    function P($id, $name, $line, $when) { [pscustomobject]@{ ProcessId = $id; Name = $name; CommandLine = $line; CreationDate = $when } }
+    function P($id, $name, $line, $when, $session = $null) { [pscustomobject]@{ ProcessId = $id; Name = $name; CommandLine = $line; CreationDate = $when; SessionId = $session } }
     if (-not $Filter) {
         return @((P $PID 'powershell.exe' 'powershell x' $t1), (P 1001 'claude.exe' $null $t1), (P 1002 'node.exe' $null $t1),
                  (P 1003 'codex.exe' $null $t1), (P 1004 'python.exe' $null $t1), (P 1005 'claude.exe' $null $t1),
                  (P 1006 'wt.exe' $null $t1), (P 1007 'node.exe' $null $null),
-                 (P 1008 'claude.exe' ('claude --add-dir @CHAIRS@c1\g1 --settings C:\elsewhere\s.json') $t1))
+                 (P 1008 'claude.exe' ('claude --add-dir @CHAIRS@c1\g1 --settings C:\elsewhere\s.json') $t1),
+                 (P 1009 'python.exe' $null $t1 0), (P 1010 'python.exe' $null $t1 0), (P 1011 'python.exe' $null $t1 1),
+                 (P 1012 'python.exe' $null $t1 0), (P 1013 'python.exe' $null $t1 0), (P 1014 'python.exe' $null $null 0),
+                 (P 1015 'python.exe' $null $t1 0))
     }
     switch ($Filter) {
         'ProcessId=1001' { P 1001 'claude.exe' ('claude --settings @CHAIRS@c1\g1\settings.json --mcp-config @CHAIRS@c1\g1\mcp.json') $t1 }
@@ -993,12 +996,22 @@ function Get-CimInstance {
         'ProcessId=1005' { P 1005 'claude.exe' $null $t1 }
         'ProcessId=1006' { throw 'access denied' }
         'ProcessId=1007' { P 1007 'node.exe' 'node late.js' $t1 }
+        'ProcessId=1009' { P 1009 'python.exe' $null $t1 0 }       # session 0 on both reads, no listener: set aside
+        'ProcessId=1010' { P 1010 'python.exe' $null $t1 1 }       # session 0, then 1 on the recheck: stays a blocker
+        'ProcessId=1011' { P 1011 'python.exe' $null $t1 1 }       # session 1: stays a blocker
+        'ProcessId=1012' { P 1012 'python.exe' $null $t1 0 }       # session 0 and owns alpha's listener: still produced here, room_stop blocks it by listener_pid
+        'ProcessId=1013' { throw 'access denied' }                 # session 0, recheck failed: stays a blocker
+        'ProcessId=1014' { P 1014 'python.exe' $null $null 0 }     # session 0, no creation time: stays a blocker
+        'ProcessId=1015' { P 1015 'python.exe' $null $t1 0 }       # session 0 and owns ANOTHER app's port (9999): produced like 1009
     }
 }
-function Get-NetTCPConnection { [CmdletBinding()] param($State) [pscustomobject]@{ LocalPort = 135; OwningProcess = 4 } }
+function Get-NetTCPConnection { [CmdletBinding()] param($State) @([pscustomobject]@{ LocalPort = 135; OwningProcess = 4 }, [pscustomobject]@{ LocalPort = 8765; OwningProcess = 1012 }, [pscustomobject]@{ LocalPort = 9999; OwningProcess = 1015 }) }
 function Get-ScheduledTask { [CmdletBinding()] param($TaskName) }
-function Task { $null }
-ConvertTo-Json -InputObject (ProofBatch @([pscustomobject]@{ id = 'alpha'; port = 8765; room_home = '@HOME@' })) -Depth 6 -Compress
+function Task { if ($Id -eq 'alpha') { [pscustomobject]@{ State = 'Disabled'; Principal = [pscustomobject]@{ LogonType = 'Interactive' } } }
+                elseif ($Id -eq 'beta') { [pscustomobject]@{ State = 'Disabled'; Principal = [pscustomobject]@{ LogonType = 'S4U' } } } }
+ConvertTo-Json -InputObject (ProofBatch @([pscustomobject]@{ id = 'alpha'; port = 8765; room_home = '@HOME@' },
+                                          [pscustomobject]@{ id = 'beta'; port = 8766; room_home = '@HOME@/beta' },
+                                          [pscustomobject]@{ id = 'gamma'; port = 8767; room_home = '@HOME@/gamma' })) -Depth 6 -Compress
 exit 0
 '''
 
@@ -1019,9 +1032,17 @@ class NullRecheck(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         got = json.loads(proc.stdout)
         controls = got["controls"]
-        self.assertEqual((controls["null_gone"], controls["null_resolved"], controls["null_kept"]), (2, 2, 3))   # 1003/1004, 1001/1002, 1005-1007
-        self.assertEqual([row["pid"] for row in controls["null_lines"]], [1005, 1006, 1007])    # live null, failed re-read, no creation time
+        self.assertEqual((controls["null_gone"], controls["null_resolved"], controls["null_kept"]), (2, 2, 7))   # 1003/1004, 1001/1002, 1005-1007 and 1010, 1011, 1013, 1014
+        self.assertEqual([row["pid"] for row in controls["null_lines"]], [1005, 1006, 1007, 1010, 1011, 1013, 1014])
+        # 1005-1007 live null, failed re-read, no creation time (no SessionId at all); 1010 changed session on the recheck, 1011 session 1,
+        # 1013 re-read failed, 1014 no creation time: each of 1010, 1013 and 1014 would otherwise be session 0
         self.assertIsNone(controls["null_lines"][2]["created"])
+        # session 0 on both reads: 1009 owns nothing, 1012 owns alpha's own port, 1015 owns another app's port. The producer no longer looks at
+        # listeners; room_stop blocks 1012 by alpha's listener_pid and sets 1015 aside
+        self.assertEqual([row["pid"] for row in controls["null_session0"]], [1009, 1012, 1015])
+        rooms = got["rooms"]
+        self.assertEqual([rooms[k]["task_logon"] for k in ("alpha", "beta", "gamma")], ["Interactive", "S4U", None])   # one batch, three rooms: the task decides per room
+        self.assertEqual(rooms["alpha"]["listener_pid"], [1012])
         self.assertEqual([(c["pid"], c["shape"]) for c in got["rooms"]["alpha"]["census"]], [(1001, "claude"), (1008, "other")])    # the resolved line names the chairs folder; 1002's does not
         # 1001 carries --settings and --mcp-config under it, so it is a Claude pane; 1008 only names the folder (--add-dir), so it is not
         self.assertIs(controls["pid_seen"], True)

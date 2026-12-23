@@ -64,8 +64,8 @@ export function probeCard(title, section, now = Date.now()) {
 export function usageCard(data, now = Date.now()) {
   const reporters = (Array.isArray(data?.usage?.reporters) ? data.usage.reporters : [])
     .map((r) => ({...r, windows: (r.windows || []).filter((w) => w.minutes === WEEKLY_MIN)})).filter((r) => r.windows.length);
-  const html = usageRender({reporters}, esc, now, "Weekly usage");
-  return html || unavailable("Weekly usage", "no running room has reported a weekly window");
+  const html = usageRender({reporters}, esc, now, "Weekly Usage");
+  return html || unavailable("Weekly Usage", "no running room has reported a weekly window");
 }
 
 // Rooms listed: every one with a ledger sample plus every registered room that is not hidden, up or not, so a dormant or not-yet-read room says so
@@ -121,7 +121,7 @@ export function init({api, active, repaint}) {
 export function cardsHtml(view, rooms, now = Date.now()) {
   if (!view.data) {
     const why = view.error || "reading the Steward's cache";
-    return {memory: unavailable("Memory", why), disk: unavailable("Disk", why), usage: unavailable("Weekly usage", why), projects: unavailable("Project Status", why)};
+    return {memory: unavailable("Memory", why), disk: unavailable("Disk", why), usage: unavailable("Weekly Usage", why), projects: unavailable("Project Status", why)};
   }
   return {memory: probeCard("Memory", view.data.memory, now), disk: probeCard("Disk", view.data.disk, now), usage: usageCard(view.data, now),
           projects: projectsCard(view.data, rooms, now)};

@@ -12,7 +12,7 @@ import types
 import unittest
 from unittest import mock
 
-from room import batches, bridge, db, hook_batch, hook_prompt, hook_stop, mcp, shim
+from room import agenthours, batches, bridge, db, hook_batch, hook_prompt, hook_stop, mcp, shim
 from room.occupancy import Occupancy
 from room.store import Store
 
@@ -330,6 +330,22 @@ class Batches(unittest.TestCase):
         self.assertIsNone(self.make(via="wake"))
         self.assertEqual(self.events("batch_acked")[0]["meta"]["batch_id"], a["batch_id"])
 
+    def test_a_late_progress_check_still_acks_after_many_later_sends_and_turns(self):
+        for record in ({"item": "agentMessage"}, {"status": "completed"}):
+            a = self.sent_batch()
+            self.codex_event("turn" if "status" in record else "item", turn="T1", **record)
+            for n in range(1, 50):                                          # other batches' sends and turns after the witness
+                batches.sent(self.store, self.log, "c1", ARC, G, S, f"room:{10_000 + n}", f"later-{n}")
+                self.codex_event("item", turn=f"later-{n}", item="agentMessage")
+            self.assertTrue(self.settle(), record)
+            self.assertEqual(self.events("batch_acked")[-1]["meta"]["batch_id"], a["batch_id"])
+
+    def test_another_generations_progress_acks_nothing(self):
+        self.sent_batch()
+        self.codex_event("item", turn="T1", item="agentMessage")
+        self.assertFalse(batches.settle_progress(self.store, self.log, "c1", ARC, G + 1, S))
+        self.assertEqual(self.events("batch_acked"), [])
+
     def test_the_wakes_own_user_message_item_acks_nothing(self):
         """REV room:166267: codex.py logs the input as a finished `userMessage` item the moment the turn starts. A turn that
         carries only that and then fails never reached the model, so the mail stays unread and the batch re-sends."""
@@ -370,6 +386,43 @@ class Batches(unittest.TestCase):
         a = self.make(via="wake")
         Occupancy.wake_sent(self.store, self.log, "c1", ARC, G, S, a["batch_id"], {"turn": "T9", "inj": "room:1"})
         self.assertEqual([e["meta"]["turn"] for e in self.events("batch_sent")], ["T9"])
+
+
+class ToolTime(unittest.TestCase):
+    """P54-19: a long tool call leaves one `tool_time` row at the chair's posttool door; nothing else about the call does."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store()
+        self.log = db.Log(pathlib.Path(self._tmp.name) / "room.db")
+        self.addCleanup(self.log.close)
+        chairs = mcp.Chairs(pathlib.Path(self._tmp.name) / "chair_tokens.json")
+        chairs.mint("c1")
+        self.room = mcp.Room(self.store, self.log, ARC, chairs=chairs)
+
+    def rows(self):
+        return [e for e in self.log.since(0) if (e.get("meta") or {}).get("event") == "tool_time"]
+
+    def test_a_call_of_a_minute_or_more_is_one_row_that_carries_no_input_or_output(self):
+        self.room.posttool("c1", "toolu_1", "Bash", generation=G, session=S, duration_ms=agenthours.TOOL_TIME_MIN_MS)
+        row, = self.rows()
+        self.assertEqual(row["meta"], {"event": "tool_time", "chair": "c1", "tool": "Bash", "tool_use_id": "toolu_1",
+                                       "duration_ms": agenthours.TOOL_TIME_MIN_MS})
+        self.assertEqual((row["kind"], row["to"], row["body"]), ("system", ["room"], "c1 Bash ran 60 s"))
+
+    def test_a_short_an_unusable_or_a_subagents_duration_is_no_row(self):
+        for bad in (None, agenthours.TOOL_TIME_MIN_MS - 1, -1, "61000", True, float("nan"), float("inf"), 10 ** 400):
+            self.room.posttool("c1", "toolu_1", "Bash", generation=G, session=S, duration_ms=bad)
+        self.room.posttool("c1", "toolu_1", "Bash", generation=G, session=S, duration_ms=90_000, agent_id="sub-1")
+        self.assertEqual(self.rows(), [])
+
+    def test_a_failed_write_names_itself_and_still_delivers_the_nudge(self):
+        with mock.patch.object(mcp.db, "record", side_effect=OSError("disk")), \
+                mock.patch.object(self.room, "_batch_answer", return_value={"nudge": "switch now"}):
+            answer = self.room.posttool("c1", "toolu_1", "Bash", generation=G, session=S, duration_ms=90_000)
+        self.assertEqual(answer, {"nudge": "switch now"})
+        self.assertIn("OSError", self.store.errors["tool_time"]["detail"])
 
 
 class EpochDoors(unittest.TestCase):

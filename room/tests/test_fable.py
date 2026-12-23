@@ -11,7 +11,9 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -62,9 +64,9 @@ class Base(unittest.TestCase):
         self.calls.append({"argv": argv, "timeout": timeout, "prompt": data.decode("utf-8"), "cwd": cwd})
         return self.answers.pop(0) if self.answers else (0, REVIEW, "")
 
-    def mark(self, path, author=None):
+    def mark(self, path, author=None, arc=ARC):
         """A fable_due event for one path at its disk bytes, as mark() records it."""
-        db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=ARC, body="fable due",
+        db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=arc, body="fable due",
                   meta={"event": fable.DUE, "old": "a", "head": "b",
                         "paths": [{"path": str(path), "sha": sha_of(path), "author": author}]})
 
@@ -86,9 +88,13 @@ class Base(unittest.TestCase):
         """Decide, then carry the one queued decision out on this thread. -> the outcome event."""
         self.call(op=op, path=str(self.src), sha=self.sha(), **a)
         if op == "approve":
-            self.room.fable.carry(self.room.fable.work.get_nowait())
+            self.room.fable.carry(self.take())
         (out,) = self.outcomes()
         return out
+
+    def take(self):
+        """The next queued decision, read from the log as the worker reads it (the queue holds ids)."""
+        return self.room.fable._hydrate(self.room.fable.work.get_nowait())
 
     def listed(self):
         return [r["path"] for r in self.call(op="list")["due"]]
@@ -131,13 +137,84 @@ class Decide(Base):
         self.src.write_bytes(b"new bytes\n")
         self.mark(self.src, "cc6")
         self.call(op="approve", path=str(self.src), sha=self.sha())
-        self.room.fable.work = fable.queue.Queue()
+        self.room.fable = fable.Fable(self.room, run=self.fake, reviews_dir=self.reviews, legacy_state=self.state, arc=ARC)
         self.room.fable.restore()
-        (ev,) = [self.room.fable.work.get_nowait()]
+        ev = self.take()
         self.assertEqual((ev["meta"]["sha"], self.room.fable.work.empty()), (self.sha(), True))
 
 
+class CardView(Base):
+    """engi3#14: the cockpit's Reviews card is this queue."""
+
+    def card(self):
+        got = self.room.fable.card(ARC)
+        return ([r["file"] for r in got["due"]], [(r["file"], r["state"]) for r in got["approved"]],
+                [(r["file"], r["reason"]) for r in got["declined"]])
+
+    def test_an_approval_moves_a_path_from_due_to_pending_to_reviewed(self):
+        self.assertEqual(self.card(), (["a.py"], [], []))
+        self.assertEqual(self.room.fable.card(ARC)["due"][0]["seat"], "cc6")
+        self.call(op="approve", path=str(self.src), sha=self.sha())
+        self.assertEqual(self.card(), ([], [("a.py", "pending")], []))
+        self.room.fable.carry(self.take())
+        self.assertEqual(self.card(), ([], [("a.py", "reviewed")], []))
+        self.assertEqual(self.room.fable.card("OTHER_arc"), {"due": [], "approved": [], "declined": []})
+
+    def test_a_failed_run_goes_back_to_due_and_a_decline_carries_its_reason(self):
+        self.answers = [(1, "", "boom")]
+        self.carried()
+        self.assertEqual(self.card(), (["a.py"], [], []))
+        self.call(op="decline", path=str(self.src), sha=self.sha(), reason="a constant")
+        self.assertEqual(self.card(), ([], [], [("a.py", "a constant")]))
+
+    def test_publish_sends_a_change_once_and_nulls_the_card_when_building_it_fails(self):
+        sub = self.store.subscribe()
+        self.room.fable.publish(ARC)
+        self.assertEqual(self.store.state()["reviews_by_arc"][ARC], self.room.fable.card(ARC))
+        while not sub.empty():
+            sub.get_nowait()
+        self.room.fable.publish(ARC)
+        self.assertTrue(sub.empty(), "nothing changed, nothing sent")
+        with patch.object(self.room.fable, "card", side_effect=ZeroDivisionError("boom")):
+            with self.assertRaises(ZeroDivisionError):
+                self.room.fable.publish(ARC)
+        self.assertIsNone(self.store.state()["reviews_by_arc"][ARC])
+
+    def test_one_reviews_pass_walks_the_fable_history_once_and_keeps_each_arcs_rows(self):
+        """P55-16: a pass walked the whole history several times for every arc, every tick."""
+        b, c = self.src.with_name("b.py"), self.src.with_name("c.py")
+        b.write_bytes(b"b = 1\n")
+        c.write_bytes(b"c = 1\n")
+        self.mark(b, arc="two")
+        self.mark(c, arc="Three")
+        self.mark(self.src, arc="Three")
+        self.room.fable.decide("qca", ARC, "approve", str(self.src), self.sha())
+        self.room.fable.decide("qca", "two", "decline", str(b), sha_of(b), reason="a constant")
+        with patch.object(self.store, "bucket", wraps=self.store.bucket) as bucket:
+            self.room.fable.publish_all([ARC, "two", "three"])
+        self.assertEqual([k.args for k in bucket.call_args_list].count((("event", fable.EVENT),)), 1)
+        got = {arc: ([r["file"] for r in card["due"]], [(r["file"], r["state"]) for r in card["approved"]],
+                     [(r["file"], r["reason"]) for r in card["declined"]])
+               for arc, card in self.store.state()["reviews_by_arc"].items()}
+        self.assertEqual(got, {ARC: ([], [("a.py", "pending")], []),
+                               "two": ([], [], [("b.py", "a constant")]),
+                               "three": (["c.py"], [], [])})     # a.py is decided on ARC, so no arc lists it as due
+
+
 class Carry(Base):
+    def test_a_markdown_file_gets_the_document_task_and_code_keeps_the_code_task(self):
+        doc = self.dir / "src" / "RULES.MD"
+        doc.write_bytes(b"# rules\n")
+        self.mark(doc, "cc6")
+        for path in (doc, self.src):
+            self.call(op="approve", path=str(path), sha=sha_of(path))
+            self.room.fable.carry(self.take())
+        md, py = (c["prompt"] for c in self.calls)
+        self.assertTrue(md.startswith(reviewer.DOC_TASK + " The whole file is below."))
+        self.assertTrue(py.startswith(reviewer.CODE_TASK + " The whole file is below."))
+        self.assertNotIn("resource leaks", md)
+        self.assertEqual([e["meta"]["status"] for e in self.outcomes()], ["reviewed", "reviewed"])
+
     def test_an_approval_reviews_the_bytes_on_stdin_and_says_the_review_to_qca_and_the_author(self):
         out = self.carried()
         (call,) = self.calls
@@ -171,7 +248,7 @@ class Carry(Base):
         src.write_bytes(b"print('b')\n")
         self.mark(src, "cc6")
         self.call(op="approve", path=str(src), sha=sha_of(src))
-        self.room.fable.carry(self.room.fable.work.get_nowait())
+        self.room.fable.carry(self.take())
         (call,) = self.calls
         self.assertEqual(call["cwd"], str(wt))
         self.assertNotEqual(call["cwd"], str(main))
@@ -268,7 +345,7 @@ class Carry(Base):
     def test_bytes_moved_before_the_run_are_stale_and_nothing_runs(self):
         self.call(op="approve", path=str(self.src), sha=self.sha())
         self.src.write_bytes(b"edited after the decision\n")
-        self.room.fable.carry(self.room.fable.work.get_nowait())
+        self.room.fable.carry(self.take())
         (out,) = self.outcomes()
         self.assertEqual((out["meta"]["status"], self.calls), ("stale", []))
 
@@ -282,19 +359,148 @@ class Carry(Base):
         """Fable F2 on e6d8f82b (cxqc room:140482): an escape from carry used to end the only worker thread. The stranded
         decision stays open, so a later success must not clear its error (cxqc room:140772)."""
         self.call(op="approve", path=str(self.src), sha=self.sha())
-        first = self.room.fable.work.get_nowait()
+        first = self.take()
         with patch.object(self.room.fable, "_outcome", side_effect=RuntimeError("the log is locked")):
             self.room.fable._step(first)
         other = self.dir / "src" / "b.py"
         other.write_bytes(b"print('b')\n")
         self.mark(other)
         self.call(op="approve", path=str(other), sha=sha_of(other))
-        self.room.fable._step(self.room.fable.work.get_nowait())
+        self.room.fable._step(self.take())
         self.assertEqual([e["meta"]["path"] for e in self.outcomes()], [str(other)], "the worker carried the next decision")
         detail = self.store.errors[fable.EVENT]["detail"]
         self.assertIn(first["id"], detail)
         self.assertIn("the log is locked", detail)
         self.assertEqual([e["id"] for e in self.room.fable.open_decisions()], [first["id"]])
+
+
+class Backlog(Base):
+    """P55-16 O6: the worker's queue holds at most QUEUE_MAX decision ids; the decision events are the backlog, and the worker
+    refills the queue as it makes progress."""
+    MARK = False
+
+    def small(self, size=2):
+        """A Fable whose queue holds `size` ids (patched before it is built; patch.stopall undoes it)."""
+        patch.object(fable, "QUEUE_MAX", size).start()
+        self.room.fable = fable.Fable(self.room, run=self.fake, reviews_dir=self.reviews, legacy_state=self.state, arc=ARC)
+
+    def decide_many(self, count):
+        ids = []
+        for i in range(count):
+            path = self.dir / "src" / f"f{i}.py"
+            path.write_bytes(f"print({i})\n".encode())
+            self.mark(path, "cc6")
+            ids.append(self.call(op="approve", path=str(path), sha=sha_of(path))["id"])
+        return ids
+
+    def drain(self):
+        """The worker's loop on this thread, minus the idle wait: run what is queued, refill after progress."""
+        fb = self.room.fable
+        while not fb.work.empty():
+            fb._run(fb.work.get_nowait())
+            if fb._behind:
+                fb._refill()
+
+    def carried_ids(self):
+        return sorted(e["meta"]["decision"] for e in self.outcomes())
+
+    def test_more_than_the_queue_holds_all_stay_open_and_each_is_carried_out_exactly_once(self):
+        ids = self.decide_many(fable.QUEUE_MAX + 2)
+        fb = self.room.fable
+        self.assertEqual((fb.work.qsize(), len(fb.open_decisions()), fb._behind), (fable.QUEUE_MAX, len(ids), True))
+        self.drain()
+        self.assertEqual((self.carried_ids(), fb.work.qsize(), fb._behind, fb._held), (sorted(ids), 0, False, set()))
+        self.assertEqual(fb.open_decisions(), [])
+
+    def test_a_full_queue_refuses_no_decision_even_with_concurrent_enqueues(self):
+        self.small(2)
+        paths = []
+        for i in range(6):
+            path = self.dir / "src" / f"g{i}.py"
+            path.write_bytes(f"print({i})\n".encode())
+            self.mark(path, "cc6")
+            paths.append(path)
+        failures, ids = [], []
+
+        def decide(path):
+            try:
+                ids.append(self.call(op="approve", path=str(path), sha=sha_of(path))["id"])
+            except Exception as e:                 # noqa: BLE001 — collected so the assertion names it
+                failures.append(e)
+        threads = [threading.Thread(target=decide, args=(p,)) for p in paths]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        fb = self.room.fable
+        self.assertEqual((failures, len(ids), fb.work.qsize(), len(fb.open_decisions())), ([], 6, 2, 6))
+        self.drain()
+        self.assertEqual(self.carried_ids(), sorted(ids))
+
+    def test_a_restart_restores_the_first_window_and_the_worker_refills_the_rest(self):
+        self.small(2)
+        ids = self.decide_many(5)
+        self.small(2)                                  # the restart: a new Fable over the same log
+        fb = self.room.fable
+        fb.restore()
+        self.assertEqual((fb.work.qsize(), fb._behind), (2, True))
+        self.drain()
+        self.assertEqual(self.carried_ids(), sorted(ids))
+
+    def test_the_refill_skips_what_is_queued_what_the_worker_holds_and_what_stranded(self):
+        self.small(3)
+        a, b, c = self.decide_many(3)
+        fb = self.room.fable
+        hand = fb.work.get_nowait()                    # the worker has `a`; it is held, not queued
+        self.assertEqual(hand, a)
+        fb._refill()
+        self.assertEqual(list(fb.work.queue), [b, c], "neither the queued ids nor the one in hand are queued again")
+        with patch.object(fb, "_outcome", side_effect=RuntimeError("the log is locked")):
+            fb._run(hand)                              # its outcome cannot be recorded: stranded, no longer held
+        self.assertEqual((fb._stranded, hand in fb._held), ([a], False))
+        fb._refill()
+        self.assertEqual(list(fb.work.queue), [b, c], "a stranded decision is not retried this boot")
+        self.assertIn(a, [e["id"] for e in fb.open_decisions()])
+
+    def test_a_refill_forced_between_a_declines_record_and_its_outcome_never_queues_it(self):
+        """revw 1568174: decide(decline) records the decision, then its outcome, under _lock; a refill landing between the two
+        used to queue the decline, and the worker carried a completed decision a second time."""
+        self.mark(self.src, "cc6")
+        fb = self.room.fable
+        step, refills = fb._step, []
+
+        def step_after_a_refill_starts(ev):
+            refill = threading.Thread(target=fb._refill)
+            refill.start()
+            refill.join(timeout=0.3)               # unserialized, it finishes at once; serialized, it waits for the lock
+            refills.append(refill)
+            step(ev)
+        with patch.object(fb, "_step", step_after_a_refill_starts):
+            self.call(op="decline", path=str(self.src), sha=self.sha(), reason="docs only")
+        refills[0].join(timeout=10)
+        self.assertEqual((len(self.outcomes()), fb.work.qsize(), fb.open_decisions()), (1, 0, []))
+
+    def test_a_held_review_waits_out_dormant_and_is_then_carried_once(self):
+        (did,) = self.decide_many(1)
+        fb = self.room.fable
+        self.room.mode = types.SimpleNamespace(name=lambda: "dormant")
+
+        def wake(_seconds):
+            self.room.mode = types.SimpleNamespace(name=lambda: "live")
+        with patch.object(fable.time, "sleep", side_effect=wake) as slept:
+            fb._run(fb.work.get_nowait())
+        self.assertEqual((slept.call_count, self.carried_ids()), (1, [did]))
+
+    def test_an_id_the_log_cannot_give_is_named_and_the_worker_carries_the_next_decision(self):
+        (real,) = self.decide_many(1)
+        fb = self.room.fable
+        due = self.store.bucket(("event", fable.DUE))[0]["id"]          # a real row, but not a Fable decision
+        for bad in ("room:999999", "nope", due):
+            fb._run(bad)
+        self.assertEqual(fb._stranded, ["room:999999", "nope", due])
+        self.assertIn("is not a recorded Fable decision", self.store.errors[fable.EVENT]["detail"])
+        fb._run(fb.work.get_nowait())                  # the worker lives on: the real decision behind them is carried
+        self.assertEqual(self.carried_ids(), [real])
 
 
 class Wall(unittest.TestCase):
@@ -502,14 +708,17 @@ class DueSet(Base):
             self.rendered(h1, h2)
             self.assertEqual(self.room.fable.mark()["meta"]["old"], h1)    # the next move uses it as old
 
-    def test_a_move_marks_its_code_once_and_leaves_canon_markdown_binary_and_generated_out(self):
-        head = self.commit({"room/x.py": b"x = 1\n", "room/tests/test_x.py": b"import x\n", "canon/phases.json": b"{}\n",
-                            "notes.md": b"# n\n", "logo.png": b"\x89PNG\x00\x01", ".canon-manifest.json": b"{}\n"}, "move")
+    def test_a_move_marks_code_and_canon_once_and_leaves_room_written_binary_and_generated_out(self):
+        marked = {"room/x.py": b"x = 1\n", "room/tests/test_x.py": b"import x\n", "notes.md": b"# n\n",
+                  "canon/foundation/Rules.md": b"# r\n"}
+        left = {"canon/phases.json": b"{}\n", "canon/changelog/CHANGELOG_1.md": b"# c\n",
+                "canon/build-specs/The_Room_p6_Ledger.md": b"# i\n", "canon/build-specs/The_Room_p6_Ledger/Phase-1.md": b"# p\n",
+                "logo.png": b"\x89PNG\x00\x01", ".canon-manifest.json": b"{}\n"}
+        head = self.commit({**marked, **left}, "move")
         self.rendered(self.base, head)
         ev = self.room.fable.mark()
         self.assertEqual((ev["meta"]["old"], ev["meta"]["head"]), (self.base, head))
-        self.assertEqual(self.due(), {"room/x.py": (self.disk("room/x.py"), None),
-                                      "room/tests/test_x.py": (self.disk("room/tests/test_x.py"), None)})
+        self.assertEqual(self.due(), {rel: (self.disk(rel), None) for rel in marked})
         self.assertIsNone(self.room.fable.mark())
         self.assertEqual(len(self.store.bucket(("event", fable.DUE))), 1)
 

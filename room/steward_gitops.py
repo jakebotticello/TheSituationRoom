@@ -17,8 +17,10 @@ import os
 import re
 import subprocess
 import threading
+import time
 
-from . import config, projectmap, steward, steward_export, steward_git, steward_judge as sj, steward_link, worktrees
+from pushbroker import fetch, policy
+from . import config, projectmap, steward, steward_export, steward_fetch, steward_git, steward_judge as sj, steward_link, worktrees
 
 ACTION = "steward_git"
 EVENT = "steward_override"
@@ -82,13 +84,13 @@ def _check(receipt_id):
 
 def _answer(receipt_id, req, out, repeat=False):
     """The 200 body: the receipt echo, the op as understood, and the outcome. Every field here is already scrubbed and bounded."""
-    keep = ("command", "exit", "tail", "rule", "head_before", "head_after", "noop", "unbound", "reason", "backup")
+    keep = ("command", "exit", "tail", "rule", "head_before", "head_after", "noop", "unbound", "reason", "backup", "fetch")
     return {"receipt": {"id": receipt_id}, "op": req["op"], "outcome": out["outcome"], **({"repeat": True} if repeat else {}),
             **({"pin": f"refs/tags/steward-backup/{receipt_id}"} if out.get("pinned") else {}),     # named only once the tag verified; the name is the receipt's, so it is not stored twice
             **{k: out[k] for k in keep if k in out}}
 
 
-def _recorded(receipt_id, req, recorded):
+def _recorded(receipt_id, req, recorded, summary_get=None):
     """A repeat: the recorded answer, a recorded refusal raised again, or a named unknown. Never a run."""
     try:
         out = json.loads(recorded["detail"])
@@ -99,6 +101,23 @@ def _recorded(receipt_id, req, recorded):
                 "reason": "this receipt's result was recorded but cannot be read; nothing was re-run"}
     if out["outcome"] == REFUSED:
         raise GitOpError(409, f"refused (receipt {receipt_id[:8]}, recorded): {out.get('reason')}")
+    if req["op"] == "fetch":
+        try:
+            event_id = out["summary"]
+            if not isinstance(event_id, str) or re.fullmatch(r"room:[0-9]+", event_id) is None:
+                raise ValueError("pointer")
+            row = summary_get(event_id) if summary_get else None
+            meta = row.get("meta", {}) if isinstance(row, dict) else {}
+            if (row is None or row.get("id") != event_id or row.get("arc") != config.ROOM_ARC
+                    or meta.get("event") != EVENT or meta.get("phase") != "outcome" or meta.get("op") != "fetch"
+                    or meta.get("receipt_id") != receipt_id or meta.get("outcome") != out["outcome"]):
+                raise ValueError("summary binding")
+            held = fetch.summary(meta.get("fetch"))
+            if (out["outcome"] == RAN) != (held["import_status"] == "verified"):
+                raise ValueError("summary outcome")
+            out.update(fetch=held, exit=held["exit"])
+        except Exception:
+            return _answer(receipt_id, req, {"outcome": "unknown", "reason": "fetch summary unavailable; nothing was re-run"}, repeat=True)
     return _answer(receipt_id, req, out, repeat=True)
 
 
@@ -211,7 +230,8 @@ def _env():
 def _execute(argv, repo):
     """-> (exit code, scrubbed output tail). TimeoutExpired is the caller's ambiguous."""
     done = subprocess.run(argv, cwd=repo, env=_env(), capture_output=True, timeout=TIMEOUT_S, stdin=subprocess.DEVNULL, check=False)
-    text = (done.stdout + done.stderr).decode("utf-8", "replace")
+    # A UTF-8 character is at most 4 bytes, so each cut still holds TAIL whole characters and nothing earlier is copied.
+    text = (done.stdout[-4 * TAIL:] + done.stderr[-4 * TAIL:]).decode("utf-8", "replace")
     return done.returncode, steward_export.scrub_text(text[-TAIL:]).strip()
 
 
@@ -403,7 +423,7 @@ def _backup(req, repo, receipt_id, emit, meta, execute, rule):
     return held
 
 
-def run(project_dir, once, record, emit, receipt_id, body, view=None, execute=None):
+def run(project_dir, once, record, emit, receipt_id, body, view=None, execute=None, client=None, summary_get=None):
     """-> the 200 body. Raises GitOpError: 400 for a bad receipt id or body, 409 for the steward room, a pending or changed receipt, a rule's deny,
     a failed `expect`, a bound worktree, or git's own refusal. `once(receipt_id, action, sha)` -> (state, {outcome, detail}|None); `record(receipt_id,
     outcome, detail)`; `emit(phase, meta)` -> whether the `steward_override` row was written."""
@@ -412,7 +432,7 @@ def run(project_dir, once, record, emit, receipt_id, body, view=None, execute=No
     repo = str(project_dir).replace("\\", "/")
     state, recorded = once(receipt_id, ACTION, steward_link.action_sha(ACTION, repo, req))
     if state == steward_link.SAME_DONE:
-        return _recorded(receipt_id, req, recorded)
+        return _recorded(receipt_id, req, recorded, summary_get)
     if state == steward_link.PENDING:
         raise GitOpError(409, f"pending: receipt {receipt_id[:8]} has an intent and no outcome; nothing is re-run")
     if state == steward_link.CHANGED:
@@ -422,6 +442,20 @@ def run(project_dir, once, record, emit, receipt_id, body, view=None, execute=No
     def finish(outcome, **fields):
         """Record the outcome on the rail and as the override row's second half; a refusal is raised."""
         out = {"outcome": outcome, **fields}
+        if req["op"] == "fetch" and outcome in (RAN, AMBIGUOUS):
+            # The durable summary must exist before a compact receipt can point to it.
+            try:
+                pointed = emit("outcome", {**meta, "outcome": outcome, "fetch": out["fetch"]})
+            except Exception:
+                pointed = None
+            if not isinstance(pointed, str) or re.fullmatch(r"room:[0-9]+", pointed) is None:
+                record(receipt_id, "partial", steward_link.detail(outcome=AMBIGUOUS, reason="fetch summary was not recorded; reconcile, never replay"))
+                return _answer(receipt_id, req, {"outcome": "unknown", "reason": "fetch summary was not recorded; reconcile, never replay"})
+            try:
+                record(receipt_id, RAIL[outcome], steward_link.detail(outcome=outcome, summary=pointed, **({"reason": out["reason"]} if "reason" in out else {})))
+            except Exception:
+                return _answer(receipt_id, req, {"outcome": "unknown", "reason": "fetch receipt was not recorded; reconcile, never replay"})
+            return _answer(receipt_id, req, out)
         try:
             record(receipt_id, RAIL[outcome], steward_link.detail(**{k: out[k] for k in ("outcome", "reason", "rule", "exit", "backup", "pinned") if k in out}))
         except Exception:                      # noqa: BLE001 - the action stands either way; the row below still says what happened
@@ -440,6 +474,16 @@ def run(project_dir, once, record, emit, receipt_id, body, view=None, execute=No
         backup = {}
         try:
             argv, where, rule = _prepare(req, repo, project_dir, view)
+            if req["op"] == "fetch":
+                if client is None:
+                    raise _Stop(REFUSED, rule=rule, reason="fetch has no protected push client; no direct Git fallback")
+                try:
+                    held = steward_fetch.import_bundle(client, project_dir, receipt_id, time.monotonic() + fetch.TIMEOUT_S)
+                    return finish(RAN, rule=rule, exit=0, fetch=held)
+                except steward_fetch.Ambiguous as error:
+                    return finish(AMBIGUOUS, rule=rule, reason=str(error), fetch=error.summary)
+                except policy.Refused as error:
+                    raise _Stop(REFUSED, rule=rule, reason=str(error)) from None
             if req["op"] == STASH_REMOVE:
                 backup = _backup(req, repo, receipt_id, emit, meta, execute, rule)
             outcome, fields = _perform(req, repo, argv, where, rule, execute)

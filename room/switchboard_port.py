@@ -3,9 +3,9 @@ room module imports room.switchboard, whose breakage must never reach a room's a
 switchboard."""
 import os
 
-from . import attest
+from . import attest, ports
 
-PORT = int(os.environ.get("SWITCHBOARD_PORT", "8780"))
+PORT = int(os.environ.get("SWITCHBOARD_PORT", ports.SWITCHBOARD))      # the machine setting (room/ports.py), else 8780
 PROVE_PATH = "/api/switchboard/prove"      # the route the switchboard serves (switchboard.PROVE_PATH aliases this)
 
 

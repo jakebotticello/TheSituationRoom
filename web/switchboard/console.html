@@ -7,8 +7,7 @@
 <link rel="stylesheet" href="/switchboard.css">
 </head>
 <body class="console">
-<!-- The console shown when no room is running (P21-67 F): the cockpit's left menu without a room. Served by the Steward, so it needs no
-     room and no registry. The menu is CSS-only (#projects:target), the Projects view is the Steward page's own markup and module. -->
+<!-- The empty console keeps its CSS-only navigation; Projects uses the switchboard's own module and machine gate. -->
 <aside class="rail" aria-label="Navigation">
   <nav>
     <a class="rail-item" href="#">Console</a>
@@ -18,80 +17,88 @@
 </aside>
 <div class="stage">
   <section id="empty" class="card empty">
-    <h2>No room is running</h2>
+    <h2>No Room Is Running</h2>
     <p class="dim">Start one from <a href="#projects">Projects</a>.</p>
   </section>
   <section id="projects" class="view">
-    <header><h1>Projects</h1></header>
-    <main>
-      <div id="page-error" class="msg warn" role="alert"></div>
-      <section class="card" id="preview-card" hidden>
-        <h2>Set up TSaR</h2>
-        <div id="preview-body" aria-live="polite"></div>
-      </section>
-      <section class="card">
-        <table><thead><tr><th>Room</th><th>Status</th><th>Name and canon foundation</th><th>Actions</th></tr></thead><tbody id="rows"></tbody></table>
-      </section>
-      <section class="card">
-        <h2>Create a room</h2>
-        <form id="create-form">
-          <fieldset class="grp"><legend>Project type</legend>
-            <div class="modes" role="radiogroup" aria-label="Project type">
-              <label class="mode"><input type="radio" name="repo_mode" value="new"> New empty folder</label>
-              <label class="mode"><input type="radio" name="repo_mode" value="existing" checked> Existing Git root</label>
-            </div>
-            <p class="dim" id="mode-note">Existing Git root: the room keeps your files and adds missing project setup files.</p>
-          </fieldset>
-          <fieldset class="grp"><legend>Local or GitHub</legend>
-            <div class="modes" role="radiogroup" aria-label="Local or GitHub">
-              <label class="mode"><input type="radio" name="remote_mode" value="local" checked> Local only</label>
-              <label class="mode"><input type="radio" name="remote_mode" value="github"> Create a private GitHub repo</label>
-            </div>
-            <p class="dim">Local only needs no GitHub sign-in or push account. It keeps an existing repo's origin and Git identity.</p>
-          </fieldset>
-          <fieldset class="grp"><legend>Room and folder</legend>
-            <div class="fields">
-              <label class="field"><span>Display name</span><input name="display_name" required></label>
-              <label class="field"><span id="folder-label">Project folder (absolute path of the Git root)</span><input name="project_dir" required></label>
-              <label class="field" id="canon-field"><span>Canon foundation (optional)</span><input name="canon_foundation"></label>
-              <label class="field"><span>Arc (optional)</span><input name="arc"></label>
-            </div>
-          </fieldset>
-          <fieldset class="grp" id="github-fields" disabled hidden><legend>GitHub and identity</legend>
-            <p class="dim">Fill these in to create the remote GitHub repo. On an existing repo the repo name, Git name and Git email can be left blank; they are read from the folder's own origin and Git settings when available, and Create names any it cannot read.</p>
-            <div class="fields">
-              <label class="field"><span>Select GitHub SSH key for the repo</span><select name="account" id="account-pick" required><option value="">Loading accounts…</option></select></label>
-              <label class="field"><span>GitHub repo name</span><input name="repo"></label>
-              <label class="field"><span>Git name</span><input name="git_name"></label>
-              <label class="field"><span>Git email</span><input name="git_email" type="email"></label>
-            </div>
-            <div id="account-note" class="msg" aria-live="polite"></div>
-            <p class="dim">The GitHub repo is created PRIVATE and empty.</p>
-            <div id="gh-account" class="msg" aria-live="polite">Checking the GitHub account…</div>
-            <button type="button" id="gh-recheck">Check account again</button>
-          </fieldset>
-          <fieldset class="grp"><legend>Seats</legend>
-            <label class="seat"><input type="checkbox" name="roster" value="DESK" checked> DESK</label>
-            <div class="subseats" id="desk-subseats">
-              <label class="seat"><input type="checkbox" name="desk_grants" value="configs" checked> DESK may edit configs</label>
-              <label class="seat"><input type="checkbox" name="desk_grants" value="delete" checked> DESK may delete</label>
-            </div>
-            <label class="seat"><input type="checkbox" name="roster" value="REVW" checked> REVW</label>
-            <label class="seat"><input type="checkbox" name="roster" value="VAL" checked> VAL</label>
-            <label class="seat"><input type="checkbox" name="roster" value="QCA" checked> QCA</label>
-            <div class="fields">
-              <label class="field"><span>Guest name (optional)</span><input name="guest"></label>
-              <label class="field"><span>Guest thread (optional)</span><input name="guest_thread"></label>
-            </div>
-            <label class="seat"><input type="checkbox" name="start_now" checked> Start the room now</label>
-          </fieldset>
-          <button>Create</button>
-        </form>
-      </section>
-      <section class="card" id="creates-card" hidden>
-        <h2>Create progress</h2>
-        <div id="creates"></div>
-      </section>
+    <header class="projects-heading"><h1>Projects</h1></header>
+    <main class="projects-page">
+  <div id="page-error" class="msg warn" role="alert"></div>
+  <section class="card" id="preview-card" hidden>
+    <h2>Set up TSaR</h2>
+    <div id="preview-body" aria-live="polite"></div>
+  </section>
+  <section class="projects-toolbar card" aria-labelledby="rooms-heading">
+    <div><h2 id="rooms-heading" tabindex="-1">Registered Rooms</h2><p id="room-counts" class="dim">Reading the registry…</p></div>
+    <div class="project-buttons"><button type="button" id="registry-refresh">Refresh rooms</button><button type="button" id="create-toggle" aria-expanded="false" aria-controls="create-section">Create a room</button></div>
+  </section>
+  <p id="registry-note" class="project-note" role="status">Reading registered rooms…</p>
+  <section class="projects-list card" id="rooms-card" hidden aria-labelledby="rooms-heading">
+    <div class="project-row project-header" aria-hidden="true"><span>Room</span><span>Status</span><span>Version</span><span>Actions</span></div>
+    <ul id="rows" aria-label="Registered rooms"></ul>
+  </section>
+  <section class="card project-form" id="create-section" hidden aria-labelledby="create-heading">
+    <h2 id="create-heading" tabindex="-1">Create a Room</h2>
+    <form id="create-form">
+      <fieldset class="grp"><legend>Room and Folder</legend>
+        <div class="modes" role="radiogroup" aria-label="Project type">
+          <label class="mode"><input type="radio" name="repo_mode" value="new"> New empty folder</label>
+          <label class="mode"><input type="radio" name="repo_mode" value="existing" checked> Existing Git root</label>
+        </div>
+        <p class="dim" id="mode-note">Existing Git root: the room keeps your files and adds missing project setup files.</p>
+        <div class="fields">
+          <label class="field"><span>Display name</span><input name="display_name" required></label>
+          <label class="field"><span id="folder-label">Project folder (absolute path of the Git root)</span><input name="project_dir" required></label>
+          <label class="field" id="canon-field"><span>Canon foundation (optional)</span><input name="canon_foundation"></label>
+          <label class="field"><span>Arc (optional)</span><input name="arc"></label>
+        </div>
+      </fieldset>
+      <fieldset class="grp"><legend>Local or GitHub</legend>
+        <div class="modes" role="radiogroup" aria-label="Local or GitHub">
+          <label class="mode"><input type="radio" name="remote_mode" value="local" checked> Local only</label>
+          <label class="mode"><input type="radio" name="remote_mode" value="github"> Create a private GitHub repo</label>
+        </div>
+        <p class="dim">Local only needs no GitHub sign-in or push account. It keeps an existing repo's origin and Git identity.</p>
+      </fieldset>
+      <fieldset class="grp" id="github-fields" disabled hidden><legend>GitHub and identity</legend>
+        <p class="dim">Fill these in to create the remote GitHub repo. On an existing repo the repo name, Git name and Git email can be left blank; they are read from the folder's own origin and Git settings when available, and Create names any it cannot read.</p>
+        <div class="fields">
+          <label class="field"><span>Select GitHub SSH key for the repo</span><select name="account" id="account-pick" required><option value="">Loading accounts…</option></select></label>
+          <label class="field"><span>GitHub repo name</span><input name="repo"></label>
+          <label class="field"><span>Git name</span><input name="git_name"></label>
+          <label class="field"><span>Git email</span><input name="git_email" type="email"></label>
+        </div>
+        <div id="account-note" class="msg" aria-live="polite"></div>
+        <p class="dim">The GitHub repo is created PRIVATE and empty.</p>
+        <div id="gh-account" class="msg" aria-live="polite">Checking the GitHub account…</div>
+        <button type="button" id="gh-recheck">Check account again</button>
+      </fieldset>
+      <fieldset class="grp"><legend>Seats and Startup</legend>
+        <div class="project-seats">
+          <label class="seat"><input type="checkbox" name="roster" value="DESK" checked> DESK</label>
+          <label class="seat"><input type="checkbox" name="roster" value="REVW" checked> REVW</label>
+          <label class="seat"><input type="checkbox" name="roster" value="VAL" checked> VALI</label>
+          <label class="seat"><input type="checkbox" name="roster" value="QCA" checked> QC_A</label>
+        </div>
+        <div class="subseats" id="desk-subseats">
+          <label class="seat"><input type="checkbox" name="desk_grants" value="configs" checked> DESK may edit configs</label>
+          <label class="seat"><input type="checkbox" name="desk_grants" value="delete" checked> DESK may delete</label>
+        </div>
+        <div class="fields">
+          <label class="field"><span>Guest name (optional)</span><input name="guest"></label>
+          <label class="field"><span>Guest thread (optional)</span><input name="guest_thread"></label>
+        </div>
+        <label class="seat"><input type="checkbox" name="start_now" checked> Start the room now</label>
+      </fieldset>
+      <div class="project-form-footer">
+        <div class="project-buttons"><button>Create</button></div>
+      </div>
+    </form>
+  </section>
+  <section class="card project-progress" id="creates-card" hidden aria-labelledby="creates-heading">
+    <h2 id="creates-heading">Create Progress</h2>
+    <div id="creates"></div>
+  </section>
     </main>
   </section>
 </div>

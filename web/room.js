@@ -13,6 +13,7 @@
 //   Every POST carries X-Room-Token from <meta name="room-token">. Errors come back {error, detail}.
 
 export {fmtTime, fmtDate, fmtDateTime} from "/web/time.js";
+import {mark} from "/web/switchstamp.js";      // P54-50: the switch's timing marks, written to frame.log by index.html
 
 export const PARAMS = new URLSearchParams(location.search);
 export const FIXTURES = PARAMS.get("fixtures") === "1";
@@ -331,7 +332,12 @@ class Room extends EventTarget {
     store.set("arc", this.arc);
     return this.arc;
   }
-  on(type, fn) { this.addEventListener(type, (e) => fn(e.detail)); return this; }
+  on(type, fn) {
+    let active = true;
+    const listener = (e) => { if (active) fn(e.detail); };
+    this.addEventListener(type, listener);
+    return () => { if (active) { active = false; this.removeEventListener(type, listener); } };
+  }
   // While text is selected, an update is held: appends replay in order, any other event keeps only its newest. A
   // reset or an arc switch drops what is held, since it belongs to the old boot or arc.
   emit(type, detail) {
@@ -345,9 +351,12 @@ class Room extends EventTarget {
     if (key) this.held = this.held.filter((h) => h.key !== key);
     this.held.push({key, run}); this.paintHeld();
   }
+  // `flushing` tells a panel's own selection guard to paint what is being replayed: after a copy the selection is
+  // still live, and the copy rule says the held update lands now (P54-36).
   flushHeld() {
     const held = this.held; this.held = [];
-    for (const h of held) h.run();
+    this.flushing = true;
+    try { for (const h of held) h.run(); } finally { this.flushing = false; }
     this.paintHeld();
   }
   paintHeld() {
@@ -362,10 +371,11 @@ class Room extends EventTarget {
 
   async start() {
     if (this.started) return; this.started = true;
+    mark("start");
     if (FIXTURES) (await fx()).drive(this);
     else {
-      await this.refetchState();
-      this.openSse();
+      this.connect();                      // a no-op when index.html already opened the stream before the panels mounted
+      await this.needState();
       setInterval(() => this.tick(), 5000);
     }
     this.refetchRooms().catch((e) => this.emit("rooms-error", e));
@@ -388,7 +398,7 @@ class Room extends EventTarget {
   // network drop the browser retries itself (CONNECTING); a response it will not accept mid-restart CLOSES the source
   // for good, and the page sat Offline until a reload (oc#63, after R3). `hello` on the new stream does the recovery.
   tick() {
-    if (!this.state) this.refetchState();
+    if (!this.state) this.needState();
     if (!this.es || this.es.readyState === CLOSED) { this.es?.close(); this.openSse(); }
     // The Steward window's Active Rooms is its room list, so it refreshes every tick; any other room's list waits for the 30 s timer.
     const stewardOpen = this.rooms?.current === "steward" && document.visibilityState === "visible";
@@ -412,14 +422,35 @@ class Room extends EventTarget {
     bar.querySelector("button").addEventListener("click", () => this.reload());
     document.body.appendChild(bar);
   }
-  async refetchState() {
+  // P54-50: the live stream opens before the page's first fetches (index.html), not after /api/state, so it never queues behind them in the
+  // browser's per-host connection limit (Archi's Network receipt, room:1733349: 0.47-2.45 s stalled). Appends that arrive before the state
+  // are held and replayed past the state's cursor; a hello before start() leaves the first state read to start().
+  connect() { if (!FIXTURES && !this.es) this.openSse(); }
+  // The first load (start, hello, tick while no state is held) shares the one /api/state read in flight. A nudge (refetchState) that comes while
+  // one is in flight asks for exactly one more when it ends, so a change that landed mid-read is never lost and a burst costs at most two reads.
+  needState() { return this.stateBusy || this.runState(); }
+  refetchState() {
+    if (this.stateBusy) { this.stateAgain = true; return this.stateBusy; }
+    return this.runState();
+  }
+  runState() {
+    return this.stateBusy = this.fetchState().finally(() => {
+      this.stateBusy = null;
+      if (this.stateAgain) { this.stateAgain = false; this.refetchState(); }
+    });
+  }
+  async fetchState() {
     try {
+      mark("state_sent");
       const s = await api.get("/api/state");
+      mark("state_recv");
       if (this.bootId && s.boot_id !== this.bootId) this.reset(s.boot_id);
       this.bootId = s.boot_id; this.state = s; this.cursor = s.cursor || 0; this.lastError = null;
       // Each daemon owns one project. A saved relay-arc selection from an older cockpit cannot move this room.
       if (s.room_arc && this.arc !== s.room_arc) this.setArc(s.room_arc);
       this.emit("state", s); this.emit("status", this.status());
+      const held = this.early || []; this.early = [];
+      for (const ev of held) if ((ev.seq || 0) > this.cursor) this.append(ev);      // arrived while the state was in flight, after what it holds
       // The daemon fails loud per source: state.errors is {source: detail}. Surface every one.
       // Each value is a string, or {detail, at} (the daemon's shape from boot 041740d9). Never print an object.
       for (const [src, d] of Object.entries(s.errors || {})) if (d) this.emit("error", Object.assign(new Error(`${src}: ${typeof d === "string" ? d : (d.detail || JSON.stringify(d)) + (d.at ? ` (since ${d.at})` : "")}`), {source: src}));
@@ -438,13 +469,13 @@ class Room extends EventTarget {
   stream(path) { return openStream(path); }      // a method so a test can stand in for the wire
   openSse() {
     const es = this.stream("/events"); this.es = es;
-    es.onopen = () => { this.connected = true; this.emit("status", this.status()); };
+    es.onopen = () => { mark("events"); this.connected = true; this.emit("status", this.status()); };
     es.onerror = () => { this.connected = false; this.emit("status", this.status()); };   // SseStream reconnects itself
     es.addEventListener("hello", async (e) => {
       const h = JSON.parse(e.data);
       if (this.bootId && h.boot_id !== this.bootId) { this.reset(h.boot_id); this.bootId = h.boot_id; await this.refetchState(); return; }
       this.bootId = h.boot_id;
-      if (!this.state) { await this.refetchState(); return; }
+      if (!this.state) { if (this.started) await this.needState(); return; }
       // Same boot, reconnected: pull what the wire dropped while we were away.
       if ((h.cursor || 0) > this.cursor) await this.backfill();
     });
@@ -467,6 +498,7 @@ class Room extends EventTarget {
   }
   append(ev) {
     if (ev.boot_id && this.bootId && ev.boot_id !== this.bootId) { this.reset(ev.boot_id); this.refetchState(); return; }
+    if (!this.state) { (this.early ||= []).push(ev); return; }      // the stream is open before the state (connect): hold it until the state lands
     if ((ev.seq || 0) > this.cursor) this.cursor = ev.seq;   // seq is a change cursor; `id` is the event's identity
     this.emit("append", ev);
   }

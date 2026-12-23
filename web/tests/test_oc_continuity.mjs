@@ -2,7 +2,7 @@
 // history survives a new occupant AND reaches back past the old 2000-event window; "load older" pages further; a route
 // that refuses falls back to the stream walk and says so. Only the exact inbox wake is hidden; replies tint by generation.
 // Run against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1   (in the repo or worktree root)
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_oc_continuity.mjs http://127.0.0.1:8799/web/index.html?fixtures=1 <cdp port>
 import {CDP_PORT} from "./cdp_port.mjs";
 const base = process.argv[2] || "http://127.0.0.1:8799/web/index.html?fixtures=1", port = process.argv[3] || CDP_PORT;

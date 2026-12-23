@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import pathlib
 import tempfile
 import threading
@@ -1297,6 +1298,123 @@ class ControlCache(unittest.TestCase):
         with self.assertRaisesRegex(push_client.policy.Refused, "edit failed"):
             self.client.pass_()
         self.assertEqual(self.client.control_view()["state"], "unavailable")
+
+
+class BundleRetentionMirror(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.log = db.Log(self.root / "room.db")
+        self.addCleanup(self.log.close)
+        self.store = Store()
+        path = self.root / "client.json"
+        path.write_text(json.dumps(CREDENTIAL))
+        self.events, self.acks = [], []
+        self.phone_error = None
+        def transport(message):
+            if message["op"] == "poll":
+                return {"events": self.events, "phone_error": self.phone_error}
+            if message["op"] == "ack":
+                self.acks.append(message["body"]["event_id"])
+                return {"acked": message["body"]["event_id"]}
+            self.fail("unexpected transport operation")
+        self.client = push_client.Client(self.log, self.store, "arc", "room1", path, transport,
+                                         workspace=self.root)
+
+    def terminal(self):
+        result = {"room_id": "room1", "attempt_id": "a" * 32, "commit_oid": OID,
+                  "destination": "o/r", "status": "accepted", "completed": True}
+        self.events[:] = [{"id": "outbox", "body": json.dumps(result)}]
+
+    def test_first_successful_poll_really_prunes_and_publishes_measured_receipt(self):
+        folder = self.root / "_scratch" / "push-bundles" / "r"
+        folder.mkdir(parents=True)
+        old = time.time() - 172800
+        for n in range(1, 6):
+            path = folder / (f"{n:040x}" + ".bundle")
+            path.write_bytes(b"x" * n)
+            os.utime(path, (old + n, old + n))
+        self.client.pass_()
+        [event] = self.log.since(0)
+        self.assertEqual(event["meta"]["event"], "push_bundle_retention")
+        [report] = event["meta"]["reports"]
+        self.assertEqual((report["before_count"], report["after_count"], report["before_bytes"], report["after_bytes"]),
+                         (5, 3, 15, 12))
+        self.assertEqual(len(list(folder.iterdir())), 3)
+
+    def test_terminal_mirror_sweeps_after_ack_but_idle_polls_do_not_repeat_startup(self):
+        with patch.object(push_client.push_bundle, "prune", return_value=[]) as prune:
+            self.client.pass_()
+            self.client.pass_()
+            prune.assert_called_once_with(self.root)
+            self.terminal()
+            prune.side_effect = lambda workspace: self.assertEqual(self.acks, ["outbox"]) or []
+            self.client.pass_()
+            self.assertEqual(prune.call_count, 2)
+            self.events.clear()
+            self.client.pass_()
+            self.assertEqual(prune.call_count, 2)
+
+    def test_no_workspace_and_failed_mirror_do_not_touch_bundles(self):
+        with patch.object(push_client.push_bundle, "prune") as prune:
+            self.client.workspace = None
+            self.client.pass_()
+            prune.assert_not_called()
+            self.client.workspace = self.root
+            self.terminal()
+            with patch.object(self.client, "record", side_effect=push_client.policy.Refused("fixture")):
+                with self.assertRaisesRegex(push_client.policy.Refused, "mirror unavailable"):
+                    self.client.pass_()
+            prune.assert_not_called()
+
+    def test_cleanup_error_is_fixed_and_leaves_terminal_push_recorded_and_acked(self):
+        self.client._bundles_swept = True
+        self.terminal()
+        with patch.object(push_client.push_bundle, "prune", side_effect=OSError("private fixture path")):
+            self.client.pass_()
+        self.assertEqual(self.store.errors["push_bundle_retention"]["detail"],
+                         "push bundle retention failed; cleanup unverified")
+        self.assertEqual(self.acks, ["outbox"])
+        [event] = self.log.since(0)
+        self.assertEqual(event["meta"]["result"]["status"], "accepted")
+        self.assertTrue(event["meta"]["result"]["completed"])
+
+    def test_cleanup_and_receipt_failures_never_mask_the_phone_error(self):
+        self.client._bundles_swept = True
+        self.phone_error = "approval message edit failed; the decision stands"
+        self.terminal()
+        for fault in ("prune", "receipt"):
+            with self.subTest(fault=fault):
+                prune = (patch.object(push_client.push_bundle, "prune", side_effect=OSError("private fixture path"))
+                         if fault == "prune" else patch.object(push_client.push_bundle, "prune", return_value=[{"error": None, "failed": 0}]))
+                record = (contextlib.nullcontext() if fault == "prune" else
+                          patch.object(push_client.db, "record", side_effect=OSError("private fixture path")))
+                with prune, record, self.assertRaisesRegex(push_client.policy.Refused,
+                                                          "^push broker approval message edit failed; the decision stands$"):
+                    self.client.pass_()
+                self.assertEqual(self.store.errors["push_bundle_retention"]["detail"],
+                                 "push bundle retention failed; cleanup unverified")
+        self.assertEqual(self.acks, ["outbox", "outbox"])
+        [event] = self.log.since(0)
+        self.assertTrue(event["meta"]["result"]["completed"])
+
+    def test_idle_poll_keeps_cleanup_warning_and_real_success_clears_only_its_key(self):
+        self.client._bundles_swept = True
+        self.store.set_error("another", "keep")
+        self.terminal()
+        with patch.object(push_client.push_bundle, "prune", return_value=[{"failed": 1, "error": None}]) as prune:
+            self.client.pass_()
+            self.events.clear()
+            self.client.pass_()
+            prune.assert_called_once_with(self.root)
+            self.assertEqual(self.store.errors["push_bundle_retention"]["detail"],
+                             "push bundle retention incomplete; see cleanup receipt")
+            self.terminal()
+            prune.return_value = []
+            self.client.pass_()
+        self.assertNotIn("push_bundle_retention", self.store.errors)
+        self.assertEqual(self.store.errors["another"]["detail"], "keep")
 
 
 if __name__ == "__main__":

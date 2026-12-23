@@ -5,7 +5,7 @@
 // a press held across an update; a Lists mark with a comment and its echo; the owner's typed draft and focus held across an event and across a tab switch
 // away and back; a Commands press posting exactly {arc, id}; the chosen tab stored; and the non-Steward window's own Control card after.
 // Run through the runner against a STATIC server of the tree, never the live daemon (the plain fixtures URL carries no `&`; the profile is the test's):
-//   python -m http.server 8798 --bind 127.0.0.1 --directory <worktree>
+//   python <worktree>/web/tests/serve.py 8798 --bind 127.0.0.1 --directory <worktree>
 //   node <worktree>/web/tests/run_page.mjs test_steward_masthead_tabs.mjs http://127.0.0.1:8798/web/index.html?fixtures=1
 import {record} from "../tools/testboard.mjs";
 import {CDP_PORT} from "./cdp_port.mjs";

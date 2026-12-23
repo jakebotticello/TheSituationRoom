@@ -32,7 +32,7 @@ DENIED = [
     "& python -m room.switchboard_creds issue-room alpha",
     "python3 -m room.switchboard_creds issue-machine",
     "echo hi\npython -m room.switchboard_creds issue-machine",
-    r"python _scratch\lf_sha.py room/switchboard_creds.py",  # named cost: a python command that names the file is denied
+    r"python tools\lf_sha.py room/switchboard_creds.py",  # named cost: a python command that names the file is denied
 ]
 # unchanged by the rule: the focused test run still asks VAL, and a command with no python token is not this rule's
 TO_VAL = [
@@ -45,7 +45,7 @@ NOT_THIS_RULE = [
     r"Get-FileHash room/switchboard_creds.py",
     "python -m room.testrun",
     "python -m unittest room.tests.test_roles",
-    r"python _scratch\lf_sha.py room/occupancy.py",
+    r"python tools\lf_sha.py room/occupancy.py",
 ]
 
 

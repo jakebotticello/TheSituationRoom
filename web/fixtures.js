@@ -162,14 +162,16 @@ const state = () => ({
   config: {roles: {OC: {name: "Orchestrator", color: "#9b6bff"}, CC: {name: "Coordinator", color: "#e3b62b"}}},
   reviews: {
     due: [
-      {path: "C:\\projects\\sample\\tsar\\web\\panels\\chair.js", file: "chair.js", seat: "eng_cc2", reviewer: "rev_cx3", queued_at: ago(930)},
+      {path: "C:\\projects\\sample\\tsar\\web\\panels\\chair.js", file: "chair.js", seat: "eng_cc2", queued_at: ago(930)},
       {path: "C:\\projects\\sample\\tsar\\room\\activity.py", file: "activity.py", seat: "eng_cc1", queued_at: ago(1800)},
       {path: "C:\\projects\\sample\\tsar\\web\\room.css", file: "room.css", seat: "rev_cx2", queued_at: ago(2600)},
     ],
-    completed: [
-      {path: "C:\\projects\\sample\\tsar\\room\\occupancy.py", file: "occupancy.py", reviewed_at: ago(1200)},
-      {path: "C:\\projects\\sample\\tsar\\room\\state.py", file: "state.py", reviewed_at: ago(2900)},
-      {path: "C:\\projects\\sample\\tsar\\web\\panels\\screen.js", file: "screen.js", reviewed_at: ago(4100)},
+    approved: [
+      {path: "C:\\projects\\sample\\tsar\\room\\occupancy.py", file: "occupancy.py", state: "pending", at: ago(1200)},
+      {path: "C:\\projects\\sample\\tsar\\room\\state.py", file: "state.py", state: "reviewed", at: ago(2900)},
+    ],
+    declined: [
+      {path: "C:\\projects\\sample\\tsar\\web\\panels\\screen.js", file: "screen.js", reason: "a one-line label", at: ago(4100)},
     ],
   },
   usage: {error: "no live usage source in Phase 1", carried: {seven_day: 0.76, five_hour: 0.11, read_at: "2026-09-20 20:18 ET", source: "cc's live read, carried by the S2 handoff; NOT measured by this daemon"}, seven_day: null, five_hour: null},
@@ -585,7 +587,7 @@ export async function post(path, body) {
     const readers = roster.filter((r) => r.arc === e.arc && r.declared && (to === "all" || r.instance === to)).map((r) => r.instance);
     readers.forEach((r, i) => setTimeout(() => { const re = Object.assign({}, e, {seq: ++seq, read_by: [...e.read_by, r]}); e.read_by = re.read_by; driven?.append(re); }, 3000 + i * 2500));
     const filename = e.id.split("/").pop();
-    return {path: `C:\\projects\\sample\\claude-relay\\${arc}\\inbox\\${filename}`, filename, seq: e.seq, supersedes};
+    return {path: `C:\\projects\\sample\\claude-relay\\${arc}\\inbox\\${filename}`, filename, seq: ownerSeq, supersedes};   // the daemon's seq is the file's number
   }
   if (p === "/api/desk/answer") {
     const ask = desk.find((a) => a.ask === body.ask);          // the daemon answers an ask by its log id (row 3)
@@ -607,6 +609,7 @@ export async function post(path, body) {
     return {ask: ask.ask, answered: body.answers.map((a, i) => `room:${9100 + ownerSeq * 10 + i}`), to: ask.from,
             relay_file: `${ask.arc}/${filename}`, filename};
   }
+  if (p === "/api/mode") return {mode: body.mode, source: "state", by: "jake"};      // the room's echo of the stored mode
   if (p === "/api/chair/spawn") return spawnChair(body);
   if (p === "/api/chair/handoff/hold") {
     const row = roster.find((r) => r.origin === "room" && r.chair === body.chair);

@@ -200,11 +200,23 @@ class CopyFence(Frozen):
         home = pathlib.Path.home().resolve()
         fwd = str(home).replace("\\", "/")
         for tool, cmd in [(SH, f"cp _scratch/x.md {fwd}/.claudeX"), (SH, f"cp _scratch/x.md {fwd}/claude"),
-                          (SH, "cp _scratch/x.md _scratch/"), (SH, f"rg x {fwd}/.claude"), (SH, f"echo cp {fwd}/.claude"),
-                          (SH, f"cp x {ROOT_FWD}/.claude")]:                 # this worktree's own .claude is code under review
+                          (SH, "cp _scratch/x.md _scratch/"), (SH, f"rg x {fwd}/.claude"), (SH, f"echo cp {fwd}/.claude")]:
             for chair in ("cc2", "oc"):
                 with self.subTest(chair=chair, cmd=cmd):
                     self.assertEqual(self.verdict(chair, tool, cmd), self.fix_off(chair, tool, cmd))
+
+    def test_this_checkouts_own_claude_directory_is_code_under_review_only_inside_the_worktrees_root(self):
+        """A worktree's .claude is code under review; the main checkout's (or any checkout outside rules._wt_root()) is a real
+        Claude config surface. The suite runs from both, so the expected verdict branches on the same root the rule uses."""
+        cmd = f"cp x {ROOT_FWD}/.claude"
+        inside = resolve.inside(resolve.real(ROOT), rules._wt_root())
+        for chair, want in (("cc2", "escalate"), ("oc", "deny")):
+            with self.subTest(chair=chair, cmd=cmd, inside_worktrees_root=inside):
+                if inside:
+                    self.assertEqual(self.verdict(chair, SH, cmd), self.fix_off(chair, SH, cmd))
+                else:
+                    got = self.verdict(chair, SH, cmd)
+                    self.assertEqual((got["disposition"], got["class"]), (want, "config surface"), got)
 
     def test_a_rulebook_chosen_by_room_rules_is_a_config_surface(self):
         """R11c (1-c1cx-F3): the live rulebook is config.RULES, wherever ROOM_RULES put it."""

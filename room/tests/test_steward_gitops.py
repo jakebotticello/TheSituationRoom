@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -596,6 +597,35 @@ class Caller(Repo):
         self.assertEqual(result["answer"]["backup"], out["backup"])
         again, result, _ = self.through_caller("worktree_stash_remove", {"name": "w1"}, {"head": self.base})
         self.assertEqual((again["repeat"], result["answer"]["outcome"], result["answer"]["pin"]), (True, "ran", out["pin"]))
+
+
+class Tail(unittest.TestCase):
+    """_execute's returned tail, with git's own output stood in for."""
+
+    def execute(self, stdout, stderr):
+        done = subprocess.CompletedProcess(["git"], 0, stdout, stderr)
+        with mock.patch.object(sg.subprocess, "run", return_value=done):
+            return sg._execute(["git"], ".")[1]
+
+    def test_the_tail_is_what_decoding_the_whole_output_gives_wherever_the_bytes_are_cut(self):
+        mixed, four = "é漢\U0001f600".encode("utf-8"), "\U0001f600".encode("utf-8")
+        for shift in range(9):
+            end = b"z" * shift
+            for out, err in ((mixed * 1000 + end, b""), (four * 1000 + end, b""), (mixed * 1000, b"fatal: no" + end),
+                             (b"out", mixed * 700 + end)):
+                with self.subTest(shift=shift, out=len(out), err=len(err)):
+                    whole = (out + err).decode("utf-8", "replace")[-sg.TAIL:]
+                    self.assertEqual(self.execute(out, err), sg.steward_export.scrub_text(whole).strip())
+
+    def test_a_large_output_is_not_copied_whole_to_take_its_tail(self):
+        out = b"x" * (8 << 20)
+        tracemalloc.start()
+        try:
+            self.execute(out, b"warning\n")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1 << 20)
 
 
 class Hooks(Repo):

@@ -345,6 +345,19 @@ class Compare(RepoCase):
                                          "paths": ["new.txt"]})["files"]
         self.assertEqual([(f["path"], f["status"]) for f in back], [("new.txt", "deleted")])
 
+    def test_a_set_too_big_for_one_git_read_compares_in_chunks_as_a_small_one_does(self):
+        for version in ("old", "new"):
+            for n in range(3):
+                self.put(f"f{n}.txt", f"{version} {n}\n" + "same line\n" * 100)         # about 1 KB a file
+            self.commit(version)
+        args = {"base": self.at("HEAD~1"), "head": self.at("HEAD")}
+        args = {side: self.at(self.git("rev-parse", rev["commit"])) for side, rev in args.items()}
+        plain = self.call("compare.raw", args)
+        with unittest.mock.patch.object(codeboard_source, "OUTPUT_CAP", 1500), \
+                unittest.mock.patch.object(codeboard_source, "BATCH_BYTES", 1):          # one file to a git run
+            self.assertEqual(self.call("compare.raw", args), plain)
+        self.assertEqual([(f["path"], len(f["hunks"])) for f in plain["files"]], [(f"f{n}.txt", 1) for n in range(3)])
+
 
 class Hunks(RepoCase):
     def test_each_pair_gets_its_own_hunks_in_order(self):
@@ -386,7 +399,7 @@ class Hunks(RepoCase):
             self.put(f"f{n}.txt", "new 1\nnew 2\nnew 3\n")
         head = self.commit("new")                                # 4 hunk lines a file
         ran, real = [], codeboard_source.hunks
-        with unittest.mock.patch.object(codeboard_source, "DIFF_CHUNK", 2), \
+        with unittest.mock.patch.object(codeboard_source, "BATCH_BYTES", 44), \
                 unittest.mock.patch.object(codeboard_source, "DIFF_LINES", 6), \
                 unittest.mock.patch.object(codeboard_source, "hunks", lambda pairs: ran.append(len(pairs)) or real(pairs)):
             out = self.call("compare.raw", {"base": self.at(base), "head": self.at(head)})
@@ -515,6 +528,15 @@ class WorkingFiles(RepoCase):
         pins = self.snapshot()
         compared = self.call("compare.raw", {"base": pins["base"], "head": pins["head"]})
         self.assertEqual((compared["files"], compared["truncated"]), ([], True))
+
+    def test_a_snapshots_exact_content_move_is_renamed_across_read_runs(self):
+        (self.repo / "README.md").unlink()
+        self.put("moved.md", "# demo\n")
+        pins = self.write("target.resolve", request={"kind": "snapshot", "includeUntracked": ["moved.md"]})["pins"]
+        with unittest.mock.patch.object(codeboard_source, "BATCH_BYTES", 1):
+            compared = self.call("compare.raw", {"base": pins["base"], "head": pins["head"]})
+        self.assertEqual([(f["path"], f["status"], f.get("oldPath")) for f in compared["files"]],
+                         [("moved.md", "renamed", "README.md")])
 
     def test_a_snapshots_lines_match_as_committed_lines_do_with_a_cr_kept(self):
         self.put("src/loader.py", LOADER.replace("read_text", "read_bytes"))

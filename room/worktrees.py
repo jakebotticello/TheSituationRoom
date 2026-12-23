@@ -5,6 +5,9 @@
     worktrees.owner(repo, worktree)             the bound chair, or None when unbound or stale
     worktrees.bound(repo)                       {worktree path: chair} for every worktree that has a live binding
     worktrees.roots_of(chair, repo)             the resolved paths of the worktrees live-bound to `chair`; [] when it has none
+    worktrees.key_of(path)                      the key a binding is stored under (the resolved path); no git listing
+    worktrees.bound_by_key(repo)                {key: chair} for every live binding
+    worktrees.drop(key)                         pop the binding at `key` after its directory was removed (P54-39); the caller holds FENCE
     worktrees.root()                            where this room's builder worktrees live, canonical (see below)
     worktrees.marked(room_home)                 whether a room's home holds the sibling-root marker
 
@@ -210,22 +213,34 @@ def bind(repo, worktree, chair, by, path=None):
     return {"worktree": worktree, "chair": chair, "by": by}
 
 
-def unbind(repo, worktree, path=None):
-    with _fenced():
-        key = _key(_where(repo, worktree))
-        with _lock:
-            owners = _owners(path or PATH, True)
-            if owners.pop(key, None) is None:
-                return False
-            jsonstore.write_atomic(path or PATH, owners)
+def _pop(key, path):
+    with _lock:
+        owners = _owners(path or PATH, True)
+        if owners.pop(key, None) is None:
+            return False
+        jsonstore.write_atomic(path or PATH, owners)
     return True
 
 
-def _live(record, where):
+def unbind(repo, worktree, path=None):
+    with _fenced():
+        return _pop(_key(_where(repo, worktree)), path)
+
+
+def drop(key, path=None):
+    """Pop the binding stored under `key` (see key_of), for a caller that has just removed the directory and holds FENCE: unbind
+    resolves its path through a fresh git listing, which no longer holds a removed tree. -> True when there was one."""
+    return _pop(key, path)
+
+
+UNVERIFIED = "(binding not verifiable)"      # what a reader that asks for it gets for a binding whose stamp cannot be read
+
+
+def _live(record, where, unverified=False):
     try:
         return record["chair"] if record["stamp"] == _stamp(where) else None
     except (KeyError, TypeError, WorktreeError):
-        return None
+        return UNVERIFIED if unverified and isinstance(record, dict) else None
 
 
 def owner(repo, worktree, path=None):
@@ -246,7 +261,7 @@ def _owners(path, strict):
         raise WorktreeError(f"the bindings file cannot be read: {type(e).__name__}")
 
 
-def _live_dirs(repo, path=None, strict=False):
+def _live_dirs(repo, path=None, strict=False, unverified=False):
     """{project-map key: (chair, directory)} for every listed worktree with a live binding, from ONE fresh listing. A
     listing that fails raises WorktreeError: no caller can read an error as "nothing is bound"."""
     owners = _owners(path or PATH, strict)
@@ -254,7 +269,7 @@ def _live_dirs(repo, path=None, strict=False):
         found = _dirs(repo)
     except projectmap.GitError as e:
         raise WorktreeError(f"cannot list the repo's worktrees: {e}")
-    live ={rel: (_live(owners.get(_key(where)), where), where) for rel, where in found.items()}
+    live ={rel: (_live(owners.get(_key(where)), where, unverified), where) for rel, where in found.items()}
     return {rel: pair for rel, pair in live.items() if pair[0]}
 
 
@@ -264,3 +279,13 @@ def bound(repo, path=None, strict=False):
 
 def roots_of(chair, repo, path=None):
     return [resolve.real(str(where)) for owner, where in _live_dirs(repo, path).values() if owner == chair]
+
+
+def key_of(path):
+    """The key a worktree's binding is stored under: its resolved path. No git listing, so it works on a tree about to be removed."""
+    return _key(pathlib.Path(path))
+
+
+def bound_by_key(repo, path=None, strict=False, unverified=False):
+    """{key: chair}. `unverified` (the reaper): a binding whose stamp cannot be read appears under UNVERIFIED instead of vanishing."""
+    return {_key(where): chair for chair, where in _live_dirs(repo, path, strict, unverified).values()}

@@ -90,7 +90,7 @@ class MissingRelayMirror(Base):
 
     def test_mixed_the_owner_and_relay_only_send_refuses_without_recording(self):
         with self.assertRaisesRegex(mcp.ToolError, "B_arc has no inbox"):
-            self.room.call("beng", "say", {"to": ["jake", "relay1"], "body": "B needs both"})
+            self.room.call("beng", "say", {"to": ["jake", "relay1"], "body": "B needs both", "alert": True})
         self.assertEqual(self.log.since(0), [])
 
 
@@ -264,6 +264,18 @@ class OwnerAnswers(Base):
         self.assertEqual([(e["from"], e["meta"]["tag"]) for e in made], [("cc9", "D1")])
         self.assertTrue(any("closure by cc8 ignored" in d for d in diags), diags)
         self.assertEqual([(it["tag"], it["state"]) for it in desk[0]["items"]], [("D1", "closed"), ("D2", "open")])
+
+    def test_a_relay_closure_for_an_item_whose_answer_the_store_no_longer_holds_imports_nothing(self):
+        relay_file(self.arc, "from_cc9_to_jake_4.md", "ask", "- D1: ship it?")
+        ask = self.sync()[2][0]["ask"]
+        answered = db.record(self.log, self.store, frm="jake", to=["cc9"], kind="answer", arc=ARC, body="yes", refs=[ask],
+                             meta={"disposition": "done", "tag": "D1"})
+        relay_file(self.arc, "from_cc9_to_jake_5.md", "closes", "",
+                   extra=f"relay-closes: {ARC}/from_cc9_to_jake_4.md#D1 resolved\n")
+        del self.store.events[answered["id"]]                       # the hot set has lost the owner's answer; the log still has it
+        made, diags, _ = self.sync()
+        self.assertEqual((made, diags), ([], []))
+        self.assertEqual([e["id"] for e in self.log.answers_of(ask)], [answered["id"]], "no second answer was written")
 
     def test_an_answer_is_refused_by_name_when_it_cannot_be_right(self):
         ask = self.call("ask", {"to": "jake", "items": ["D1: which port?"]})["structuredContent"]["id"]
@@ -553,29 +565,29 @@ class AnsweredView(Base):
         rows, total = self.view()
         self.assertEqual((total, sorted(r["item"]["tag"] for r in rows)), (2, ["D1", "D2"]))
 
-    def test_the_shadow_serves_the_store_and_counts_a_stable_comparison(self):
+    def test_the_route_serves_the_log_and_touches_no_shadow_count(self):
         self.answer(self.ask("D1: which port?"), "D1", "8787")
+        before = dict(self.store.desk_shadow)
         rows, total = desk.served_answered(self.store, self.log, ARC, 50)
         self.assertEqual((total, rows[0]["item"]["answer"]["text"]), (1, "8787"))
-        self.assertEqual(self.store.desk_shadow, {"compared": 1, "nonzero": 1, "mismatched": 0, "inconclusive": 0, "errors": 0})
-        self.log.pending.add(10 ** 6)                                   # a publish pending: the sample is inconclusive
-        desk.served_answered(self.store, self.log, ARC, 50)
-        self.assertEqual((self.store.desk_shadow["compared"], self.store.desk_shadow["inconclusive"]), (1, 1))
-        self.log.pending.clear()
-        self.assertEqual(desk.served_answered(self.store, None, ARC, 50)[1], 1)      # no log: the Store alone, nothing counted
-        self.assertEqual(self.store.desk_shadow["compared"], 1)
+        self.assertEqual(self.store.desk_shadow, before)
+        self.assertEqual(desk.served_answered(self.store, None, ARC, 50)[1], 1, "no log: the Store's events are the whole view")
 
-    def test_a_disagreement_is_counted_and_named_without_a_body_and_the_store_still_serves(self):
+    def test_an_ask_the_store_no_longer_holds_is_still_served_from_the_log(self):
         self.answer(self.ask("D1: which port?"), "D1", "8787")
-        real = self.log.jake_asks
-        self.log.jake_asks = lambda arc: ([], {})                        # the log read comes back empty
-        try:
-            rows, total = desk.served_answered(self.store, self.log, ARC, 50)
-        finally:
-            self.log.jake_asks = real
-        self.assertEqual(total, 1)                                       # the served answer is the Store's
-        self.assertEqual((self.store.desk_shadow["mismatched"], self.store.desk_shadow["compared"]), (1, 1))
-        self.assertNotIn("8787", self.store.errors["desk_shadow"]["detail"])
+        self.store.all_events = lambda: []                               # the hot set has lost the ask and its answer
+        rows, total = desk.served_answered(self.store, self.log, ARC, 50)
+        self.assertEqual((total, rows[0]["item"]["answer"]["text"]), (1, "8787"))
+        self.assertEqual(desk.served_answered(self.store, None, ARC, 50), ([], 0), "only the log-less path reads the hot set")
+
+    def test_a_failed_log_read_fails_the_route_and_is_never_an_empty_view(self):
+        self.answer(self.ask("D1: which port?"), "D1", "8787")
+
+        def boom(arc):
+            raise RuntimeError("log read failed")
+        self.log.jake_asks = boom
+        with self.assertRaisesRegex(RuntimeError, "log read failed"):
+            desk.served_answered(self.store, self.log, ARC, 50)
 
     def test_the_route_answers_and_refuses_by_name(self):
         self.answer(self.ask("D1: which port?"), "D1", "8787")

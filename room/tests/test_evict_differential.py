@@ -25,7 +25,7 @@ CHAIRS = ("c1", "c2", "c3", "c4", "c5", "c6")
 CODEX = ("cx1", "cx2")
 GUEST = "g1"
 KINDS = ("delivered", "woke", "inject", "inject_done", "batch", "batch_acked", "batch_sent", "usage_receipt",
-         "item", "turn", "approval", "ran")
+         "item", "turn", "approval", "ran", "approval_pending", "mediated", "booted")
 
 
 def plumbing(n, chair, arc):
@@ -68,12 +68,20 @@ def codex_rows(n):
     if n % 6 == 3:
         out += codex.room_events("cx1", "turn/completed",
                                  {"turn": {"id": f"t{n // 6}", "status": "completed" if n % 12 == 3 else "failed"}}, 1)
+    if n % 14 == 5 or n % 1500 == 11:                                         # the quiet chair's newest row can be one of these
+        out += codex.room_events("cx2" if n % 1500 == 11 else "cx1", codex.MEDIATED,
+                                 {"kind": "shell", "decision": "accept", "targets": [f"cmd {n}"], "rungs": ["L1"],
+                                  "itemId": f"i{n}", "turnId": f"t{n // 6}"}, 1)
     return out
 
 
 def approve_rows(n, chair):
-    """approve.py's `approval` and `ran` rows (approve.py:286, :792)."""
+    """approve.py's `approval` and `ran` rows (approve.py:286, :792), and approval_overrule.record's `approval_pending`."""
     out = []
+    if n % 10 == 6:
+        out.append({"body": "Bash: permission deny; complete call available privately.", "meta": {
+            "event": "approval_pending", "room_id": "r", "chair": chair, "generation": 1, "session": "s1", "vendor": "claude",
+            "workspace": "w", "class": "read", "rule": "r", "call_sha256": f"{n:064x}"}})
     if n % 5 == 1:
         out.append({"body": f"Bash: allow at L1. {n}", "meta": {
             "event": "approval", "chair": chair, "generation": 1, "session_id": "s1", "tool": "Bash", "rung": "L1",
@@ -127,6 +135,9 @@ def build(log):
                 tx.event(arc=("A", "B", None)[n % 3], **kw)
             for kw in approve_rows(n, chair):
                 tx.event(frm="room", to=[chair], kind="system", arc=arc, **kw)
+            if n % 40 == 20:                                                # occupancy.boot_ack's event; a generation recurs
+                tx.event(frm="room", to=["room"], kind="system", arc=arc, body=f"booted {n}",
+                         meta={"event": "booted", "chair": chair, "generation": 1 + n // 4000, "ack": f"room:{n}"})
             if n % 50 == 0:
                 tx.event(frm="jake", to=["cx1"], kind="say", arc="A", body=f"cx mail {n}")
             if n % 700 == 0:                                                # an ordinary note to itself: mail, never own output
@@ -230,7 +241,7 @@ class Differential(unittest.TestCase):
                 self.assertTrue(Store._evictable(e, MAIL, PAIRED), e["id"])
                 continue
             self.assertIn((e["meta"] or {}).get("event"), KINDS)
-            self.assertTrue((e["from"], e["kind"]) == ("room", "system") or own_output(e), e["id"])
+            self.assertTrue((e["from"], e["kind"]) == ("room", "system") or own_output(e) or e["meta"]["event"] == "mediated", e["id"])
         self.assertTrue(any(e["from"] == "cx2" for e in gone))                          # the quiet chair lost rows across trims
         notes = [e for e in self.control.bucket(("mail",)) if e["from"] == "cx1" and e["to"] == ["cx1"]]
         self.assertTrue(notes and all(e["id"] in self.store.events for e in notes))     # its ordinary note to itself stays mail, hot
@@ -327,7 +338,7 @@ class Differential(unittest.TestCase):
         self.assertTrue(all(drift.sources(self.store, gone, None).values()))
 
     def test_the_plumbing_kinds_evict_exactly_as_before_s2b(self):
-        for kind in KINDS:
+        for kind in (k for k in KINDS if k != "mediated"):                  # the old guard kept a chair's own system row
             with self.subTest(kind=kind):
                 key = ("event", kind)
                 self.assertEqual(list(self.store._index[key]), list(self.old._index[key]))

@@ -1,6 +1,6 @@
-// The Steward page: what the machine-level Steward reports about itself and the rooms it manages, read-only. The views are pure
-// (health and project rows in, escaped HTML out) so node can test them; the page below only fetches and paints. A read that fails is
-// named on the page, never shown as an empty card.
+// The Steward page: what the machine-level Steward reports about itself and the rooms it manages, with its settings, seat recovery
+// and restart. The views are pure (health and project rows in, escaped HTML out) so node can test them; the page below fetches,
+// paints and posts. A read that fails is named on the page, never shown as an empty card.
 export const POLL_MS = 5000;
 
 export const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
@@ -20,25 +20,25 @@ export function stewardView(health) {
       || !health.installed || typeof health.installed !== "object")
     throw new Error("the Steward's health answer is missing or malformed");
   const installed = health.installed.error ? `unreadable: ${health.installed.error}` : health.installed.ref ? short(health.installed.ref) : "nothing installed";
-  const rows = [["Running version", short(health.version)], ["Installed version", installed], ["Boot", short(health.boot_id)],
+  const rows = [["Running Version", short(health.version)], ["Installed Version", installed], ["Boot", short(health.boot_id)],
                 ["Process", health.pid ?? "unknown"], ["Started", fmtEt(health.started, health.time_zone || "UTC")]];
-  return `<h2>Steward</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
+  return `<h2>Steward Service</h2><dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
 }
 
 // GET /api/health's flags -> the flags card: the four switchboard flags as this boot read them. Read-only; the flags file is the owner's,
 // edited outside any seat. A Steward that predates the flags says so, never all-off.
-const FLAGS = [["letters", "Letters between rooms"], ["telegram", "Telegram"], ["universal", "Universal docs"], ["canon", "Canon MCP"]];
+const FLAGS = [["letters", "Letters Between Rooms"], ["telegram", "Telegram"], ["universal", "Universal Docs"], ["canon", "Canon MCP"]];
 const SOURCES = {file: "from the flags file", env: "from a test override", default: "default", unknown: "source unknown"};
 export function settingsView(health) {
   const flags = health?.flags;
   if (flags === undefined)
-    return `<h2>Switchboard flags</h2><p class="msg warn">Unavailable: this Steward does not report its flags. They show after its next start on a newer version.</p>`;
+    return `<h2>Switchboard Flags</h2><p class="msg warn">Unavailable: this Steward does not report its flags. They show after its next start on a newer version.</p>`;
   if (!flags || typeof flags !== "object" || Object.keys(flags).length !== FLAGS.length
       || FLAGS.some(([name]) => typeof flags[name]?.on !== "boolean" || !Object.hasOwn(SOURCES, flags[name]?.source)))
     throw new Error("the Steward's flags answer is missing or malformed");
   const row = ([name, label]) => `<dt>${esc(label)}</dt><dd><span class="${flags[name].on ? "up" : "down"}">${flags[name].on ? "on" : "off"}</span>`
     + ` <span class="dim">${esc(SOURCES[flags[name].source])}</span></dd>`;
-  return `<h2>Switchboard flags</h2><p class="dim">Effective since this Steward start. A change to the flags file takes effect at the next Steward start.</p>`
+  return `<h2>Switchboard Flags</h2><p class="dim">Effective since this Steward start. A change to the flags file takes effect at the next Steward start.</p>`
     + `<dl class="kv">${FLAGS.map(row).join("")}</dl>`;
 }
 
@@ -47,7 +47,7 @@ export function settingsView(health) {
 // (target _top: the whole cockpit window moves, as the room picker does). It is never a registry room, so there is nothing to create. A
 // switchboard with no host composed reports no components: the Steward host isn't running.
 export function agentView(health) {
-  const head = `<h2>Steward agent</h2>`;
+  const head = `<h2>Steward Agent</h2>`;
   if (health?.components === undefined) return head + `<p class="msg warn">The Steward host isn't running: this switchboard runs without it.</p>`;
   const steward = health.components?.steward;
   if (!steward || typeof steward.state !== "string" || !Number.isInteger(steward.port))
@@ -69,9 +69,19 @@ export function stewardSettingsView(settings, result = null) {
     throw new Error("the Steward's settings answer is missing or malformed");
   const field = ([key, label, unit, low, high]) => `<dt><label for="steward-${key}">${esc(label)}</label></dt><dd><input id="steward-${key}"`
     + ` data-setting="${key}" type="number" min="${low}" max="${high}" step="1" value="${settings[key]}"> ${esc(unit)}</dd>`;
-  return `<h2>Steward settings</h2><p class="dim">${settings.source === "default" ? "Defaults: nothing has been saved yet." : "Saved."} ${esc(NOT_IN_EFFECT)}</p>`
+  return `<h2>Steward Settings</h2><p class="dim"><span data-settings-source>${settings.source === "default" ? "Defaults: nothing has been saved yet." : "Saved."}</span> ${esc(NOT_IN_EFFECT)}</p>`
     + `<dl class="kv">${SETTING_FIELDS.map(field).join("")}</dl><p><button type="button" data-settings-save>Save</button></p>`
     + (result ? `<p class="msg ${result.ok ? "ok" : "warn"}" data-settings-result>${esc(result.text)}</p>` : "");
+}
+
+// A failed save is said inside the form the owner typed in: no read and no repaint, so what they typed stays, marked unconfirmed.
+export const UNCONFIRMED = "Unconfirmed: the values below are what you typed.";
+export function showSaveFailure(card, text) {
+  card.querySelector("[data-settings-source]").textContent = UNCONFIRMED;
+  let line = card.querySelector("[data-settings-result]");
+  if (!line) { line = card.ownerDocument.createElement("p"); line.dataset.settingsResult = ""; card.append(line); }
+  line.className = "msg warn";
+  line.textContent = text;
 }
 
 // One POST of exactly the two values; the answer must read back as what was sent, from the file, or the save is not claimed.
@@ -88,7 +98,7 @@ export const RESTART_PATH = "/api/steward/restart";
 export const RESTART_WAIT_MS = 150000, RESTART_POLL_MS = 2000;
 export function restartView(step) {
   const head = `<h2>Restart the Steward</h2><p class="dim">Stops and starts the Steward host on the installed version. The Steward's window and this page drop for a minute.</p>`;
-  const msg = step.text ? `<p class="msg ${step.ok ? "ok" : "warn"}" data-restart-result>${esc(step.text)}</p>` : "";
+  const msg = step.text ? `<p tabindex="-1" class="msg ${step.ok ? "ok" : "warn"}" data-restart-result>${esc(step.text)}</p>` : "";
   if (step.step === "working") return head + `<p><button type="button" disabled>Restarting…</button></p>` + msg;
   if (step.step === "confirm")
     return head + `<p><button type="button" data-restart-go>Yes, restart the Steward</button> <button type="button" data-restart-cancel>Cancel</button></p>` + msg;
@@ -154,13 +164,13 @@ export function seatCheck(seat) {
 // seat is not up, so neither a stale REFUSED beside State: up nor an old "Recovered ... generation N" after the seat returns on M.
 export function seatView(seat, step = null) {
   seatCheck(seat);
-  const head = `<h2>Steward seat</h2><dl class="kv"><dt>Seat</dt><dd>${esc(seat.seat)}</dd><dt>State</dt><dd><span class="${seat.state === "up" ? "up" : "down"}">${esc(seat.state)}</span>`
+  const head = `<h2>Steward Seat</h2><dl class="kv"><dt>Seat</dt><dd>${esc(seat.seat)}</dd><dt>State</dt><dd><span class="${seat.state === "up" ? "up" : "down"}">${esc(seat.state)}</span>`
     + ` <span class="dim">${esc(SEAT_STATES[seat.state])}</span></dd><dt>Generation</dt><dd>${esc(seat.generation ?? "none")}</dd></dl>`;
   const offered = seat.state === "vacant" || seat.state === "dead";
   const button = step?.working ? `<p><button type="button" disabled>Recovering…</button></p>`
     : offered ? `<p><button type="button" data-seat-recover>Recover the Steward seat</button></p>` : "";
   const shown = step?.text && (step.working || (step.ok ? seat.state === "up" && seat.seat === step.seat && seat.generation === step.generation : seat.state !== "up"));
-  return head + button + (shown ? `<p class="msg ${step.ok || step.working ? "ok" : "warn"}" data-seat-result>${esc(step.text)}</p>` : "");
+  return head + button + (shown ? `<p tabindex="-1" class="msg ${step.ok || step.working ? "ok" : "warn"}" data-seat-result>${esc(step.text)}</p>` : "");
 }
 
 // One POST of exactly {}. 200 with outcome started or recovered and how resume or fresh, for a named seat, or the recovery was not started. A
@@ -238,15 +248,19 @@ export const unavailable = (title, message) => `<h2>${esc(title)}</h2><p class="
 // read or malformed metadata is named on the card and never shown as an empty queue. `loadView` supplies queue.mjs's queueView.
 export async function queueCard(fetchFn, loadView) {
   let response;
-  try { response = await fetchFn("/api/telegram/queue"); } catch (e) { return {hidden: false, html: unavailable("Telegram queue", e.message)}; }
+  try { response = await fetchFn("/api/telegram/queue"); } catch (e) { return {hidden: false, html: unavailable("Telegram Queue", e.message)}; }
   if (response.status === 404) return {hidden: true, html: ""};
   try { return {hidden: false, html: (await loadView())(await body(response))}; }
-  catch (e) { return {hidden: false, html: unavailable("Telegram queue", e.message)}; }
+  catch (e) { return {hidden: false, html: unavailable("Telegram Queue", e.message)}; }
 }
+
+import {startAppearance} from "./appearance.mjs";
+export {themeParam, appearanceSnapshot, initialAppearance, parentOriginFor, appearanceFromMessage, applyAppearance, startAppearance} from "./appearance.mjs";
 
 // ---- the page (browser only; the tests above run without a document) -------------------------------------------------------
 if (typeof document !== "undefined") {
   const $ = (id) => document.getElementById(id);
+  startAppearance(window);
   document.body.dataset.stewardReady = "1";      // the frame's render check (frame/host.py PAGE_MARK_JS): set only once this module has run
   const picked = cardParam(location.search);
   if (picked) { document.body.dataset.card = picked; $(picked).classList.add("card-pick"); }
@@ -264,16 +278,22 @@ if (typeof document !== "undefined") {
                                    $("card-note").hidden = picked !== "telegram-queue" || !card.hidden; };
   // The seat card is painted by the poll too, except while a recovery runs: its own click paints it then. seatBusy is checked again after the
   // read, so a poll that began before the click never paints over the working state.
-  let seatStep = null, seatBusy = false;
+  let seatStep = null, seatBusy = false, seatShown;
   const seatCard = $("steward-seat"), fetchNow = (...a) => fetch(...a);
+  // written only when it changes, so the poll never takes focus off the seat's button or result
+  const putSeat = (html) => { if (html !== seatShown) seatCard.innerHTML = seatShown = html; };
+  // to a card's next control or result line after a click, never away from something the owner has focused elsewhere since
+  const focusIn = (card, selector) => {
+    if (document.activeElement === document.body || card.contains(document.activeElement)) card.querySelector(selector)?.focus();
+  };
   const paintSeat = async () => {
     if (seatBusy) return;
     let html;
-    try { html = seatView(await read(fetchNow, SEAT_PATH), seatStep); } catch (e) { html = unavailable("Steward seat", e.message); }
-    if (!seatBusy) seatCard.innerHTML = html;
+    try { html = seatView(await read(fetchNow, SEAT_PATH), seatStep); } catch (e) { html = unavailable("Steward Seat", e.message); }
+    if (!seatBusy) putSeat(html);
   };
-  const refresh = () => Promise.all([paint("/api/health", [["agent-card", "Steward agent", agentView], ["steward-card", "Steward", stewardView],
-                                                           ["settings-card", "Switchboard flags", settingsView]]),
+  const refresh = () => Promise.all([paint("/api/health", [["agent-card", "Steward Agent", agentView], ["steward-card", "Steward Service", stewardView],
+                                                           ["settings-card", "Switchboard Flags", settingsView]]),
                                      paint("/api/projects", [["rooms-card", "Rooms", roomsView]], (data) => data?.projects),
                                      paintSeat(), paintQueue()]);
   refresh();
@@ -284,32 +304,37 @@ if (typeof document !== "undefined") {
     let step;
     try {
       const before = seatCheck(await read(fetchNow, SEAT_PATH));
-      seatCard.innerHTML = seatView(before, {working: true, text: "Asking the Steward room to bring the seat back…"});
+      putSeat(seatView(before, {working: true, text: "Asking the Steward room to bring the seat back…"}));
       const post = await startRecover(fetchNow);
-      seatCard.innerHTML = seatView(before, {working: true, text: `Accepted (${post.outcome}, ${post.how}). Waiting for the seat to come up…`});
+      putSeat(seatView(before, {working: true, text: `Accepted (${post.outcome}, ${post.how}). Waiting for the seat to come up…`}));
       const verdict = await watchSeat(fetchNow, before, post, {sleep: (ms) => new Promise((r) => setTimeout(r, ms)), now: () => Date.now()});
       step = {ok: verdict.state === "ok", text: verdict.text, seat: verdict.seat, generation: verdict.generation};
     } catch (err) { step = {ok: false, text: `Recover ${err.unresolved ? "UNRESOLVED" : err.partial ? "PARTIAL" : "REFUSED"}: ${err.message}`}; }
     seatStep = step; seatBusy = false;
     await paintSeat();
+    focusIn(seatCard, "[data-seat-result]");
   });
-  // The settings card is painted on load and after a save only, never by the poll, so a value the owner is typing is never repainted away.
+  // The settings card is painted on load and after a confirmed save only (from that save's verified echo), never by the poll, so a value
+  // the owner is typing is never repainted away.
   const settingsCard = $("steward-settings");
-  const paintSettings = (result) => paint("/api/steward/settings", [["steward-settings", "Steward settings", (data) => stewardSettingsView(data, result)]]);
   settingsCard.addEventListener("click", async (e) => {
     const save = e.target.closest("[data-settings-save]");
     if (!save) return;
     const values = Object.fromEntries([...settingsCard.querySelectorAll("[data-setting]")].map((input) => [input.dataset.setting, Number(input.value)]));
     save.disabled = true;
-    let result;
-    try { await saveSettings((...a) => fetch(...a), values); result = {ok: true, text: "Saved. " + NOT_IN_EFFECT}; }
-    catch (err) { result = {ok: false, text: `Save REFUSED: ${err.message}`}; }
-    await paintSettings(result);
+    try {
+      const saved = await saveSettings(fetchNow, values);
+      settingsCard.innerHTML = stewardSettingsView(saved, {ok: true, text: "Saved. " + NOT_IN_EFFECT});
+    } catch (err) {
+      showSaveFailure(settingsCard, `Save REFUSED: ${err.message}`);
+      save.disabled = false;
+    }
+    focusIn(settingsCard, "[data-settings-save]");
   });
-  paintSettings(null);
+  paint("/api/steward/settings", [["steward-settings", "Steward Settings", stewardSettingsView]]);
   // The restart card is painted by its own clicks only, never by the poll: the host going down must not repaint it away.
   const restartCard = $("steward-restart");
-  const paintRestart = (step) => { restartCard.innerHTML = restartView(step); };
+  const paintRestart = (step, focus) => { restartCard.innerHTML = restartView(step); if (focus) focusIn(restartCard, focus); };
   paintRestart({step: "idle"});
   // Framed by the cockpit (orch#217), this page tells its parent the submitted op, because the cockpit reloads itself on the new boot and drops
   // this frame; the reloaded cockpit reopens the card with ?op=&old= and `watch` below shows that op's verdict from the helper's receipt.
@@ -318,16 +343,16 @@ if (typeof document !== "undefined") {
     paintRestart({step: "working", text: "Restarting. The Steward is down for a minute; this page waits for the new boot."});
     const verdict = await watchRestart((...a) => fetch(...a), op, {sleep: (ms) => new Promise((r) => setTimeout(r, ms)), now: () => Date.now()});
     tell({steward: "restart-done", op_id: op.op_id});
-    paintRestart({step: "idle", ok: verdict.state === "ok", text: verdict.text});
+    paintRestart({step: "idle", ok: verdict.state === "ok", text: verdict.text}, "[data-restart-result]");
   };
   restartCard.addEventListener("click", async (e) => {
-    if (e.target.closest("[data-restart-ask]")) return paintRestart({step: "confirm"});
-    if (e.target.closest("[data-restart-cancel]")) return paintRestart({step: "idle"});
+    if (e.target.closest("[data-restart-ask]")) return paintRestart({step: "confirm"}, "[data-restart-cancel]");   // a repeated Enter cancels
+    if (e.target.closest("[data-restart-cancel]")) return paintRestart({step: "idle"}, "[data-restart-ask]");
     if (!e.target.closest("[data-restart-go]")) return;
     paintRestart({step: "working", text: "Starting the restart helper…"});
     let op;
     try { op = await startRestart((...a) => fetch(...a)); }
-    catch (err) { return paintRestart({step: "idle", ok: false, text: `Restart REFUSED: ${err.message}`}); }
+    catch (err) { return paintRestart({step: "idle", ok: false, text: `Restart REFUSED: ${err.message}`}, "[data-restart-result]"); }
     tell({steward: "restart-op", op: {op_id: op.op_id, old_boot_id: op.old_boot_id}});
     await watch(op);
   });

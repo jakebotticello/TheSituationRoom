@@ -28,7 +28,7 @@ import subprocess
 import threading
 import time
 
-from . import config, context, db, handoff_override, migrate, resolve, roomconfig, roster, seam_gate, slowreq, steward
+from . import config, context, db, handoff_override, migrate, overcap, resolve, reviews, roomconfig, roster, seam_gate, slowreq, steward
 from .codex import mask_userinfo
 from . import roles as role_table
 from .desk import APPROVAL
@@ -251,11 +251,14 @@ class Approvals:
         else:
             verdict = self.rules.evaluate(tool, tool_input, payload.get("cwd"), self.workspace_of(chair), chair=chair,
                                           context=context)
+            checked = [verdict]
             if action_context and action_context.get("checks"):
                 checked = [self.rules.evaluate(check["tool_name"], check["tool_input"], payload.get("cwd"),
                            self.workspace_of(chair), chair=chair, context=context) for check in action_context["checks"]]
                 verdict = next((v for v in checked if v["disposition"] == "deny"),
                                next((v for v in checked if v["disposition"] == "escalate"), checked[0]))
+            if verdict["disposition"] != "deny":
+                verdict = self._unreviewed_commit(arc, checked) or verdict
         ask, seam = None, None
         if (verdict["disposition"] == "escalate" and verdict["class"] == "test run"
                 and role_table.selector_address(verdict.get("to")) == "@" + role_table.with_behavior("validates")[0]):
@@ -309,6 +312,24 @@ class Approvals:
         return {"decision": decision, "reason": reason, "rung": rung, "class": verdict["class"],
                 "rule": verdict["rule"], "ask": ask}
 
+    def _unreviewed_commit(self, arc, verdicts):
+        """P54-35: the deny for a commit that would land bytes still due for review, else None. A projection or a file
+        that cannot be read refuses too."""
+        commits = [v["commit"] for v in verdicts if "commit" in v]
+        if not commits:
+            return None
+        try:
+            events = self.room.store.bucket(("event", reviews.EVENT))
+            due = [row for tree, paths in commits for row in reviews.unreviewed(events, arc, tree, paths)]
+        except Exception as e:                  # noqa: BLE001 — named in the refusal, never a silent allow
+            why = f"ROOM: cannot check this commit for reviews still due ({type(e).__name__}: {e})"
+        else:
+            if not due:
+                return None
+            why = "ROOM: this commit holds bytes still due for review; the reviewer posts review op=result first: " + "; ".join(
+                f"{row['path']} (review {row['review_id']}, {row['reviewer'] or 'no named reviewer'})" for row in due)
+        return {"class": "git commit", "disposition": "deny", "why": why, "rule": "review due"}
+
     # ---- the focused test run (oc g184 room:171705, REV room:170328 and 171690) --------------------------------------------
     def _seam_gate(self, chair, tool, tool_input, payload, verdict):
         """(candidate or None, verdict). An ENG chair's exact nonce run on a worktree bound to it is allowed here, only after
@@ -349,20 +370,40 @@ class Approvals:
             self._seam_close(chair, row)
 
     def _seam_close(self, chair, row, late=False):
-        """Read the row's receipt, close the row, log the result line. late: closed at the chair's next run, because this
-        run's PostToolUse never reached take (a red exit fires no PostToolUse, or a restart lost the pending key)."""
+        """Read the row's receipt, close the row, log the result line. late: closed after PostToolUse, at the chair's next run or by
+        seam_recover, because this run's PostToolUse never reached take (a red exit fires no PostToolUse, or a restart lost the
+        pending key) or fired before the receipt was written. P54-9: a backgrounded run fires PostToolUse when the harness moves
+        it, 70-82 s before seam_run writes the receipt (room:1488223), so a receipt still absent inside GRACE_S leaves the row
+        open and logs nothing; seam_recover reads it again."""
         receipt, why = seam_gate.check(row)
+        if why and not late and why.startswith(seam_gate.MISSING) and seam_gate.age_s(row) < seam_gate.GRACE_S:
+            return
         self.seams.close(row["nonce"], "reported" if not why else "no_receipt")
         counts = (f"ran {receipt.get('ran')}, failures {receipt.get('failures')}, errors {receipt.get('errors')}, "
                   f"skipped {receipt.get('skipped')}, ok {receipt.get('ok')}, {seam_gate.bytes_line(receipt)}"
                   if receipt and not why else f"NO VALID RECEIPT: {why}")
         db.record(self.room.log, self.room.store, frm="room", to=["room"], kind="system", arc=self.room._arc(chair),
-                  body=(f"seam run result{' (recovered at the next run)' if late else ''}: {chair} {row['tool_use_id']} on "
+                  body=(f"seam run result{' (recovered late)' if late and not why else ''}: {chair} {row['tool_use_id']} on "
                         f"{row['wt']} ({row['via']}) {row['nonce']}, {' '.join(row['modules'])}: {counts}")[:1900]
                        + (failed_ids_line(receipt) if receipt and not why else ""),
                   meta={"event": "seam_run_result", "chair": chair, "wt": row["wt"], "nonce": row["nonce"],
                         "modules": row["modules"], "via": row["via"], "tool_use_id": row["tool_use_id"], "valid": not why,
                         "late": late, "receipt": receipt if not why else None, "problem": why})
+
+    def seam_recover(self):
+        """P54-9 (orch#539): the poller's second look at the ledger's open and no_receipt rows. A valid receipt closes its row
+        `reported` and logs the result; an open row still without one past GRACE_S closes `no_receipt`, once. A no_receipt row
+        without a valid receipt is left alone, so nothing logs per tick. A ledger that cannot be read raises, named, and the poller
+        records it under "seams" (a missing file is no runs, as open_rows has it)."""
+        try:
+            rows = self.seams.open_rows()
+        except (OSError, ValueError) as e:
+            raise ValueError(f"the seam ledger cannot be read: {type(e).__name__}: {e}") from e
+        for row in rows:
+            if (problem := seam_gate.row_problem(row)):
+                raise ValueError(f"the seam ledger cannot be read: {problem}")
+            if not seam_gate.check(row)[1] or (row["state"] == "open" and seam_gate.age_s(row) >= seam_gate.GRACE_S):
+                self._seam_close(row["chair"], row, late=True)
 
     def rules_pass(self):
         """cc1#3: the poller's check that rules.toml still parses. A refused reload keeps the last good rules serving, so
@@ -666,30 +707,23 @@ class Approvals:
         shown = target if target.startswith("@") else f"@{target}"
         config_ask = verdict.get("class") == "config surface"
         # P37-6A R11d: a Codex patch is approved whole, so the ask shows every change (path, kind, move target, diff), not the one
-        # path the judge was handed; over the cap it is denied below, like any call OC could not read whole.
+        # path the judge was handed.
         call = call_text(tool, tool_input, changes)
         item =f"D1: allow {mask_userinfo(call)}? {verdict['why']}"      # display only: the hold key and hash are raw
         size = len(("- " + item).encode("utf-8"))
+        where = "the call is in the body"
         if size > BODY_CAP:
-            # oc#53 (oc room:14561) and occ Q3: OC approves only what it can read whole. An ask that would not fit is
-            # denied before it exists, never sent cut; a config change goes by reviewed commit, a command by a script that OC
-            # releases by a §2.14 note only after REV inspects it whole (P23-13: no split route).
-            route = ("too long to approve: put it in a script under _scratch and ask @OC for a §2.14 release citing this deny; "
-                     "OC releases it only by a note after REV inspects the whole script, and you do not run it until OC "
-                     "instructs you")
-            named = f" (approval {pending})" if pending else ""
-            if pending:       # P23-13: no ask exists, so OC is told here and can flag the call for the owner's one-call overrule
-                arc, sha = self.room._arc(chair), self.overrules.call_sha(pending)
-                db.record(self.room.log, self.room.store, frm="room", to=roomconfig.current().oversight_to(arc), kind="say",
-                          arc=arc, refs=[pending], meta={"event": "approval_over_cap", "chair": chair, "approval": pending},
-                          body=f"{chair}: a {tool} call ({size} bytes) was denied as over the {BODY_CAP}-byte ask cap, so no ask "
-                               f"exists. Approval {pending}, call hash {sha[:12]}. The complete call is recorded privately. To put an "
-                               f"eligible live deny on the owner's Desk Open list, flag it with note jake_needed=[{pending}].")
-            return rung, "deny", (f"ROOM: this is too long to show {shown} whole ({size} bytes, over the {BODY_CAP}-byte "
-                                  f"ask cap){named}; {route}"), None
+            # oc#53 (oc room:14561) and occ Q3: OC approves only what it can read whole. P54-17 (owner 1512856): an ask that would
+            # not fit names a file holding all of it; when that file cannot be written and read back, the call is denied.
+            try:
+                path = overcap.save(chair, tool, verdict["why"], size, tool_input, changes)
+            except OSError as e:
+                return rung, "deny", self._over_cap_deny(chair, tool, shown, size, pending, e), None
+            item = overcap.item(tool, mask_userinfo(call), size, path, verdict["why"])
+            where = "the whole call is in the file the body names"
         with self._lock:
             held = self._val_asks.get(hold_key) if hold_key else None
-        if held and (held["ask"] not in self.room.store.events or self._stranded(held, target, chair)
+        if held and (not self.room.store.known(held["ask"]) or self._stranded(held, target, chair)
                      or (held.get("ttl") and self.clock() - held["at"] > held["ttl"])):
             held = None
         if held:                # oc#176: an identical retry joins its own ask, so a grant that landed late is not lost
@@ -697,7 +731,7 @@ class Approvals:
         else:
             try:
                 out = self.room._ask(chair, {"to": target, "items": [item]}, ask_type=APPROVAL, config_grant=config_ask,
-                                     subject=f"approval ask: {chair} wants {tool} (the call is in the body, secrets redacted)")
+                                     subject=f"approval ask: {chair} wants {tool} ({where}, secrets redacted)")
             except ToolError as e:
                 return rung, "deny", f"ROOM: this needs {shown} and the ask could not be sent: {e}", None
             ask_id = out["id"]
@@ -735,6 +769,23 @@ class Approvals:
                                       f"It stays open; when it is answered you will be told, then retry."), ask_id
             self.sleep(self.poll_s)
 
+    def _over_cap_deny(self, chair, tool, shown, size, pending, error):
+        """The deny for an over-cap call that could not be saved (P54-17): no ask exists, never a cut one, so the call goes by a
+        script that OC releases by a §2.14 note only after REV inspects it whole (P23-13: no split route). -> the reason."""
+        route = ("too long to approve: put it in a script under _scratch and ask @OC for a §2.14 release citing this deny; "
+                 "OC releases it only by a note after REV inspects the whole script, and you do not run it until OC "
+                 "instructs you")
+        named = f" (approval {pending})" if pending else ""
+        if pending:       # P23-13: no ask exists, so OC is told here and can flag the call for the owner's one-call overrule
+            arc, sha = self.room._arc(chair), self.overrules.call_sha(pending)
+            db.record(self.room.log, self.room.store, frm="room", to=roomconfig.current().oversight_to(arc), kind="say",
+                      arc=arc, refs=[pending], meta={"event": "approval_over_cap", "chair": chair, "approval": pending},
+                      body=f"{chair}: a {tool} call ({size} bytes) was denied as over the {BODY_CAP}-byte ask cap, so no ask "
+                           f"exists. Approval {pending}, call hash {sha[:12]}. The complete call is recorded privately. To put an "
+                           f"eligible live deny on the owner's Desk Open list, flag it with note jake_needed=[{pending}].")
+        return (f"ROOM: this is too long to show {shown} whole ({size} bytes, over the {BODY_CAP}-byte ask cap){named}; "
+                f"saving it whole failed ({error}); {route}")
+
     def _stranded(self, held, target, asker):
         """True for a held ask that has an answer yet no decision (a `deferred`, a withdrawal): the room refuses a second
         answer, so an identical retry joining it would wait out the hold on nothing (Fable F1)."""
@@ -759,7 +810,7 @@ class Approvals:
         oc's deferral) still closes it. An administrative close (oc#55) is never a ruling here, whatever its word: the
         room refuses one on an approval ask, and this ignores one that got into the log anyway (cxc2 room:21881)."""
         # A role is answered by whoever holds it now, never by the asker: the say route's own rule (Fable F1 on oc#64).
-        ask = self.room.store.events.get(ask_id)
+        ask = self.room.store.get(ask_id)
         arc = (ask or {}).get("arc") or self.room._arc(asker)
         cfg = roomconfig.current()
         target = role_table.selector_address(target)

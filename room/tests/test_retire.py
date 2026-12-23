@@ -422,7 +422,7 @@ class Held(Fixture):
         self.seating.update("c1", prev={"generation": 62, "lease_open": True, "at": t0})
         self.now += 600                                                   # the lease closed ten minutes after the handoff
         self.close("c1", 62)
-        self.now += 3600
+        self.now += HOLD_S // 2
         self.occ._retire_or_stop("c1", self.panes["c1"], OccupantRef("c1", 62, "s", runtime("c1", 62), {}, role="prev"),
                                  "daemon restart", "away")
         self.assertEqual(self.held("c1"), [(62, t0 + HOLD_S)])
@@ -441,19 +441,19 @@ class Held(Fixture):
         self.close("c2", 4)
         self.assertEqual((self.panes["c2"].retired, self.held("c2"), self.kept("c2")), (["c2.g4"], [], 4))
 
-    def test_two_handoffs_inside_4_h_hold_both_and_each_stops_at_its_own_expiry(self):
+    def test_two_handoffs_inside_the_hold_hold_both_and_each_stops_at_its_own_expiry(self):
         t0 = self.now
         self.handoff("c1", 62)
-        self.now += 3600
+        self.now += HOLD_S // 2
         self.handoff("c1", 63)
-        self.assertEqual(self.held("c1"), [(62, t0 + HOLD_S), (63, t0 + 3600 + HOLD_S)])
+        self.assertEqual(self.held("c1"), [(62, t0 + HOLD_S), (63, t0 + HOLD_S // 2 + HOLD_S)])
         self.assertEqual(self.panes["c1"].stopped, [])
         self.now = t0 + HOLD_S
         self.occ.reap()
-        self.assertEqual((self.panes["c1"].stopped, self.held("c1")), (["c1.g62"], [(63, t0 + 3600 + HOLD_S)]))
+        self.assertEqual((self.panes["c1"].stopped, self.held("c1")), (["c1.g62"], [(63, t0 + HOLD_S // 2 + HOLD_S)]))
         ev = self.events("occupant_stopped")[-1]
         self.assertEqual((ev["generation"], ev["why"], ev["stop"]["proven"]), (62, "held expired", True))
-        self.now += 3600
+        self.now += HOLD_S // 2
         self.occ.reap()
         self.assertEqual((self.panes["c1"].stopped, self.held("c1")), (["c1.g62", "c1.g63"], []))
 

@@ -9,7 +9,7 @@ import {copyBlock} from "../contracts/model.ts";
 import type {BlockActions, SurfaceProps} from "../contracts/renderers.ts";
 import type {Block, VersionRecord} from "../contracts/types.ts";
 import {Adder} from "./Adder.tsx";
-import {clipboard, locate, target, writerFor, type Target, type Writer} from "./writer.ts";
+import {clipboard, holdsDrawing, locate, target, writerFor, type Target, type Writer} from "./writer.ts";
 import "./editor.css";
 
 interface Board {
@@ -28,6 +28,10 @@ function paste(board: Board, where: Target): void {
   const move = clip.cut && clip.boardId === board.boardId && locate(board.writer.document.blocks, clip.block.id);
   if (move && where.before === clip.block.id) return;
   board.run(async () => {
+    // A copy has no origin of its own: a drawing pasted out of an imported board into one drawn here would run unasked.
+    if (clip.imported && board.writer.saved.origin !== "imported" && holdsDrawing(clip.block)) {
+      throw new Error("a drawing from an imported or shared board can't be pasted into a board drawn here, where it would run");
+    }
     await board.writer.write([move ? {op: "move", id: clip.block.id, ...where}
       : {op: "insert", block: copyBlock(clip.block, () => crypto.randomUUID()), ...where}]);
     if (move) clipboard.delete(board.surface.actions);
@@ -37,7 +41,7 @@ function paste(board: Board, where: Target): void {
 function Controls({board, block, siblings, parent}: {board: Board; block: Block; siblings: Block[]; parent?: string}) {
   const index = siblings.findIndex((held) => held.id === block.id);
   const take = (cut: boolean) => {
-    clipboard.set(board.surface.actions, {boardId: board.boardId, block, cut});
+    clipboard.set(board.surface.actions, {boardId: board.boardId, imported: board.writer.saved.origin === "imported", block, cut});
     board.redraw();
   };
   const move = (before?: string) => board.run(() => board.writer.write([{op: "move", id: block.id, ...target(parent, before)}]));

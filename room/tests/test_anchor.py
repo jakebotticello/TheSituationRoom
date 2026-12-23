@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from room import anchor, arcid, batches, bridge, canon, config, db, mcp, roomconfig
+from room import anchor, arcid, batches, bridge, canon, config, db, manual, mcp, roomconfig
 from room.store import Store
 from room.tests import universal_fixture
 from room.tests.universal_fixture import set_up as setUpModule, tear_down as tearDownModule
@@ -63,6 +63,17 @@ class AnchorTests(unittest.TestCase):
         self.assertEqual(second["docs"][1]["sha256"], hashlib.sha256(self.paths[1].read_bytes()).hexdigest())
         self.assertFalse(any("full canon body" in e["body"] or "changed full body" in e["body"]
                              for e in self.store.all_events()))
+
+    def test_the_serve_carries_the_chairs_manual_list_whole_and_a_bad_manual_never_stops_the_canon_anchor(self):
+        """P57-3: the OC's list is read now from the installed entries, beside the canon docs and outside the card and the hashes."""
+        served = self.service.serve("oc", 2, "s2")
+        self.assertEqual(served["manual"]["name"], "manual tools list")
+        self.assertTrue(served["manual"]["text"].startswith(f"MANUAL for OC in room {config.PROJECT} on claude"), served["manual"]["text"][:60])
+        self.assertEqual([d["name"] for d in served["docs"]], ["OWNER-RULES.md", "The_Governor.md", "Coding_Harness_Canon.md"])
+        with mock.patch.object(manual, "source_dir", return_value=pathlib.Path(self.tmp.name) / "no-manual"):
+            again = self.service.serve("oc", 2, "s2")
+        self.assertTrue(again["manual"]["text"].startswith("manual unavailable: "))
+        self.assertEqual([d["text"] for d in again["docs"]], [p.read_bytes().decode("utf-8") for p in self.paths])
 
     def own_arc_of_another_project(self, paths, foundation):
         """A new room's daemon: ROOM_ID is not tsar, so ROOM_ARC is the project's own arc and the OC sits on it."""
@@ -195,8 +206,8 @@ class AnchorTests(unittest.TestCase):
     def read_line(self, i, path):
         return f"READ {i} {path.as_posix()} sha256={hashlib.sha256(path.read_bytes()).hexdigest()} bytes={path.stat().st_size}"
 
-    def own_room_manifest(self, identity, sop=None):
-        """R27: the real non-tsar boot shape: IMPORT rules, the chair's identity and sop, the Governor, the foundation, the context."""
+    def own_room_manifest(self, identity, sop=None, tools=None):
+        """R27, P57-2: the real non-tsar boot shape: IMPORT rules, the chair's identity, sop and tools, the Governor, the foundation, the context."""
         project_doc, context = self.fnd / "Kestrel_Project_Canon.md", self.manifests / "oc_g2_context.md"
         project_doc.write_bytes(b"kestrel canon\n")
         context.write_bytes(b"context\n")
@@ -205,8 +216,11 @@ class AnchorTests(unittest.TestCase):
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(path.name.encode() + b"\n")
         self.own_arc_of_another_project(self.paths[:2], str(self.fnd))
-        lines = [self.import_line(self.paths[0]), self.read_line(1, identity), self.read_line(2, sop),
-                 self.read_line(3, self.paths[1]), self.read_line(4, project_doc), self.read_line(5, context)]
+        reads = [identity, sop, *([tools] if tools else []), self.paths[1], project_doc, context]
+        if tools:
+            tools.parent.mkdir(exist_ok=True)
+            tools.write_bytes(tools.name.encode() + b"\n")
+        lines = [self.import_line(self.paths[0]), *(self.read_line(i, path) for i, path in enumerate(reads, 1))]
         (self.manifests / "oc_g2.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def test_the_chairs_own_identity_and_sop_reads_may_sit_between_the_import_and_the_governor(self):
@@ -214,6 +228,18 @@ class AnchorTests(unittest.TestCase):
         served = self.service.serve("oc", 2, "s2")
         self.assertEqual([d["name"] for d in served["docs"]], ["OWNER-RULES.md", "The_Governor.md", "Kestrel_Project_Canon.md"])
         self.assertEqual([d["mode"] for d in served["docs"]], ["full"] * 3)
+
+    def test_the_chairs_own_tools_read_may_sit_there_too_and_only_the_own_one(self):
+        """P57-2: runtime.chair_manifest lists <chair>_g<N>_tools.md after the sop card; the strict order check must not trip on it."""
+        self.own_room_manifest(self.manifests / "oc_g2_identity.md", tools=self.manifests / "oc_g2_tools.md")
+        served = self.service.serve("oc", 2, "s2")
+        self.assertEqual([d["name"] for d in served["docs"]], ["OWNER-RULES.md", "The_Governor.md", "Kestrel_Project_Canon.md"])
+        elsewhere = self.fnd.parent / "oc_g2_tools.md"
+        for label, tools in (("another generation", self.manifests / "oc_g1_tools.md"), ("another folder", elsewhere)):
+            self.own_room_manifest(self.manifests / "oc_g2_identity.md", tools=tools)
+            with self.assertRaises(anchor.AnchorError, msg=label) as caught:
+                self.service.serve("oc", 2, "s2")
+            self.assertIn("not first in boot order", str(caught.exception), label)
 
     def test_only_this_chairs_and_generations_files_under_the_manifests_are_exempt(self):
         other_gen, elsewhere = self.manifests / "oc_g1_identity.md", self.fnd.parent / "oc_g2_identity.md"

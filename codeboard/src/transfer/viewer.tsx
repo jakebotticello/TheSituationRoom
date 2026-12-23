@@ -57,7 +57,7 @@ export function SharedBoard({snapshot}: {snapshot: Snapshot}) {
   const [selection, select] = useState<Selection>();
   const theme = useRoomTheme();
   const {boardVersion, savedAt, missing} = snapshot;
-  // Whoever opens a share did not draw it: its drawings wait to be enabled, whatever the snapshot says.
+  // Whoever opens a share did not draw it: its drawings are not run, whatever the snapshot says.
   const document = useMemo<BoardDocument>(() => ({...snapshot.document, origin: "imported"}), [snapshot]);
   const record: VersionRecord = {
     boardId: document.id, version: boardVersion, previousVersion: boardVersion - 1, actor: {kind: "room", id: "snapshot"},

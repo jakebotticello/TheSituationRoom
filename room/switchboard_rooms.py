@@ -15,6 +15,9 @@
     POST /api/rooms/unregister  {id}                 -> {room, credential, steward_link, tasks, note, created}   (created: P46-20, a Create-made room's folder retire)
     POST /api/rooms/configure   {id, display_name, canon_foundation} -> {room, canon_effect}   (the registry half only)
     POST /api/rooms/start | restart  {id}            -> {room} | {restarting, op_id, room} for restart
+                                a Start of a room with a valid park marker is a Wake: -> {room, woke, boot_id, reset, note} (P55-9 S2)
+    POST /api/rooms/park        {id}                 -> {room, parked, stopped, proof, reset[, seats_ended, note]}: the room's own gate
+                                (Dormant, nothing busy or unreadable), then Stop's drain/stop/proof, then a marker and a retry-record reset
     GET  /api/rooms/restart?id=                      -> {receipt, live}
     GET  /api/rooms/bundled                          -> {state, create_id}   (P49-27: the TSaR room's seed trigger; seed_bundled makes the create at start)
     GET  /api/rooms/gh_account                      -> {login, credential}   (P46-5 b: the account the Create form shows; one read-only G2)
@@ -28,8 +31,9 @@ Room name and theme (arc identity) stay the room's own and are not touched here.
 """
 import functools
 import json
+import secrets
 
-from . import (bundled_room, create_discard, create_flow, create_steps, credential_watch, gh_remote, git_step, local_http, push_step, registry, resolve, room_stop, room_tasks, roomconfig,
+from . import (bundled_room, create_discard, create_flow, create_steps, credential_watch, gh_remote, git_step, local_http, parked, push_step, registry, resolve, room_stop, room_tasks, roomconfig,
                service, steward, steward_link, switchboard, switchboard_creds, switchboard_drain, trash)
 
 IDLE_TASK_STATES = frozenset({"Ready", "Disabled", "Missing"})      # room_tasks.ps1's task state when nothing can start the room; Queued, Running, Unknown and an absent state are not
@@ -490,14 +494,34 @@ def _arm(kind, *args):
         print(f"credentials after {kind}: watcher not armed ({type(exc).__name__})", flush=True)
 
 
-DONE = {"start": "started", "stop": "stopped", "restart": "restarted", "hide": "hidden", "configure": "configured", "unregister": "unregistered",
-        "move_home": "moved", "move_home_undo": "moved back"}
+DONE = {"start": "started", "stop": "stopped", "park": "parked", "restart": "restarted", "hide": "hidden", "configure": "configured", "unregister": "unregistered",
+        "move_home": "moved", "move_home_undo": "moved back", "mode": "given a new mode"}
 
 
 def refuse_steward_port(entry, action):
     """Never a lifecycle op on the Steward's own port, whatever id the row carries; this route runs inside the Steward host."""
     if entry["port"] == service.PORT:
         raise Refusal(409, f"room {entry['id']} is on the Steward's own port {service.PORT}; it cannot be {DONE[action]} from here")
+
+
+def _lifecycle_locked(action, entry, answered):
+    """The step of a start or stop that runs INSIDE the room's lifecycle lock (the caller holds room_tasks.exclusive): run_lifecycle, Park
+    and Wake share it, so none forks the Stop path. A stop drains a live daemon's seats first (P45-10: OC last; a seat that won't leaves the
+    listener up), stops the task, reaps seat processes and requires the six-check proof. -> (proof, reaped), both None for a start."""
+    proof = reaped = None
+    if action == "stop" and answered.get("up"):
+        try:
+            switchboard_drain.drain(entry["id"])
+        except switchboard_drain.DrainRefused as exc:
+            raise Refusal(409, str(exc)) from None
+    getattr(room_tasks, action)(entry["id"])
+    if action == "stop":
+        reaped = _reap_seats(entry)
+        proved, proof = _proved_stopped(entry)
+        if not proved:
+            raise Refusal(409, f"room {entry['id']} was told to stop but is not proved stopped ({proof}); check the room, Start re-enables it"
+                               + (f"; seat processes: {'; '.join(reaped)}" if reaped else ""))
+    return proof, reaped
 
 
 def run_lifecycle(server, action, room_id):
@@ -511,24 +535,15 @@ def run_lifecycle(server, action, room_id):
     before = answered.get("boot_id")
     credentials, probe = server.credentials, server.fleet_rows
     proof = None
+    if action == "start" and parked.read(entry)[0] is not None:
+        return wake_core(server, entry)                            # Start IS Wake: a parked room's letters and marker are settled in the same scope
     try:
         if action == "restart":
             launched = room_tasks.launch_restart(entry["id"])
             _arm("arm_restart", entry["id"], entry["port"], launched["op_id"], before, credentials, probe)
             return 202, {"restarting": True, "op_id": launched["op_id"], "room": entry}, before
         with room_tasks.exclusive(entry["id"]):
-            if action == "stop" and answered.get("up"):          # P45-10: a live daemon's seats stop first, OC last; a seat that won't leaves the listener up
-                try:
-                    switchboard_drain.drain(entry["id"])
-                except switchboard_drain.DrainRefused as exc:
-                    raise Refusal(409, str(exc)) from None
-            getattr(room_tasks, action)(entry["id"])
-            if action == "stop":
-                reaped = _reap_seats(entry)
-                proved, proof = _proved_stopped(entry)
-                if not proved:
-                    raise Refusal(409, f"room {entry['id']} was told to stop but is not proved stopped ({proof}); check the room, Start re-enables it"
-                                       + (f"; seat processes: {'; '.join(reaped)}" if reaped else ""))
+            proof, reaped = _lifecycle_locked(action, entry, answered)
     except (ValueError, RuntimeError) as exc:
         raise Refusal(409, str(exc)) from None
     except OSError as exc:
@@ -540,6 +555,131 @@ def run_lifecycle(server, action, room_id):
     return 200, {"room": entry}, before
 
 
+def _reset_view(reset):
+    return {"removed": len(reset["removed"]), "failed": [{"file": name, "why": why} for name, why in reset["failed"]]}
+
+
+def _state_export(room_id):
+    """The target room's own `state` export (the read the drain makes): its data, or a named refusal. Nothing has changed when this raises."""
+    try:
+        status, answer, _ = steward_link.call(room_id, "state")
+    except steward_link.StewardLinkError as exc:
+        raise Refusal(409, f"Not parked: room {room_id}'s state could not be read ({exc.kind}: {exc}); nothing was changed") from None
+    data = answer.get("data") if isinstance(answer, dict) else None
+    if status != 200 or not isinstance(data, dict):
+        raise Refusal(409, f"Not parked: room {room_id}'s state export answered {status} without data; nothing was changed")
+    return data
+
+
+def park_core(server, room_id, by="jake"):
+    """P55-9 S2: park a running Dormant room: stop it through the SAME guarded path as Stop, then mark it parked and reset its letters' retry
+    records, so the switchboard holds its letters instead of failing them. The room's lifecycle lock and its letter lock are taken FIRST, in
+    that order, before the gate or any stop: a busy letter lock (switchboard_letters.DestBusy) refuses and changes nothing. Under both:
+    the room's park gate (parked.gate_refusal on its `state` export: Dormant, and nothing busy or unreadable), the drain, stop, reap and
+    six-check proof (_lifecycle_locked), the marker (written and READ BACK), the reset (this thread holds the letter lock). A drain refusal
+    leaves the daemon up with no marker; a stop that is not proved leaves no marker; a marker whose write or readback fails leaves the room STOPPED
+    and says NOT parked only when no marker file is on disk (else the marker is UNCONFIRMED: the file may be valid and delivery honours it); a reset that leaves files leaves the room parked, and names them. The gate is a snapshot, not a barrier.
+    -> (status, body, boot_id the room answered with before). Refusals raise Refusal."""
+    from . import switchboard_letters as letters       # letters imports this module's Refusal, so the import cannot sit at the top
+    entry = _entry(room_id)
+    refuse_steward_port(entry, "park")
+    receipt, begun = secrets.token_hex(16), False
+    try:
+        with room_tasks.exclusive(room_id), letters.dest_lock(room_id):
+            answered = _on_its_port(entry)
+            if answered.get("up") is not True:
+                raise Refusal(409, f"Not parked: room {room_id} is not running; Park stops a running Dormant room. Nothing was changed")
+            data = _state_export(room_id)
+            if (why := parked.gate_refusal(data)) is not None:
+                raise Refusal(409, f"{why}. Nothing was changed")
+            try:
+                seated = parked.seated_rows(data)
+                parked.validate({"v": 1, "room": room_id, "parked_at": 1, "by": by, "receipt": receipt, "proof": "-", "mode": "dormant",
+                                 "seated": seated}, room_id)                # the whole marker is known good BEFORE anything stops
+            except ValueError as exc:
+                raise Refusal(409, f"Not parked: the marker could not be built from the room's seats ({exc}). Nothing was changed") from None
+            begun = True
+            proof, reaped = _lifecycle_locked("stop", entry, answered)
+            try:
+                marker = parked.write(entry, by=by, receipt=receipt, proof=proof, mode="dormant", seated=seated)
+            except (ValueError, OSError) as exc:
+                target = parked.path(entry)                 # write may have replaced the file before its readback failed: say only what is observed
+                if target is None or not target.exists():
+                    raise Refusal(409, f"room {room_id} is STOPPED ({proof}) but NOT parked: no park marker is on disk ({exc}); its letters are "
+                                       "not held. Start it and Park again") from None
+                raise Refusal(409, f"room {room_id} is STOPPED ({proof}) and its park marker is UNCONFIRMED ({exc}): a {parked.NAME} is on disk and "
+                                   "delivery holds letters while it reads as valid. Retry records were not reset. Check the file: if it "
+                                   "reads as valid, Start (Wake) settles it; otherwise delete it, then Start it and Park again") from None
+            reset = letters.reset_tries_locked(room_id)
+    except (ValueError, RuntimeError) as exc:           # DestBusy and a lifecycle operation in flight are RuntimeErrors: both before any change
+        raise Refusal(409, f"room {room_id}: {exc}; the stop had begun, so check the room (Start re-enables it)" if begun
+                      else f"Not parked: {exc}. Nothing was changed") from None
+    except OSError as exc:
+        raise Refusal(500, f"room {room_id}: {exc}; the stop had begun, so check the room (Start re-enables it); a park marker may be on "
+                           "disk" if begun else str(exc)) from None
+    body = {"room": entry, "parked": marker, "stopped": True, "proof": proof, "reset": _reset_view(reset),
+            **({"seats_ended": reaped} if reaped else {})}
+    if reset["failed"]:
+        body["note"] = (f"parked, but {len(reset['failed'])} retry record(s) were not removed ({', '.join(n for n, _ in reset['failed'])}); "
+                        "Wake clears them before it clears the marker")
+    return 200, body, answered.get("boot_id")
+
+
+def _letters_after(row):
+    """What happens to a marked room's letters given its probe row: delivery's three cases (switchboard_delivery.deliver_one), where a clean
+    down probe, or one with no answer that carries `parked`, holds them."""
+    if row.get("up") is True:
+        return "it answers, so readers ignore the marker and its letters are delivered meanwhile"
+    if row.get("error") is None or row.get("parked"):
+        return "it is not answering, so its letters stay held"
+    return f"its probe failed ({row['error']}), so its letters are counted as failures until it answers"
+
+
+def wake_core(server, entry):
+    """P55-9 S2: Start of a room whose marker is valid. ONE lifecycle scope with the room's letter lock held the whole way, so no delivery can
+    reuse an old retry record before it is reset: start the room (the same step as Start), require it to answer with a boot id, reset the
+    retry records (this thread holds the lock), and only after a COMPLETE reset clear the marker. A room already up (a stale marker) skips
+    the start and settles the letters and the marker the same way. Partial states are named from what was observed: no such answer = marker
+    kept (letters held while the port refuses or gives no answer; any other probe error counts them as failures; an answering room's marker is
+    ignored); reset incomplete = room up, marker kept, names the files (Wake again); marker will not clear = room up, letters free, marker
+    stale and ignored; a start that raises = marker kept. Success after a start says only that the room answers, and where to start seats
+    from (the room's page, or ask Stew). -> (status, body, boot_id before)."""
+    from . import switchboard_letters as letters       # see park_core
+    room_id, credentials, probe = entry["id"], server.credentials, server.fleet_rows
+    try:
+        with room_tasks.exclusive(room_id), letters.dest_lock(room_id):
+            answered = _on_its_port(entry)
+            before = answered.get("boot_id")
+            if answered.get("up") is not True:
+                _lifecycle_locked("start", entry, answered)
+                _arm("arm_start", room_id, entry["port"], credentials, probe)
+                after = _on_its_port(entry)
+                if after.get("up") is not True or not after.get("boot_id") or after.get("boot_id") == before:
+                    raise Refusal(409, f"room {room_id} was started but does not answer as a new boot (up={after.get('up')!r}, "
+                                       f"boot={after.get('boot_id')!r}); the marker is kept and {_letters_after(after)}. Wake again or check "
+                                       "the room")
+                fresh = True
+            else:
+                after, fresh = answered, False
+            reset = letters.reset_tries_locked(room_id)
+            if reset["failed"]:
+                raise Refusal(409, f"room {room_id} is UP, but {len(reset['failed'])} letter retry record(s) were not removed "
+                                   f"({', '.join(n for n, _ in reset['failed'])}); it stays marked parked (an up room's letters are delivered "
+                                   "meanwhile). Wake again")
+            try:
+                parked.clear(entry)
+            except OSError as exc:
+                raise Refusal(500, f"room {room_id} is UP and its letters are free, but its park marker will not clear ({exc}); readers ignore "
+                                   "it while the room is up. Wake again") from None
+    except (ValueError, RuntimeError) as exc:           # the marker is cleared last, so anything raised here leaves it
+        raise Refusal(409, f"{exc}; its park marker was not cleared (Wake again)") from None
+    except OSError as exc:
+        raise Refusal(500, f"{exc}; its park marker was not cleared (Wake again)") from None
+    note = (f"{room_id} answers after Start; start seats from its page or ask Stew" if fresh
+            else f"{room_id} was already up (its marker was stale); its seats were not read or changed")
+    return 200, {"room": entry, "woke": True, "boot_id": after.get("boot_id"), "reset": _reset_view(reset), "note": note}, before
+
+
 def _reap_seats(entry):
     """P46-21: after a stop, end the room's surviving seat processes (room_stop.reap_seats). -> a line per process looked at, or one line saying
     why none ran (the stopped proof, read fresh after it, still decides). A seat read that fails is a named 409 whatever that proof says:
@@ -547,8 +687,8 @@ def _reap_seats(entry):
     try:
         done, skipped = room_stop.reap_seats(entry, room_tasks.proof_many([entry]))
     except (room_tasks.RoomTaskError, ValueError, OSError) as exc:
-        raise Refusal(409, f"room {entry['id']} was told to stop but its seat processes could not be read ({exc}); none was ended; "
-                           "check the room, Start re-enables it") from None
+        raise Refusal(409, f"room {entry['id']} was told to stop: daemon stop step completed; task Disabled; seat census unreadable ({exc}); "
+                           "this reap ended no seats; stopped state not proved; check the room, Start re-enables it") from None
     return done or ([f"seat processes were not ended: {skipped}"] if skipped else [])
 
 
@@ -590,7 +730,10 @@ def move_home_core(server, room_id, back_to=None):
         raise Refusal(409, str(exc)) from None
     try:
         with room_tasks.exclusive(room_id):
-            before = _on_its_port(entry).get("boot_id")
+            answered = _on_its_port(entry)
+            before = answered.get("boot_id")
+            if (text := parked.refusal(entry, answered.get("up"), "move its home")) is not None:
+                raise Refusal(409, f"{text}. Nothing was moved")              # before the stop: a parked room is not woken by a move
             try:
                 room_tasks.stop(room_id)
             except (RuntimeError, OSError, ValueError) as exc:      # ValueError: room_tasks reads the registry (RegistryError)
@@ -636,6 +779,13 @@ def move_home_core(server, room_id, back_to=None):
     except OSError as exc:
         raise Refusal(500, str(exc)) from None
     return {"room": row, "from": old, "to": new, "tasks": tasks, "started": started, "proof": evidence, "boot_id_before": before}
+
+
+@machine_route
+def park(request):
+    body = _body(request, "/api/rooms/park", {"id"})
+    status, answer, _ = park_core(request.server, body["id"])
+    return _answer(status, answer)
 
 
 def _lifecycle(action):
@@ -724,10 +874,10 @@ def projects(request):
         entries = registry.load()
     except registry.RegistryError as exc:
         raise Refusal(500, f"registry: {exc}") from None
-    probes = {row["id"]: row for row in switchboard.rooms()}
+    probes = {row["id"]: row for row in switchboard.rooms(skip_unlistened=True)}
     return _answer(200, {"projects": [
         {**{field: entry.get(field) for field in PROJECT_FIELDS},
-         **{field: probes.get(entry["id"], {}).get(field) for field in ("up", "boot_id", "code_ref", "error", "boot_failure")}}   # a row added mid-read has no probe
+         **{field: probes.get(entry["id"], {}).get(field) for field in ("up", "boot_id", "code_ref", "error", "boot_failure", "parked")}}   # a row added mid-read has no probe
         for entry in entries.values()]})
 
 
@@ -825,6 +975,7 @@ def add_routes(register):
     for name, handler in (("create", create), ("hide", hide), ("unregister", unregister), ("configure", configure),
                           ("start", _lifecycle("start")), ("stop", _lifecycle("stop")), ("restart", _lifecycle("restart"))):
         register("POST", f"/api/rooms/{name}", handler, auth="machine")
+    register("POST", "/api/rooms/park", park, auth="machine")
     register("GET", "/api/rooms/restart", restart_receipt, auth="machine")
     register("GET", "/api/rooms/gh_account", gh_account, auth="machine")
     register("GET", "/api/rooms/accounts", accounts, auth="machine")

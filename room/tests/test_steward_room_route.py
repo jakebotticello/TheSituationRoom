@@ -169,6 +169,90 @@ class Route(unittest.TestCase):
         self.hide.side_effect = route.Refusal(404, "unknown room alpha")
         self.assertEqual(self.post({"op": "hide", **base, "hidden": True}), (404, {"error": "unknown room alpha"}))
 
+    # P23-267: op mode asks the room to set its OWN mode over its link; this process writes nothing in that room's home.
+    STORED = {"mode": "dormant", "since": 1, "by": "steward", "source": "state"}
+
+    def mode_body(self, **over):
+        return {"op": "mode", "room": "alpha", "receipt_id": RID, "reason": "idle it", "mode": "dormant", **over}
+
+    def set_mode(self, status=200, answer=None, **kw):
+        answer = {"receipt": {"id": RID}, "mode": self.STORED} if answer is None else answer
+        return mock.patch.object(route.steward_link, "set_mode", return_value=(status, answer, RID), **kw)
+
+    def test_mode_asks_the_room_to_set_its_own_and_echoes_the_request_with_no_boot_or_op_id(self):
+        with self.set_mode() as setter:
+            code, out = self.post(self.mode_body())
+        self.assertEqual((code, out["op"], out["room"], out["receipt_id"], out["reason"], out["boot_id_before"], out["op_id"]),
+                         (200, "mode", "alpha", RID, "idle it", None, None))
+        self.assertEqual((out["result"]["room"]["id"], out["result"]["mode"]), ("alpha", self.STORED))
+        setter.assert_called_once_with("alpha", "dormant", RID)
+        self.lifecycle.assert_not_called()
+
+    def test_mode_takes_exact_keys_refuses_an_unknown_mode_by_name_the_steward_its_port_and_a_non_builtin_caller_and_calls_nothing(self):
+        cases = [{k: v for k, v in self.mode_body().items() if k != "mode"}, self.mode_body(hidden=True), self.mode_body(force=True),
+                 {k: v for k, v in self.mode_body().items() if k != "reason"}, {k: v for k, v in self.mode_body().items() if k != "receipt_id"},
+                 self.mode_body(mode="sleepy"), self.mode_body(mode=None), self.mode_body(mode=["live"]), self.mode_body(mode="DORMANT")]
+        with self.set_mode() as setter:
+            for body in cases:
+                code, out = self.post(body)
+                self.assertEqual(code, 400, body)
+            self.assertIn("one of ['live', 'away', 'dormant']", self.post(self.mode_body(mode="sleepy"))[1]["error"])
+            self.assertEqual(self.post(self.mode_body(room="steward"))[0], 409)
+            self.assertEqual(self.post(self.mode_body(), room="alpha")[0], 403)
+            self.rows["gamma"] = {"id": "gamma", "arc": "GAMMA", "port": 8781}
+            code, out = self.post(self.mode_body(room="gamma"))
+            self.assertEqual(code, 409)
+            self.assertIn("Steward's own port 8781", out["error"])
+        setter.assert_not_called()
+
+    def test_a_room_that_answers_a_4xx_is_a_409_nothing_changed_and_an_old_daemon_is_named(self):
+        for status, answer, said in ((404, {"error": "refused", "detail": "no such route"}, "older daemon"), (400, {"detail": "bad"}, "bad"),
+                                     (403, {"error": "refused", "detail": "a steward link credential is required"}, "credential"), (409, [], "no detail")):
+            with self.subTest(status=status), self.set_mode(status, answer):
+                code, out = self.post(self.mode_body())
+            self.assertEqual(code, 409)
+            self.assertIn(said, out["error"])
+            self.assertIn("nothing was changed", out["error"])
+
+    def test_a_room_5xx_may_follow_the_write_so_it_is_a_502_may_have_changed_never_nothing_changed(self):
+        """revw3 HOLD 1421883: Mode.set writes mode.json before it records the event, so a post-write failure reaches the Steward as a 500."""
+        post_write = {"error": "refused", "detail": "the mode change failed (OSError); the room's mode may or may not have changed, read it"}
+        for status, answer in ((500, post_write), (500, []), (503, {"error": "mode not running"}), (502, {}), (504, {"detail": "slow"})):
+            with self.subTest(status=status), self.set_mode(status, answer):
+                code, out = self.post(self.mode_body())
+            self.assertEqual(code, 502)
+            self.assertIn(f"answered {status}", out["error"])
+            self.assertIn("may have changed", out["error"])
+            self.assertIn("room_state", out["error"])
+            self.assertNotIn("nothing was changed", out["error"])
+
+    def test_a_200_that_does_not_echo_the_receipt_the_mode_and_a_stored_read_is_a_502_unknown(self):
+        bad = [{"receipt": {"id": OP}, "mode": self.STORED}, {"receipt": {"id": RID}, "mode": {**self.STORED, "mode": "away"}},
+               {"receipt": {"id": RID}, "mode": {**self.STORED, "source": "default"}}, {"receipt": {"id": RID}, "mode": {**self.STORED, "source": "error"}},
+               {"receipt": {"id": RID}, "mode": "dormant"}, {"receipt": {"id": RID}}, {"mode": self.STORED}, {"receipt": RID, "mode": self.STORED}, {}]
+        for answer in bad:
+            with self.subTest(answer=answer), self.set_mode(200, answer):
+                code, out = self.post(self.mode_body())
+            self.assertEqual(code, 502)
+            self.assertIn("without the expected echo", out["error"])
+            self.assertIn("room_state", out["error"])
+        with self.set_mode(200, []):      # not even an object
+            self.assertEqual(self.post(self.mode_body())[0], 502)
+
+    def test_a_link_failure_before_anything_left_is_a_409_and_one_that_had_begun_to_leave_is_a_502_may_have_changed(self):
+        refused = route.steward_link.StewardLinkError("unreachable", "room alpha is not running")
+        sent = route.steward_link.StewardLinkError("timeout", "room alpha gave no answer within 15 s (mode response)", maybe_sent=True)
+        with self.set_mode(side_effect=refused):
+            code, out = self.post(self.mode_body())
+        self.assertEqual(code, 409)
+        self.assertIn("not running", out["error"])
+        self.assertIn("nothing was changed", out["error"])
+        with self.set_mode(side_effect=sent):
+            code, out = self.post(self.mode_body())
+        self.assertEqual(code, 502)
+        self.assertIn("may have changed", out["error"])
+        self.assertNotIn("nothing was changed", out["error"])
+
     def test_create_runs_the_shared_core_on_only_the_registry_fields_and_the_answer_names_the_room_it_made(self):
         body = {"op": "create", "receipt_id": RID, "reason": "new", "display_name": "New", "project_dir": "C:/work/new", "arc": "newroom", "scaffold": True}
         code, out = self.post(body)

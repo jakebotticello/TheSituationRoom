@@ -21,7 +21,7 @@ from ctypes import wintypes
 
 from . import machine_config
 
-ESTABLISHED, TCP_TABLE_OWNER_PID_ALL, AF_INET = 5, 5, 2
+LISTEN, ESTABLISHED, TCP_TABLE_OWNER_PID_ALL, AF_INET = 2, 5, 5, 2
 PROCESS_QUERY_LIMITED_INFORMATION, TH32CS_SNAPPROCESS = 0x1000, 2
 WEBVIEW_IMAGE = "msedgewebview2.exe"
 MAX_HOPS = 8
@@ -63,6 +63,17 @@ def _tcp_rows():
         if socket.inet_ntoa(struct.pack("<I", local)) == "127.0.0.1":
             rows.append((state, socket.ntohs(lport & 0xFFFF), socket.ntohs(rport & 0xFFFF), pid))
     return rows
+
+
+def listening_ports():
+    """-> the set of 127.0.0.1 ports with a listener now, or None when the OS table cannot say (a failed or empty read). A caller that
+    gets None probes every port, as it did before: a refused connect to a dead port costs about 2 s on Windows, so the room lists
+    skip the probe for a port nobody listens on and give a live-but-busy room its whole probe budget."""
+    try:
+        ports = {lport for state, lport, _, _ in _tcp_rows() if state == LISTEN}
+    except (OSError, AttributeError, struct.error):
+        return None
+    return ports or None
 
 
 def owner_pid(client_port, server_port):

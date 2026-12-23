@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from . import flags as flag_file
 from . import machine_config, registry
+from . import tzcheck
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 # The room's id and its project workspace (where chairs work, canon and phases.json live). REPO stays the daemon's code
@@ -286,7 +287,9 @@ RELAY_FOLDERS = ("inbox", "read", "to-cc", "to-cw")
 # name ET is kept for the bound zone object, which every clock reader uses; it is no longer New York. preflight.require() has already refused a
 # zone this Python cannot find, so a launch never reaches a bare ZoneInfoNotFoundError here.
 TIME_ZONE = _MACHINE.get(machine_config.ZONE_KEY, machine_config.DEFAULT_ZONE)
-ET = timezone.utc if TIME_ZONE == machine_config.DEFAULT_ZONE else ZoneInfo(TIME_ZONE)
+# P56-10: the New York zone resolves through tzcheck, whose vendored tzdata is the fallback on a machine with no time-zone database.
+ET = (timezone.utc if TIME_ZONE == machine_config.DEFAULT_ZONE else tzcheck.eastern() if TIME_ZONE == tzcheck.ZONE
+      else ZoneInfo(TIME_ZONE))
 LEGACY_ET_ZONE = "America/New_York"      # its stamps keep the label every reader and chair command already knows, "ET" (never EST/EDT)
 
 

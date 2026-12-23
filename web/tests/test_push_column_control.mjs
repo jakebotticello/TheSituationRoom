@@ -3,7 +3,7 @@
 // sample with no clock and no button, and a sampled room with no control as "control not sampled". Only the control body is written by the one-second clock,
 // which runs while some room has a live sample and the column is on screen; it stops on another view, a hidden document, a held pointer and a selection.
 // A sample older than 180 s in total reads last observed. Run through the runner against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1 --directory <worktree>
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/run_page.mjs test_push_column_control.mjs "http://127.0.0.1:8799/web/index.html?fixtures=1"
 import {CDP_PORT} from "./cdp_port.mjs";
 import {isFixturesUrl} from "./fixtures_url.mjs";
@@ -113,7 +113,10 @@ try {
   await send("Fetch.enable", {patterns: [{urlPattern: "http://127.0.0.1:8787/*"}]});
   await ev("document.querySelector('.pb-open-room').click(); true");
   await sleep(1200);
-  check("the button asks for that room's cockpit and nothing else", blocked.length === 1 && blocked[0] === "http://127.0.0.1:8787/", blocked);
+  // The switch stamp (P54-50, switchstamp.js withId) puts one ?_sw= on the target; drop only that param, then the whole href must be the bare root.
+  const opened = blocked.length === 1 ? new URL(blocked[0]) : null;
+  opened?.searchParams.delete("_sw");
+  check("the button asks for that room's cockpit and nothing else", opened?.href === "http://127.0.0.1:8787/", blocked);
 } finally {
   await fetch(`http://127.0.0.1:${port}/json/close/${t.id}`).catch(() => {}); ws.close();
 }

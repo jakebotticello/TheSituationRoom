@@ -48,12 +48,14 @@ checks.push({name: "1920: all seven cards are drawn (Usage only when a reading e
 const row1 = w1920.cards.slice(0, 4).filter((c) => c.shown), row2 = w1920.cards.slice(4);
 checks.push({name: "1920: Project, Phase, Build Board and Usage share row one", ok: new Set(row1.map((c) => c.top)).size === 1 && row1.length >= 3, got: row1});
 checks.push({name: "1920: Agents, Decision Desk and Agent Hours sit in row two, below row one", ok: row2.every((c) => c.top > Math.max(...row1.map((x) => x.bottom)) - 1), got: row2});
-checks.push({name: "1920: two rows of at least 82px each (12 tracks), so the ribbon is under 210px", ok: w1920.ribbon.height < 210 && w1920.cards.filter((c) => c.shown).every((c) => c.bottom - c.top >= 82), got: w1920.ribbon.height});
-// P39-5 (revw DESIGN YES 865470): 12 equal tracks, Project 3 / Phase 2 / Build 3 / Usage 4 over Agents 5 / Decision Desk 3 / Hours 4. Usage is hidden here (no reading), so its 4 tracks are
-// Build's neighbours' no-usage 4/3/5 split: only the second row's 5/3/4 is exact in the fixtures.
-const track = (w1920.ribbon.width - 11 * 6) / 12 + 6;      // one track plus its 6px gap; a card n tracks wide is n * track - 6
+checks.push({name: "1920: two rows of at least 82px each (24 tracks), so the ribbon is under 210px", ok: w1920.ribbon.height < 210 && w1920.cards.filter((c) => c.shown).every((c) => c.bottom - c.top >= 82), got: w1920.ribbon.height});
+// P39-5 (revw DESIGN YES 865470), doubled by P53-2 (owner room:1457413, revw3 PLAN YES 1458151) so Project and Phase can be equal: 24 equal tracks, Project 5 / Phase 5 / Build 6 / Usage 8
+// over Decision Desk 6 / Agents 10 / Hours 8 (no Usage: Project 7 / Phase 7 / Build 10). Usage is hidden here (no reading): only the second row's 10/6/8 and the equal first two cards are exact in the fixtures.
+const track = (w1920.ribbon.width - 23 * 6) / 24 + 6;      // one track plus its 6px gap; a card n tracks wide is n * track - 6
 const spans = w1920.cards.slice(4).map((c) => Math.round((c.width + 6) / track));
-checks.push({name: "1920: row two is Agents 5 / Decision Desk 3 / Agent Hours 4 tracks", ok: spans.join() === "5,3,4", got: spans});
+checks.push({name: "1920: row two is Agents 10 / Decision Desk 6 / Agent Hours 8 tracks", ok: spans.join() === "10,6,8", got: spans});
+const equalPP = (cards) => Math.abs(cards[0].width - cards[1].width) <= 1;
+checks.push({name: "1920: Project and Phase are the same width (7 + 7 tracks with no Usage)", ok: equalPP(w1920.cards), got: w1920.cards.slice(0, 2).map((c) => c.width)});
 checks.push({name: "1920: no page-level horizontal overflow", ok: w1920.overflowX <= 0, got: w1920.overflowX});
 checks.push({name: "1920: every Agents chip shows its full name (never the short code), at 11px or more", ok: w1920.nodes.length > 0 && w1920.nodes.every((n) => n.label === n.full && n.fullShown && !n.shortShown && n.fontPx >= 11), got: w1920.nodes});
 checks.push({name: "1920: every chip carries its runtime tag exactly once, as [CC]/[CX], never as (CC)", ok: w1920.nodes.length > 0 && w1920.nodes.every((n) => !/\)\s*$/.test(n.full) && (n.full.match(/\[(CC|CX)\]/g) || []).length === 1), got: w1920.nodes});
@@ -68,6 +70,7 @@ console.log("wrote shot_masthead_1920.png and shot_masthead_1920_page.png");
 // whether any card or the dials clip or overflow, and the chip for the pre-tagged name.
 const FOUR = `(async () => {
   const {room} = await import('/web/room.js');
+  for (let i = 0; i < 100 && !room.state; i++) await new Promise((r) => setTimeout(r, 100));      // 3.5 s was not always enough to boot
   const old = room.state, readAt = new Date(Date.now() - 60000).toISOString(), resetAt = new Date(Date.now() + 86400000).toISOString();
   const win = (id, label, pct) => ({id, label, minutes: 1440, used_pct: pct, resets_at: resetAt});
   const roster = (old.roster || []).map((r, i) => i === 0 ? {...r, display_name: "ENGI9 [CC]"} : r);
@@ -85,13 +88,16 @@ const FOUR = `(async () => {
     tagged: [...document.querySelectorAll('.agent-node')].map((n) => n.querySelector('.a-full').textContent).find((t) => /ENGI9/.test(t)), usageInside: u.r <= Math.round(rr.right)};
   return out;      // the injected state stays for the screenshot; the next step reloads the page
 })()`;
-for (const [w, h] of [[1920, 1080], [1100, 900]]) {
+for (const [w, h] of [[1920, 1080], [1366, 768], [1100, 900]]) {
   await send("Emulation.setDeviceMetricsOverride", {width: w, height: h, deviceScaleFactor: 1, mobile: false});
   await send("Page.navigate", {url: base}); await sleep(3500);
   const f = await js(FOUR);
   console.log(`${w} four dials`, JSON.stringify({dials: f.dials, usage: f.cards[3], ribbonRight: f.ribbonRight, ribbonScroll: f.ribbonScroll, gaugesClip: f.gaugesClip, overlap: f.overlap, cardClips: f.cards.map((c) => [c.s, c.clipX, c.clipY])}));
   checks.push({name: `${w}: four Usage dials draw, inside the ribbon, with no card overlap or horizontal clipping`, ok: f.dials === 4 && f.usageInside && !f.overlap && f.ribbonScroll <= 0 && f.gaugesClip <= 0 && f.cards.every((c) => c.clipX <= 1), got: f});
   checks.push({name: `${w}: a name that already carries [CC] shows it once`, ok: f.tagged === "ENGI9 [CC]", got: f.tagged});
+  checks.push({name: `${w}: with Usage drawn, Project and Phase are still the same width`, ok: Math.abs((f.cards[0].r - f.cards[0].l) - (f.cards[1].r - f.cards[1].l)) <= 1, got: f.cards.slice(0, 2).map((c) => c.r - c.l)});
+  const ownRow = w === 1100, project = f.cards[0], usage = f.cards[3];      // below 1366px the four dials take a row of their own
+  checks.push({name: `${w}: Usage sits ${ownRow ? "on its own row under Project" : "on Project's row"}`, ok: ownRow ? usage.t >= project.b : usage.t === project.t, got: [project, usage]});
   if (w === 1920) { const shot = await send("Page.captureScreenshot", {format: "png"}); writeFileSync(path.join(OUT, "shot_masthead_1920_four.png"), Buffer.from(shot.data, "base64")); }
 }
 
@@ -99,7 +105,28 @@ const w2240 = await at(2240, 1200), w2241 = await at(2241, 1200), w1081 = await 
 checks.push({name: "2240: the compact two-row masthead applies at the boundary", ok: rowsOf(w2240.cards.filter((c) => c.shown)) === 2, got: rowsOf(w2240.cards)});
 checks.push({name: "2241: the wide single row returns, with no reload", ok: rowsOf(w2241.cards.filter((c) => c.shown)) === 1, got: w2241.cards.map((c) => [c.s, c.top])});
 checks.push({name: "2241: wide mode shows the full chip, not the short one", ok: w2241.nodes.every((n) => !n.shortShown), got: w2241.nodes});
+checks.push({name: "2241: the wide single row keeps Project and Phase the same width", ok: equalPP(w2241.cards), got: w2241.cards.slice(0, 2).map((c) => c.width)});
 checks.push({name: "1081: still two rows, no horizontal overflow", ok: rowsOf(w1081.cards.filter((c) => c.shown)) === 2 && w1081.overflowX <= 0, got: {rows: rowsOf(w1081.cards), overflowX: w1081.overflowX}});
+
+// P54-3: time of no proven vendor is in the Agent Hours Total and in neither row.
+await at(1920, 1080);
+const hours = await js(`(async () => {
+  const {room} = await import('/web/room.js');
+  const at = '2026-12-01T12:00:00Z', figure = {claude: 1, codex: 2, unknown: 4, measured: 9, since: at, as_of: at};
+  for (let i = 0; i < 100 && !room.state; i++) await new Promise((r) => setTimeout(r, 100));      // 3.5 s was not always enough to boot
+  if (!room.state) return {total: null, rows: [], ready: document.readyState};
+  const arcs =(room.state.arcs || []).map((a) => ({...a, seated_hours: undefined}));
+  const mine = arcs.find((a) => !room.arc || a.arc === room.arc);
+  if (mine) mine.seated_hours = figure; else arcs.push({arc: room.arc || 'fixture', seated_hours: figure});
+  room.state = {...room.state, arcs};
+  room.emit('state', room.state);
+  await new Promise((r) => setTimeout(r, 400));
+  const card = document.querySelector('.hours-card');
+  return {total: card.querySelector('strong').textContent, rows: [...card.querySelectorAll('.hour-row em')].map((e) => e.textContent), title: card.getAttribute('title')};
+})()`);
+checks.push({name: "Agent Hours: the Total counts unknown time and the two rows do not", ok: hours.total === "7.0h" && hours.rows.join() === "1.0h,2.0h", got: hours});
+// P54-19: the measured figure is in the tooltip only, labelled; the Total above does not move with it.
+checks.push({name: "Agent Hours: the tooltip gives measured tool time", ok: !!hours.title && hours.title.endsWith("With measured tool time: 9.0h."), got: hours.title});
 
 await send("Target.closeTarget", {targetId: target.id}).catch(() => {});
 ws.close();

@@ -55,11 +55,11 @@
 /* The inspector grows with its content and scrolls with the page, so the primary action and the evidence stay reachable. */
 .cmx-side { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--panel); align-self: start; min-width: 0; overflow-wrap: anywhere; }
 .cmx-side h3 { margin: 2px 0 6px; font-family: var(--display); font-size: 1.15em; font-weight: 400; }
-.cmx-side h4 { margin: 14px 0 4px; font-size: .85em; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.cmx-side h4 { margin: 14px 0 4px; font-size: .85em; letter-spacing: .04em; color: var(--muted); }
 .cmx-side ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
 .cmx-side li .ev { display: block; color: var(--muted); font-size: .85em; }
 .cmx-side .empty, .cmx-side .cmx-hint { color: var(--muted); }
-.cmx-eyebrow { font-size: .75em; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.cmx-eyebrow { font-size: .75em; letter-spacing: .06em; color: var(--muted); }
 .cmx-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
 .cmx-step { border: 1px solid var(--accent, #6aa7ff); border-radius: 10px; padding: 8px 10px; margin: 8px 0; }
 .cmx-step p { margin: 4px 0 0; }

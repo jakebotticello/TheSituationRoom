@@ -81,6 +81,12 @@ try {
           send: within(box(button), rect),
           noOverflow: lane.scrollWidth <= lane.clientWidth + 1 && feed.scrollWidth <= feed.clientWidth + 1,
           defaultSplit: split.style.getPropertyValue('--activity-size') === '44%',
+          // The default pane keeps the lanes side by side; a pane forced to 240 px (a saved narrow layout) stacks them, then goes back.
+          stacking: (() => { const edge = () => split.getBoundingClientRect().left, was = host.style.cssText;      // the Activity lane is always at the edge; the Conversation lane is beside it or under it
+            const apart = lane.getBoundingClientRect().left - edge() > 1;
+            host.style.cssText = was + ';flex:none;width:240px;max-width:240px';
+            const stacked = Math.abs(lane.getBoundingClientRect().left - edge()) < 1;
+            host.style.cssText = was; return apart && stacked; })(),
         };
         const posts = [];
         try {

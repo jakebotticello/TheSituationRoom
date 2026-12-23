@@ -137,6 +137,63 @@ class Proof(Fixture):
         b["controls"]["null_lines"] = None
         self.refused("no-command-line control is missing or malformed", b=b)
 
+    ZERO = {"name": "python.exe", "pid": 46800, "created": 7}
+
+    def zero_batch(self, rows=None, **mine):
+        b = batch(**mine)
+        b["controls"]["null_session0"] = [self.ZERO] if rows is None else rows
+        return b
+
+    def test_a_session_0_null_row_is_set_aside_for_an_interactive_task_and_named_in_the_proof(self):
+        self.gen(report=self.pairs("gone", "gone"))
+        proved, why = self.prove(b=self.zero_batch(task_logon="Interactive"))
+        self.assertTrue(proved, why)
+        self.assertIn("1 unreadable session-0 process(es) set aside (python.exe 46800)", why)
+        self.assertIn("task is Interactive", why)
+
+    def test_a_session_0_null_row_still_refuses_unless_the_rooms_own_task_is_interactive(self):
+        for logon in ("S4U", "Password", "ServiceAccount", "", None):
+            with self.subTest(task_logon=logon):
+                self.refused("no command line: python.exe 46800 created 7 global fallback", b=self.zero_batch(task_logon=logon))
+        self.refused("no command line: python.exe 46800", b=self.zero_batch())                  # a row with no task_logon key at all
+
+    def test_a_listener_owned_session_0_row_refuses_even_for_an_interactive_task(self):
+        self.refused("python.exe 46800 created 7 room-associated", b=self.zero_batch(task_logon="Interactive", listener_pid=[46800]))
+
+    def test_a_session_0_row_owning_another_ports_listener_is_set_aside_for_an_interactive_task(self):
+        """Forge's Serve python owns 8080/8765/18796, none of them this room's port (its listener_pid is another pid or none)."""
+        self.gen(report=self.pairs("gone", "gone"))
+        for mine in ({"listener_pid": []}, {"listener_pid": [777]}, {}):
+            with self.subTest(mine=mine):
+                proved, why = self.prove(b=self.zero_batch(task_logon="Interactive", **mine))
+                self.assertTrue(proved, why)
+                self.assertIn("1 unreadable session-0 process(es) set aside (python.exe 46800)", why)
+        self.refused("python.exe 46800 created 7 global fallback", b=self.zero_batch(task_logon="S4U", listener_pid=[777]))     # not Interactive: still blocks
+
+    def test_other_null_rows_still_refuse_beside_a_set_aside_row_and_the_refusal_names_both(self):
+        b = self.zero_batch(task_logon="Interactive")
+        b["controls"]["null_lines"] = [{"name": "claude.exe", "pid": 9, "created": 3}]           # another session, or a still-readable-by-nobody row
+        self.refused("no command line: claude.exe 9 created 3 global fallback", b=b)
+        self.refused("1 unreadable session-0 process(es) set aside (python.exe 46800)", b=b)
+
+    def test_a_malformed_session_0_control_fails_closed_and_an_absent_one_sets_nothing_aside(self):
+        for bad in ("python.exe", {"pid": 1}, [{"name": "python.exe"}], [{"name": "python.exe", "pid": True}], [{"pid": 4}], ["python.exe"], [None]):
+            with self.subTest(bad=bad):
+                self.refused("session-0 control is malformed", b=self.zero_batch(rows=bad, task_logon="Interactive"))
+        self.gen(report=self.pairs("gone", "gone"))
+        proved, why = self.prove(b=batch(task_logon="Interactive"))                               # no null_session0 key: nothing to set aside
+        self.assertTrue(proved, why)
+        self.assertNotIn("session-0", why)
+
+    def test_one_batch_with_an_interactive_and_an_s4u_room_sets_the_row_aside_only_for_the_interactive_one(self):
+        controls = {"pid_seen": True, "port_135": True, "null_lines": [], "null_session0": [self.ZERO]}
+        text, note = room_stop.null_line_text(controls, {"task_logon": "Interactive", "listener_pid": []})
+        self.assertIsNone(text)
+        self.assertIn("python.exe 46800", note)
+        text, note = room_stop.null_line_text(controls, {"task_logon": "S4U", "listener_pid": []})
+        self.assertIn("no command line: python.exe 46800", text)
+        self.assertEqual(note, "")
+
     def test_a_process_naming_the_chairs_folder_blocks_with_no_report_at_all(self):
         """A shim still spawning, or a stream chair: no shim.json yet, but the process table sees it."""
         self.gen(report=None, key=False)
@@ -429,6 +486,18 @@ class Reap(Fixture):
             room_stop.seats_left(self.entry, batch(census=None))
         with self.assertRaises(ValueError):
             room_stop.seats_left(self.entry, {**batch(), "controls": {"pid_seen": True, "port_135": False, "null_lines": []}})
+
+    def test_a_set_aside_session_0_row_lets_the_seat_read_through_and_other_logons_still_raise(self):
+        zero = {"name": "python.exe", "pid": 46800, "created": 7}
+        for logon, reads in (("Interactive", True), ("S4U", False), (None, False)):
+            b = batch(task_logon=logon)
+            b["controls"]["null_session0"] = [zero]
+            with self.subTest(task_logon=logon):
+                if reads:
+                    self.assertEqual(room_stop.seats_left(self.entry, b), [])
+                else:
+                    with self.assertRaisesRegex(ValueError, "census is unreadable"):
+                        room_stop.seats_left(self.entry, b)
 
 
 if __name__ == "__main__":

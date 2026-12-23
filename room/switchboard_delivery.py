@@ -9,6 +9,15 @@ written leaves the envelope for the next pass (the room dedups a repeat). Any ot
 capped at 5 minutes). A failed attempt made WINDOW_S or more after the first failure marks the letter failed: kept, named in that
 file and on stderr, and not retried until someone removes the .try file. The window is a retry horizon, not a delivery deadline: a
 due attempt after it still delivers if the room answers; only a failure then is terminal.
+P55-9: a delivery runs whole under its destination's lock (switchboard_letters.dest_lock): the retry-state read, the back-off decision,
+the probe, the POST, the receipt and every `.try` write, so a park's reset can never be undone by a delivery that began before it. The
+destination is the spool folder the envelope sits in; an envelope that names another room fails by name. A destination whose port refuses,
+or gives no answer in time, and holds a VALID park marker (room/parked.py, carried on the probe row) is paused: no probe-failure count, no
+`.try` write. So a marked room that hangs is held too, not counted. A room that answers is up whatever its marker says, any other error
+keeps today's failure (another room on the port, no readable identity), and an invalid marker is named in the failure and changes
+nothing else; a pause also removes that envelope's own retry record, so an old first_at never ages through it. A lock that stays busy
+(letters.DestBusy) leaves the letter, and the rest of that room's letters, for the next pass and says so on stderr: it is not a failure and
+writes no retry state. A spool folder that is not a room id is skipped by name.
 Runs only when SWITCHBOARD_LETTERS=1 (switchboard.main starts the thread). Nothing here logs a token.
 """
 import json
@@ -73,6 +82,14 @@ def _fail(envelope, error, now):
     return state
 
 
+def _forget_tries(envelope):
+    """Drop this envelope's own retry record (lock held). An unlink that fails is reported and the pause goes on: Wake's reset names it."""
+    try:
+        envelope.with_suffix(".try").unlink(missing_ok=True)
+    except OSError as exc:
+        sys.stderr.write(f"switchboard: the retry record for {envelope.name} was not removed: {type(exc).__name__}\n")
+
+
 def _detail(body):
     try:
         document = json.loads(body)
@@ -82,8 +99,16 @@ def _detail(body):
     return str(text).strip().split("\n")[0][:200]
 
 
-def deliver_one(envelope, store, probe, send, now):
-    """-> True when this pass delivered the letter and wrote its receipt."""
+def deliver_one(envelope, store, probe, send, clock):
+    """-> True when this pass delivered the letter and wrote its receipt. `clock` is the time source, read once the destination's lock is
+    held (never before), so nothing here, the retry record included, is a snapshot older than the lock. A lock that stays busy raises
+    letters.DestBusy, untouched: the caller (run_pass) skips that destination for the rest of the pass, so one busy room costs one wait."""
+    folder = envelope.parent.name
+    with letters.dest_lock(folder):
+        return _deliver_locked(envelope, folder, store, probe, send, clock())
+
+
+def _deliver_locked(envelope, folder, store, probe, send, now):
     state = _state(envelope)
     if state.get("failed") or now < state.get("next_at", 0):
         return False
@@ -95,6 +120,9 @@ def deliver_one(envelope, store, probe, send, now):
         _fail(envelope, "the spooled envelope is unreadable or incomplete", now)
         return False
     dest = letter["dest_room"]
+    if dest != folder:
+        _fail(envelope, f"the envelope names room {dest} but sits in room {folder}'s spool folder", now)
+        return False
     try:
         entry = registry.load().get(dest) or (service.lookup(dest) if dest == service.ID else None)     # the builtin Steward has no row
     except registry.RegistryError as exc:
@@ -105,7 +133,13 @@ def deliver_one(envelope, store, probe, send, now):
         return False
     row = probe(entry)
     if row["error"] or not row["up"]:
-        _fail(envelope, row["error"] or f"room {dest} is not running", now)
+        if row.get("parked"):                          # room_row carries a valid marker only for a port that refused or gave no answer
+            _forget_tries(envelope)                    # parked on purpose: no failure counted, and no old first_at ages through the pause
+            return False
+        why = row["error"] or f"room {dest} is not running"
+        if bad := row.get("park_marker_error"):
+            why += f"; its park marker is not used: {bad}"
+        _fail(envelope, why, now)
         return False
     token = store.deliver(dest)
     if token is None:
@@ -141,7 +175,14 @@ def run_pass(store=None, probe=switchboard.room_row, send=post, now=time.time):
         return 0
     for folder in folders:
         for envelope in sorted(folder.glob("*.json")):
-            delivered += deliver_one(envelope, store, probe, send, now())
+            try:
+                delivered += deliver_one(envelope, store, probe, send, now)
+            except letters.DestBusy as exc:        # one wait per room per pass: the rest of its letters wait for the next pass
+                sys.stderr.write(f"switchboard: room {folder.name}'s letters are left for the next pass: {exc}\n")
+                break
+            except ValueError as exc:              # a folder that is not a room id: named, skipped, never a pass that stops short of the rest
+                sys.stderr.write(f"switchboard: spool folder {folder.name!r} is skipped: {exc}\n")
+                break
     return delivered
 
 

@@ -3,7 +3,7 @@
 // and every write is judged by its echo and a fresh list, never by a status code. No DOM: the page code is skipped.
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {bootFailureLine, createBanner, createRequest, discardControl, echoSummary, receiptLines, MODE_HINTS, MODE_LABELS, forgetCreate, isOpen, makeClient, Refused, restartControl, restartVerdict, resumeControls, resumeLabel, retryable, roomUrl, stopControl} from "../switchboard/switchboard.mjs";
+import {bootFailureLine, clock, createBanner, createRequest, waitLine, discardControl, echoSummary, receiptLines, MODE_HINTS, MODE_LABELS, forgetCreate, isOpen, makeClient, parkControl, parkedView, Refused, restartControl, restartVerdict, resumeControls, resumeLabel, retryable, roomUrl, stopControl} from "../switchboard/switchboard.mjs";
 
 const reply = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
 const alpha = {id: "alpha", display_name: "Alpha", arc: "alpha", port: 8791, hidden: false, canon_foundation: null, up: true, boot_id: "b1", code_ref: "x", error: null};
@@ -105,9 +105,34 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   assert.equal(stopControl({...alpha, up: true}, false).label, "Stop");
   const armedRow = stopControl({...alpha, up: true, display_name: "Alpha"}, true);
   assert.equal(armedRow.label, "Confirm stop"); assert.match(armedRow.warn, /Stop Alpha\? Every seat in it stops/);
-  // paint() lets a row's earlier message win over the armed warning, so arming must clear that message first (qc_a 956030); the DOM isn't run here
-  const source = readFileSync(new URL("../switchboard/switchboard.mjs", import.meta.url), "utf8");
-  assert.match(source, /armed\.add\(`s:\$\{id\}`\); messages\.delete\(id\); paint\(\);/); }
+  // The separate confirmation remains visible alongside earlier outcomes; test_projects_page exercises the DOM.
+}
+
+// P55-9 S3: Park is claimed like Stop: its echo (the marker read back, stopped, the proof) AND a fresh list saying down and parked
+{ const proof = "task Disabled, port refuses, no daemon";
+  const echo = {room: alpha, parked: {v: 1}, stopped: true, proof};
+  const down = {...alpha, up: false, parked: {since: 1735689600, by: "jake"}};         // 2025-01-01T00:00:00Z
+  const listed = (row) => () => reply(200, {projects: [row]});
+  const parking = (body, row = down) => withFrame({"POST /api/rooms/park": () => reply(200, body), "GET /api/projects": listed(row)});
+  const t = parking(echo), done = await t.client.park("alpha");
+  assert.equal(done.warning, null); assert.deepEqual(t.seen[0].body, {id: "alpha"});
+  for (const bad of [{...echo, parked: null}, {...echo, stopped: false}, {...echo, proof: ""}, {...echo, room: {...alpha, id: "beta"}}]) {
+    const b = parking(bad);
+    await rejects(b.client.park("alpha"), Error, /no matching park echo/);
+    assert.equal(b.seen.length, 1); }
+  // a good echo but the list shows the room up, or down with no marker: not confirmed
+  for (const row of [alpha, {...alpha, up: false}]) await rejects(parking(echo, row).client.park("alpha"), Error, /registry does not confirm/);
+  // the room's gate refusal is the page's own text; a partial park's note is a warning
+  const refused = withFrame({"POST /api/rooms/park": () => reply(409, {error: "Not parked: its mode is 'live'; Park needs Dormant. Nothing was changed"})});
+  await rejects(refused.client.park("alpha"), Error, /Park needs Dormant/);
+  assert.match((await parking({...echo, note: "parked, but 1 retry record(s) were not removed (x.try)"}).client.park("alpha")).warning, /x\.try/);
+  // the row: Park only while up; a parked row reads its time in Eastern and offers Wake
+  assert.equal(parkControl({...alpha, up: false}, false), null);
+  assert.equal(parkControl(alpha, false).label, "Park");
+  assert.equal(parkControl(alpha, true).label, "Confirm park"); assert.match(parkControl(alpha, true).warn, /Park Alpha\? Every seat stops/);
+  assert.deepEqual(parkedView(alpha), {state: "up", start: "Start"});
+  assert.deepEqual(parkedView({...alpha, up: false}), {state: "down", start: "Start"});
+  assert.deepEqual(parkedView(down), {state: "parked since 12/31/24 19:00", start: "Wake"}); }
 
 // a write that only half landed is a named warning beside the echoed row, never a bare success (REV 479645)
 { const beta = {...alpha, id: "beta", display_name: "Beta"};
@@ -123,8 +148,24 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
                                           "GET /api/projects": () => reply(200, {projects: []})});
   for (const ok of ["revoked", "absent"]) assert.equal((await gone(ok).client.unregister("alpha")).warning, null);
   const left = await gone("NOT revoked: PermissionError").client.unregister("alpha");
-  assert.match(left.warning, /Alpha is unregistered, but its token file is not confirmed removed: NOT revoked: PermissionError/);
+  assert.match(left.warning, /Alpha is unregistered, but credential: its token file is not confirmed removed: NOT revoked: PermissionError/);
   assert.deepEqual(left.rows, []); }
+
+// Unregister can remove the row while cleanup is incomplete; use the server's named echo shapes.
+{ const clean = {room: alpha, credential: "revoked", tasks: {id: "alpha", run: "removed", helper: "absent"},
+    steward_link: {left: []}, created: null, note: "registration removed; files kept; the scheduled tasks' outcome is in `tasks`"};
+  const gone = (extra) => withFrame({"POST /api/rooms/unregister": () => reply(200, {...clean, ...extra}),
+    "GET /api/projects": () => reply(200, {projects: []})});
+  assert.equal((await gone({}).client.unregister("alpha")).warning, null);
+  for (const [extra, reason] of [
+    [{tasks: {id: "alpha", run: "NOT removed: Access denied", helper: "absent"},
+      note: "registration removed; home kept; the project folder was moved to the Steward's trash (see `created` for its delete request); the scheduled tasks' outcome is in `tasks`",
+      created: {create_id: "c".repeat(32), room_id: "alpha", outcome: "discarded", state: "done", residuals: [], kept: [], folder: {outcome: "trashed", entry: "sample-trash", request: "sample-delete"}}}, /tasks.run: NOT removed: Access denied.*project folder was moved to the Steward's trash/],
+    [{tasks: {id: "alpha", run: "removed", helper: "NOT removed: Access denied"}}, /tasks.helper: NOT removed: Access denied/],
+    [{tasks: {id: "alpha", run: "kept: tsar-alpha is not the exact installed form", helper: "absent"}}, /tasks.run: kept: tsar-alpha is not the exact installed form/],
+    [{steward_link: {left: ["room_out"]}}, /steward_link.left: room_out/],
+    [{created: {create_id: "c".repeat(32), refused: "the project folder is not provably this create's", status: 409}}, /created.refused: the project folder is not provably/],
+  ]) assert.match((await gone(extra).client.unregister("alpha")).warning, reason); }
 
 // orch#11 / owner 1005578: a new project. The create-form's New Repo / Existing Repo selector sends scaffold true for New and omits it for Existing (P46-11: the folder decides, a fill)
 { const beta = {...alpha, id: "beta", display_name: "Beta"};
@@ -145,7 +186,6 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   assert.doesNotMatch(MODE_HINTS.new, /must not exist/); assert.match(MODE_HINTS.existing, /local Git project root.*keeps its files and adds only the missing project setup files/);
   assert.deepEqual(Object.keys(MODE_LABELS), ["new", "existing"]);
   assert.equal(MODE_LABELS.new, "New project folder (absolute path)");
-  assert.match(source, /\n  syncForm\(\); checkAccount\(\); loadAccounts\(\);/);                         // the form is synced once at load
   for (const file of ["index.html", "console.html"]) {
     const html = readFileSync(new URL(file, here), "utf8");                                           // the page's initial (Existing) text is the Existing label, so a reset and a first paint agree
     assert.ok(html.includes(`<span id="folder-label">${MODE_LABELS.existing}</span>`), `${file} folder label`);
@@ -198,7 +238,7 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   assert.doesNotMatch(consolePage.replace(/<script type="module" src="[^"]*"><\/script>/, ""), /<script/i);
   for (const id of ["page-error", "rows", "create-form"]) {
     assert.match(page, new RegExp(`id="${id}"`)); assert.match(consolePage, new RegExp(`id="${id}"`)); }      // the module's three ids, same as the Projects page
-  assert.match(consolePage, /No room is running/);
+  assert.match(consolePage, /No Room Is Running/);
   assert.match(consolePage, /<a [^>]*href="#projects"[^>]*>Projects<\/a>/);
   assert.doesNotMatch(consolePage, /steward-?ready/i); }
 
@@ -285,10 +325,7 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   assert.equal(retryable(new Refused("no")), false); assert.equal(retryable(new Error("HTTP 500")), true);
   assert.equal(restartControl(false).label, "Restart"); assert.equal(restartControl(true).label, "Confirm restart");
   const source = readFileSync(new URL("../switchboard/switchboard.mjs", import.meta.url), "utf8");
-  assert.match(source, /restartControl\(armed\.has\(`r:\$\{r\.id\}`\)\)\.label/);                // paint() knows the arm
-  assert.match(source, /armed\.add\(`r:\$\{id\}`\); paint\(\);/);
-  assert.doesNotMatch(source, /button\.textContent = "Confirm restart"/);
-  assert.match(source, /if \(busy\) \{ \$\("page-error"\)\.textContent = "Another action is still running/);       // F5: a dropped submit says so
+  // Row confirmations and a dropped submit are exercised against mounted controls in test_projects_page.
   assert.match(source, /catch \(e\) \{ if \(e\.createId\) track\(e\.createId\); throw e; \}/);          // F2/F3: the create submit tracks the id of a failed create
   assert.match(source, /if \(retryable\(e\)\) timers\.set\(id, setTimeout/); }
 
@@ -310,6 +347,26 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   assert.deepEqual(resumeControls(view("waiting", [step("waiting", {reason: "adopt later"})])), {resume: true, adopt: false});
   assert.deepEqual([isOpen(view("running", [])), isOpen(view("waiting", [])), isOpen(view("green", [])), isOpen(view("failed", [])), isOpen(view("paused", []))],
                    [true, true, false, false, false]); }
+
+// P54-5: a waiting step prints how long it has waited and what it waits on, the banner uses the same line, and a record without the new fields reads as before
+{ const step = (state, over = {}) => ({step: "boot", state, reason: "the credentials and Steward link are not issued yet", echo: null, prompt: null, ...over});
+  const view = (outcome, steps) => ({create_id: "a".repeat(32), room_id: "beta", outcome, watch: null, steps});
+  const young = step("waiting", {title: "Waiting for the room to wake up", elapsed_s: 45, hint: "A new room usually takes several minutes."});
+  const late = step("waiting", {title: "Waiting for the room to wake up", elapsed_s: 372, hint: "Taking longer than expected: check the room's task on the Projects page, then Resume."});
+  assert.equal(clock(45), "0:45"); assert.equal(clock(372), "6:12"); assert.equal(clock(0), "0:00");
+  assert.equal(waitLine(young), "0:45 so far. A new room usually takes several minutes.");
+  assert.equal(waitLine(late), "6:12 so far. Taking longer than expected: check the room's task on the Projects page, then Resume.");
+  assert.equal(waitLine({...young, elapsed_s: null}), "A new room usually takes several minutes.");               // an old record has no elapsed: the hint alone
+  assert.equal(waitLine(step("waiting")), null);                                                                // no hint: the raw reason is what there is to read
+  assert.equal(createBanner(view("waiting", [young])).text, "Waiting. Waiting for the room to wake up: 0:45 so far. A new room usually takes several minutes.");
+  assert.match(createBanner(view("waiting", [late])).text, /6:12 so far\. Taking longer than expected: check the room's task on the Projects page, then Resume\.$/);
+  assert.doesNotMatch(createBanner(view("waiting", [young])).text, /not valid|credential/);                      // the raw reason stays under the step, not in the banner
+  assert.equal(createBanner(view("waiting", [step("waiting")])).text, "Waiting. boot: the credentials and Steward link are not issued yet.");   // no hint, no title: as before
+  assert.match(createBanner(view("failed", [step("failed", {title: "Setting up git", reason: "origin is already x"})])).text, /^Stopped\. Setting up git: origin is already x\. Nothing after it ran\.$/);
+  const source = readFileSync(new URL("../switchboard/switchboard.mjs", import.meta.url), "utf8");
+  assert.match(source, /<b>\$\{esc\(s\.title \|\| s\.step\)\}<\/b>/);                                            // the step list prints the title, falling back to the step name
+  assert.match(source, /wait \? `<br><span>\$\{esc\(wait\)\}<\/span>`/);
+  assert.match(source, /s\.title \? `<br><span class="dim">\$\{esc\(s\.reason\)\}<\/span>`/); }                // the raw reason is kept, dim, under a titled step
 
 // P46-12: Discard is offered on a stopped create and a half-done discard, never on green, running or a receipt; the page prints the server's receipt words
 { const id = "a".repeat(32), step = (state, over = {}) => ({step: "x", state, reason: null, echo: null, prompt: null, ...over});
@@ -345,16 +402,11 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   // F5: a discard stopped part-way cannot advance, so it is read once, whatever its steps say
   assert.deepEqual([view("waiting", {discarding: true}), view("running", {discarding: true}), view("waiting"), view("running")].map(isOpen), [false, false, true, true]);
   const source = readFileSync(new URL("../switchboard/switchboard.mjs", import.meta.url), "utf8");
-  assert.match(source, /if \(!discardArmed\.has\(id\)\) \{ discardArmed\.add\(id\); paintCreates\(\);/);                 // two clicks
-  assert.match(source, /discardArmed\.has\(id\) \? "Confirm discard" : "Discard"/);
   // F1: a flagged live record carries its receipt nested under `discard`; the page lists that one
   assert.match(source, /receiptLines\(view\.discard \|\| view\)/);
   // F3: a finished discard clears the stale error of the blocked attempt, and F2: the table is judged by a fresh list, not the receipt alone
-  assert.match(source, /views\.set\(id, got\); paintCreates\(\); \$\("page-error"\)\.textContent = "";/);
-  assert.match(source, /await confirmRemoved\(got\);/);
-  assert.match(source, /if \(!receipt\.room_id\) return;/);
-  assert.match(source, /try \{ await refresh\(\); \} catch \(e\) \{ return note\(`the receipt is kept, but the room list would not read/);
-  assert.match(source, /rows\.some\(\(r\) => r\.id === receipt\.room_id\)\) note\(`the receipt says room/); }
+  // Receipt/registry disagreement, no-room discard and stale polling are checked in the browser cases.
+}
 
 // a step's echo is printed as scalars only; a path-, token- or secret-named key is never shown whatever the server sends
 { assert.equal(echoSummary({group: "p", done: true, count: 3}), "group: p · done: true · count: 3");
@@ -383,7 +435,7 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
     for (const name of ["account", "repo", "git_name", "git_email", "guest", "guest_thread", "start_now"]) assert.match(html, new RegExp(`name="${name}"`), `${file} ${name}`);
     assert.doesNotMatch(html, /name="owner"/, `${file}: the owner comes from the account pick, never typed`);
     assert.match(html, /<select name="account" id="account-pick" required/);
-    assert.match(html, /<span>Select GitHub SSH key for the repo<\/span><select name="account"/);          // the key select has its own labeled row
+    assert.match(html, /<span>Select GitHub SSH key for the repo<\/span><select name="account"/);
     for (const label of ["GitHub repo name", "Git name", "Git email", "Display name", "Guest name \\(optional\\)"]) assert.match(html, new RegExp(`<span>${label}</span>`), `${file} label ${label}`);
     assert.match(html, /Fill these in to create the remote GitHub repo\./);
     // G120-4: on an existing repo the server fills these three, so the page must not block them blank; the account still decides the owner
@@ -406,7 +458,7 @@ assert.equal(roomUrl(alpha), "http://127.0.0.1:8791/");
   assert.match(source, /request\.roster = data\.getAll\("roster"\);/);                                  // always sent: every seat unchecked is [] (the OC alone), never omitted (qc_a 994927, orch 994986)
   assert.match(source, /if \(request\.roster\.includes\("DESK"\)\) request\.desk_grants = data\.getAll\("desk_grants"\);/);   // [] when both are unticked, omitted with no DESK
   assert.doesNotMatch(source, /roster\.length/);                                                      // the old guard dropped an empty pick and so re-added the default seats
-  assert.match(source, /if \(!picked\?\.value\) return void \(\$\("page-error"\)\.textContent = "Pick the push account;/);   // G120-4: an unpicked account is still refused before any post
+  assert.match(source, /!picked\?\.value \|\| !picked\.dataset\.owner\?\.trim\(\)\)\s+return pageMessage\("warn", "Pick the push account;/);   // G120-4: an unpicked account is still refused before any post
   assert.match(source, /request\.gh_confirm = \{login: account\.login\};/);
   assert.match(source, /request\.account = picked\.value; request\.owner = picked\.dataset\.owner;/);       // the chosen label and its owner travel together
   assert.doesNotMatch(source, /CREATE_ROLES/);

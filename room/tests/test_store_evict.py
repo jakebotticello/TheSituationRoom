@@ -11,8 +11,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from room import batches, codex, db, eviction, handoff_status, projections, receipts, seats, silence
-from room.store import MAIL, Store, StoreError, keys_of, own_output
+from room import batches, clock, codex, db, eviction, handoff_status, projections, receipts, seats, silence
+from room import store as store_module
+from room.store import MAIL, RELAY_META, Store, StoreError, keys_of, own_output
 
 
 def delivered_meta(n):
@@ -61,6 +62,28 @@ class Evict(unittest.TestCase):
         self.assertEqual((got, len(got)), (want, 24))
         self.assertEqual([i for i, _, _ in got], [f"room:{n}" for n in range(1, 25)])
 
+    def test_a_capped_scan_over_evicted_rows_pages_the_same_events_as_the_unbounded_walk(self):
+        self.fill()
+        want = [e["id"] for e in self.control().events_since(0, q="mail", limit=1000)]
+        self.assertLess(len(self.store.events), 24)
+        got, since, more = [], 0, True
+        while more:
+            evs, since, more = self.store.events_scan(since, limit=1000, budget=5, q="mail")
+            got += [e["id"] for e in evs]
+        self.assertEqual((got, since), (want, 24))
+        self.assertEqual(len(want), 8)
+
+    def test_alert_evidence_reads_no_final_response_from_sqlite_and_the_default_still_does(self):
+        self.fill()
+        db.record(self.log, self.store, frm="oc", to=["c1"], kind="say", arc="A", body="done",
+                  meta={"event": "final_response", "chair": "oc", "generation": 1})
+        db.record(self.log, self.store, frm="room", to=["c1"], kind="system", arc="A", body="up",
+                  meta={"event": "booted", "chair": "oc", "generation": 1})
+        names = lambda events: {e["meta"].get("event") for e in events}
+        full = names(handoff_status.evidence(self.store, "A"))
+        alert = names(handoff_status.evidence(self.store, "A", kinds=handoff_status.ALERT_EVENTS))
+        self.assertEqual(({"final_response", "booted"} <= full, "final_response" in alert, "booted" in alert), (True, False, True))
+
     def test_paging_back_across_the_boundary_repeats_and_skips_nothing(self):
         self.fill()
         control = self.control()
@@ -74,6 +97,19 @@ class Evict(unittest.TestCase):
         self.assertEqual(seen, list(range(1, 25)))
         self.assertEqual([e["id"] for e in self.store.events_before(self.store.seq + 1, limit=7, arc="A")],
                          [e["id"] for e in control.events_before(control.seq + 1, limit=7, arc="A")])
+
+    def test_a_windowed_page_equals_the_one_window_page_for_every_filter_and_limit(self):
+        self.fill()
+        calls = [dict(limit=5), dict(limit=7, arc="A"), dict(limit=50, q="ack 1"), dict(limit=50, q="no such text"),
+                 dict(limit=3, kind="say", frm="jake"), dict(limit=0), dict(limit=-1), dict(limit=100)]
+        for before in (1, 2, 10, self.store.seq + 1, self.store.seq + 500):
+            for kw in calls:
+                with self.subTest(before=before, **kw):
+                    with mock.patch.object(store_module, "SPINE_WINDOW", 10 ** 9):
+                        want = [e["id"] for e in self.store.events_before(before, **kw)]
+                    for window in (1, 3, 5, 7):
+                        with mock.patch.object(store_module, "SPINE_WINDOW", window):
+                            self.assertEqual([e["id"] for e in self.store.events_before(before, **kw)], want, f"window {window}")
 
     def test_a_search_reaches_an_evicted_event_the_way_a_hot_one_is_reached(self):
         self.fill()
@@ -358,7 +394,7 @@ class MailEvict(MailBase):
         hot_only = projections.mail_where(self.store, everyone, keep=lambda *a: asked.append(a) or False)
         self.assertEqual([e["id"] for e in hot_only], [i for i in want if i not in gone])
         self.assertEqual(sorted(eid for _, eid, _ in asked), sorted(gone))             # asked once per evicted row, with its ts
-        self.assertTrue(all(ts == control.events[eid]["ts"] for _, eid, ts in asked))
+        self.assertTrue(all(when == clock.stamp_epoch(control.events[eid]["ts"]) for _, eid, when in asked))
         self.assertEqual(vars(self.mail)["groups"], vars(projections.fold(control, "lazy", MAIL, projections._Mail))["groups"])
 
 
@@ -545,6 +581,81 @@ class ReceiptKeys(unittest.TestCase):
         self.assertTrue(mine.registered)
         mine.know((), {("c1", "s2"), ("c1", "s4"), ("c1", "never")})
         self.assertEqual(mine._files, {("c1", "s2"), ("c1", "s4")})
+
+
+def old_evictable(ev, key, paired=frozenset()):
+    """`Store._evictable` as it read before P55-8 stage 0 (git 54e9c996), kept verbatim as the oracle `evict_guard` must equal."""
+    if not ((ev.get("source") or {}).get("type") == "room" and not ev.get("read_by")
+            and not (ev.get("meta") or {}).get("relay_files") and Store._rowid(ev.get("id")) is not None):
+        return False
+    own = [k for k in keys_of(ev) if k[0] != "mail_to"]
+    if key == MAIL or (key in paired and MAIL in own):
+        meta = ev.get("meta") or {}
+        if ev.get("from") == "jake" or any(meta.get(k) for k in RELAY_META):
+            return False
+        if own == [MAIL]:
+            return key == MAIL
+        return len(own) == 2 and MAIL in own and key in own and next(k for k in own if k != MAIL) in paired
+    return ((ev.get("kind") == "system" and ev.get("from") == "room") or own_output(ev)) and keys_of(ev) == [key]
+
+
+class EvictGuard(unittest.TestCase):
+    """P55-8 stage 0: `Store.evict_guard` is the one classifier; `_evictable` is exactly "it names no failing guard"."""
+    FINAL = ("event", "final_response")
+    WORDS = {"not_room", "read_by", "relay_files", "not_rowid", "jake", "relay_meta", "key_not_mail", "keys_desk", "keys_event",
+             "keys_huddle", "keys_other", "shape", "keys"}
+
+    def pool(self):
+        """Every combination of the fields the guard reads, plus a Codex chair's own-output item and a paired final_response."""
+        metas = [{}, {"event": "delivered"}, {"event": "final_response", "auto": True}, {"event": "page"}, {"huddle": True},
+                 {"relay_files": ["a.md"]}, {"relay_file": "b.md"}, {"source_file": "c.md"}, {"mirrored": {"d.md": "room:1"}},
+                 {"event": "item", "vendor": "codex", "chair": "cx1"}]
+        out = []
+        for source in ("room", "relay_file"):
+            for kind in ("say", "system", "ask", "answer", "report"):
+                for frm in ("room", "jake", "c1", "cx1"):
+                    for read_by in ([], ["c1"]):
+                        for meta in metas:
+                            for eid in ("room:5", "relay:5"):
+                                for to in (["c2"], ["jake"], ["cx1"]):
+                                    out.append({"id": eid, "source": {"type": source}, "kind": kind, "from": frm, "to": to,
+                                                "arc": "A", "read_by": read_by, "meta": meta})
+        return out
+
+    def test_the_guard_names_none_exactly_when_the_old_predicate_said_yes_on_every_shape(self):
+        seen = {"yes": 0, "no": 0}
+        words = set()
+        for ev in self.pool():
+            for key in {*keys_of(ev), MAIL, self.FINAL, ("event", "nothing"), ("desk",)}:
+                for paired in (frozenset(), frozenset((self.FINAL,))):
+                    guard, old = Store.evict_guard(ev, key, paired), old_evictable(ev, key, paired)
+                    self.assertEqual(guard is None, bool(old), (ev, key, paired, guard))
+                    self.assertEqual(Store._evictable(ev, key, paired), bool(old))
+                    seen["yes" if old else "no"] += 1
+                    if guard is not None:
+                        words.add(guard)
+        self.assertGreater(seen["yes"], 100)                                           # the equality is not vacuous either way
+        self.assertGreater(seen["no"], 1000)
+        self.assertEqual(words, self.WORDS)                                            # every word is reachable (keys_other: MAIL asked of a non-mail event)
+
+    def test_the_first_failing_guard_is_named_in_the_order_the_predicate_tests_them(self):
+        mail = {"id": "room:5", "source": {"type": "room"}, "kind": "say", "from": "c1", "to": ["c2"], "arc": "A",
+                "read_by": [], "meta": {}}
+        self.assertIsNone(Store.evict_guard(mail, MAIL))
+        cases = {"not_room": dict(mail, source={"type": "relay_file"}, read_by=["c1"]),               # two failures: the first wins
+                 "read_by": dict(mail, read_by=["c1"], meta={"relay_files": ["a.md"]}),
+                 "relay_files": dict(mail, meta={"relay_files": ["a.md"]}, **{"from": "jake"}),
+                 "not_rowid": dict(mail, id="relay:5", **{"from": "jake"}),
+                 "jake": dict(mail, meta={"mirrored": {"d.md": "room:1"}}, **{"from": "jake"}),
+                 "relay_meta": dict(mail, meta={"source_file": "c.md"}),
+                 "keys_desk": dict(mail, kind="ask", to=["jake"]),
+                 "keys_event": dict(mail, meta={"event": "page"}),
+                 "keys_huddle": dict(mail, meta={"huddle": True})}
+        for word, ev in cases.items():
+            with self.subTest(word):
+                self.assertEqual(Store.evict_guard(ev, MAIL), word)
+        self.assertEqual(Store.evict_guard(mail, ("event", "x")), "shape")                 # mail under a capped event key is not a shape
+        self.assertEqual(Store.evict_guard(dict(mail, kind="system", **{"from": "room"}), ("event", "x")), "keys")
 
 
 if __name__ == "__main__":

@@ -480,17 +480,16 @@ class Through(Base):
         self.a.saw_post("eng", "t3")
         self.assertNotIn("failed ids", self.result_events()[-1]["body"])
 
-    def test_a_missing_or_wrong_receipt_holds_the_next_run_at_VAL(self):
-        for n, over in enumerate((None, {"modules": ["room.tests.other"]}, {"wt": "y"})):
+    def test_a_wrong_receipt_holds_the_next_run_at_VAL(self):
+        for n, over in enumerate(({"modules": ["room.tests.other"]}, {"wt": "y"})):
             with self.subTest(over=over):
                 nonce = f"{n + 1:032x}"
                 self.a.seams = seam_gate.Ledger(self.tmp / f"s{n}.json")
                 command = self.cmd(nonce=nonce, modules="room.tests.test_a")
                 self.assertEqual(self.decide(command, tuid=f"r{n}")["decision"], "allow")
-                if over is not None:
-                    body = {"nonce": nonce, "wt": "x", "modules": ["room.tests.test_a"], "ran": 1, "failures": 0, "errors": 0,
-                            "skipped": 0, "ok": True, "ran_at": seam_gate._now(), **over}
-                    (self.repo / "_scratch" / "desk" / "seam_receipts" / f"{nonce}.json").write_text(json.dumps(body))
+                body = {"nonce": nonce, "wt": "x", "modules": ["room.tests.test_a"], "ran": 1, "failures": 0, "errors": 0,
+                        "skipped": 0, "ok": True, "ran_at": seam_gate._now(), **over}
+                (self.repo / "_scratch" / "desk" / "seam_receipts" / f"{nonce}.json").write_text(json.dumps(body))
                 self.a.saw_post("eng", f"r{n}")
                 ev = self.result_events()[-1]
                 self.assertFalse(ev["meta"]["valid"])
@@ -507,7 +506,7 @@ class Through(Base):
         self.assertEqual(self.asked, [])
         (ev,) = self.result_events()
         self.assertTrue(ev["meta"]["valid"] and ev["meta"]["late"])
-        self.assertIn("recovered at the next run", ev["body"])
+        self.assertIn("(recovered late)", ev["body"])
         self.assertIn("failures 2, errors 0, skipped 1, ok False", ev["body"])
         rows = json.loads((self.tmp / "seam_runs.json").read_text(encoding="utf-8"))["rows"]
         self.assertEqual((rows[NONCE]["state"], rows[OTHER]["state"]), ("reported", "open"))
@@ -529,6 +528,104 @@ class Through(Base):
             d = self.decide()
         self.assertEqual(d["decision"], "allow")
         self.assertEqual([c.args[3] for c in issue.call_args_list], ["auto", "val"])
+
+    def state(self, nonce=NONCE):
+        return json.loads((self.tmp / "seam_runs.json").read_text(encoding="utf-8"))["rows"][nonce]["state"]
+
+    def test_a_receipt_still_missing_at_posttool_leaves_the_row_open_and_silent_until_the_poller_finds_it(self):
+        """P54-9: a backgrounded run fires PostToolUse when the harness moves it, 70-82 s before seam_run writes the receipt."""
+        self.decide()
+        self.a.saw_post("eng", "t1")
+        self.assertEqual((self.result_events(), self.state()), ([], "open"))
+        self.a.seam_recover()                                               # still no receipt, still inside the grace
+        self.assertEqual((self.result_events(), self.state()), ([], "open"))
+        self.write_receipt()
+        self.a.seam_recover()
+        (ev,) = self.result_events()
+        self.assertTrue(ev["meta"]["valid"] and ev["meta"]["late"])
+        self.assertIn("seam run result (recovered late)", ev["body"])
+        self.assertEqual(self.state(), "reported")
+        self.a.seam_recover()
+        self.assertEqual(len(self.result_events()), 1, "once per run")
+        self.assertEqual(self.decide(self.cmd(nonce=OTHER), tuid="t2")["decision"], "allow", "the hold is cleared")
+
+    def test_a_no_receipt_row_whose_valid_receipt_landed_later_is_recovered(self):
+        """The two P54-7 rows (1a926809, 14e0616f): closed no_receipt before the receipt existed."""
+        self.decide()
+        self.a.seams.close(NONCE, "no_receipt")
+        self.a.seam_recover()
+        self.assertEqual((self.result_events(), self.state()), ([], "no_receipt"), "no receipt: left alone, nothing logged")
+        self.write_receipt()
+        self.a.seam_recover()
+        self.assertEqual(self.state(), "reported")
+        (ev,) = self.result_events()
+        self.assertTrue(ev["meta"]["valid"] and ev["meta"]["late"])
+
+    def test_an_open_row_with_no_receipt_closes_no_receipt_once_when_the_grace_is_over(self):
+        self.decide()
+        self.a.saw_post("eng", "t1")
+        with mock.patch.object(seam_gate, "GRACE_S", 0):
+            self.a.seam_recover()
+            self.a.seam_recover()
+        (ev,) = self.result_events()
+        self.assertFalse(ev["meta"]["valid"])
+        self.assertIn("NO VALID RECEIPT", ev["body"])
+        self.assertNotIn("recovered late", ev["body"])
+        self.assertEqual(self.state(), "no_receipt")
+
+    def test_a_row_with_an_unreadable_stamp_is_past_its_grace(self):
+        self.assertEqual(seam_gate.age_s({"issued_at": "soon"}), float("inf"))
+        self.assertEqual(seam_gate.age_s({}), float("inf"))
+        self.assertLess(seam_gate.age_s({"issued_at": seam_gate._now()}), seam_gate.GRACE_S)
+
+    def test_the_poller_takes_no_receipt_the_posttool_path_would_refuse(self):
+        for n, over in enumerate(({"modules": ["room.tests.other"]}, {"wt": "y"}, {"nonce": OTHER},
+                                  {"ran_at": "2000-01-01T00:00:00+00:00"}, {"ran_at": "soon"})):
+            with self.subTest(over=over):
+                self.a.seams = seam_gate.Ledger(self.tmp / f"p{n}.json")
+                nonce = f"{n + 1:032x}"
+                self.assertEqual(self.decide(self.cmd(nonce=nonce, modules="room.tests.test_a"), tuid=f"p{n}")["decision"], "allow")
+                body = {"nonce": nonce, "wt": "x", "modules": ["room.tests.test_a"], "ran": 1, "failures": 0, "errors": 0,
+                        "skipped": 0, "ok": True, "ran_at": seam_gate._now(), **over}
+                (self.repo / "_scratch" / "desk" / "seam_receipts" / f"{nonce}.json").write_text(json.dumps(body))
+                before = len(self.result_events())
+                self.a.seam_recover()
+                self.assertEqual(len(self.result_events()), before)
+                self.assertEqual(json.loads((self.tmp / f"p{n}.json").read_text(encoding="utf-8"))["rows"][nonce]["state"], "open")
+
+    def test_a_ledger_that_cannot_be_read_is_a_named_error_and_a_missing_one_is_no_runs(self):
+        self.a.seam_recover()                                               # no ledger file: nothing to do, nothing raised
+        self.assertEqual(self.result_events(), [])
+        path = self.tmp / "seam_runs.json"
+        for junk in ("{", "[1]", "", json.dumps({"rows": []}), json.dumps({"rows": {"k": {"nonce": 1}}}),
+                     json.dumps({"rows": {"k": {"nonce": "n", "wt": "x", "state": "lost"}}}),
+                     json.dumps({"rows": {"k": {"nonce": 1, "wt": "x", "state": "reported"}}})):      # a reported row is read too
+            path.write_text(junk, encoding="utf-8")
+            with self.subTest(junk=junk), self.assertRaisesRegex(ValueError, "the seam ledger cannot be read"):
+                self.a.seam_recover()
+            self.assertEqual(path.read_text(encoding="utf-8"), junk, "the ledger is left as it was")
+
+    def test_an_open_or_no_receipt_row_missing_a_field_closing_reads_raises_by_name_not_a_bare_keyerror(self):
+        whole = {"nonce": NONCE, "wt": "x", "state": "open", "chair": "eng", "tool_use_id": "t1", "via": "auto",
+                 "issued_at": seam_gate._now(), "modules": ["room.tests.test_a"]}
+        path = self.tmp / "seam_runs.json"
+        for state in ("open", "no_receipt"):
+            for field, bad in (("chair", None), ("tool_use_id", None), ("via", None), ("issued_at", None), ("modules", None),
+                               ("chair", 7), ("modules", "room.tests.test_a"), ("issued_at", 5)):
+                with self.subTest(state=state, field=field, bad=bad):
+                    row = {**whole, "state": state}
+                    if bad is None:
+                        del row[field]
+                    else:
+                        row[field] = bad
+                    path.write_text(json.dumps({"rows": {NONCE: row}}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, f"the seam ledger cannot be read: row {NONCE} has no usable {field}"):
+                        self.a.seam_recover()
+        path.write_text(json.dumps({"rows": {NONCE: {"nonce": NONCE, "wt": "x", "state": "reported"}}}), encoding="utf-8")
+        self.a.seam_recover()                                               # a reported row is done: it needs no recovery fields
+        path.write_text(json.dumps({"rows": {NONCE: whole}}), encoding="utf-8")
+        self.a.seam_recover()                                               # a whole open row inside its grace is fine
+        self.assertEqual(self.result_events(), [])
 
     def test_a_post_for_another_chair_or_an_unknown_call_does_nothing(self):
         self.decide()

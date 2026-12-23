@@ -179,6 +179,59 @@ class RoomDesk(Fixture):
         self.assertIn("APPROVED", bot.api.call_args.args[2]["text"])
         self.assertEqual(bot.api.call_args.args[2]["reply_markup"]["inline_keyboard"][0][0]["text"], "Add 24 hours")
 
+    def request_surfaces(self, request, ask):
+        """P57-6: every place one request id is read, as the plain facts a test can compare: the log's ask, the card's pending ids and ask map,
+        the answers that close the ask, the says that name the id, and whether the Desk's own open items still hold it."""
+        events = self.store.all_events()
+        view = push_approval.status(self.client, self.store)
+        return {"ask_ids": [e["meta"]["push_approval"] for e in events if e["kind"] == "ask"],
+                "card_pending": [row["request_id"] for row in (view["data"] or {}).get("pending", [])],
+                "card_asks": view["asks"],
+                "answers": [e["body"] for e in self.answers(ask)],
+                "says": [e for e in events if e["kind"] == "say" and request in e["body"]],
+                "open_items": desk.open_a_items(ask, self.answers(ask)),
+                "on_desk": [row["id"] for row in desk.build_desk(events)[0]]}
+
+    def test_one_request_id_agrees_on_every_surface_after_a_phone_tap(self):
+        request = self.prompted()["request_id"]
+        ask = self.card()
+        before = self.request_surfaces(request, ask)
+        self.assertEqual((before["ask_ids"], before["card_pending"], before["card_asks"]), ([request], [request], {request: ask["id"]}))
+        self.assertEqual((before["answers"], before["says"], before["on_desk"]), ([], [], []))        # the Desk never shows it
+        self.assertEqual(len(before["open_items"]), 1)
+        self.assertNotIn("Choose here", ask["body"])
+        self.assertIn("Approve or Deny buttons on the phone prompt, or on the cockpit's Push Broker card", ask["body"])
+        self.g.consume(request, "approve", 7)                          # the owner taps Approve on the phone
+        self.client.pass_()
+        after = self.request_surfaces(request, ask)
+        self.assertEqual((after["ask_ids"], after["card_pending"]), ([request], []))                 # same id; the card row is gone after one poll
+        self.assertEqual(len(after["answers"]), 1)
+        self.assertIn(f"Push approval {request}: approved", after["answers"][0])
+        self.assertEqual(after["open_items"], [])                                                    # the ask is closed, not left open
+        self.assertEqual(len(after["says"]), 1)
+        self.assertIn(f"[decision {request}]", after["says"][0]["body"])
+        late = push_approval.answer(self.client, self.payload(ask, "deny"), ask)                     # a late card tap reads the phone's outcome
+        self.assertEqual(late["status"], "approved")
+        self.assertEqual(len(self.request_surfaces(request, ask)["answers"]), 1)
+
+    def test_one_request_id_agrees_on_every_surface_after_a_card_tap(self):
+        request = self.prompted()["request_id"]
+        ask = self.card()
+        out = push_approval.answer(self.client, self.payload(ask), ask)                              # the owner taps Approve on the card
+        self.assertEqual(out["status"], "approved")
+        now = self.request_surfaces(request, ask)
+        self.assertEqual((now["ask_ids"], now["card_pending"]), ([request], []))                     # cleared at once, with no poll
+        self.assertEqual(len(now["answers"]), 1)
+        self.assertEqual(now["open_items"], [])
+        prompt = next(r for r in self.db.outbox() if r["sink"] == "prompt")                          # the phone prompt is queued to show the same outcome
+        self.assertEqual(json.loads(prompt["body"])["attempt_id"], request)
+        bot = telegram.Bot(self.g, "fixture", 7, api=mock.Mock())
+        bot.settle(json.loads(prompt["body"]))
+        self.assertIn("APPROVED", bot.api.call_args.args[2]["text"])
+        self.client.pass_()                                                                           # the mirror of the same decision adds nothing
+        later = self.request_surfaces(request, ask)
+        self.assertEqual((len(later["answers"]), later["card_pending"]), (1, []))
+
     def test_added_time_reaches_the_desk_status_and_the_log_once_and_is_never_a_push_attempt(self):
         request = self.prompted()["request_id"]
         ask = self.card()

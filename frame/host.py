@@ -72,6 +72,7 @@ TITLE_SYNC = """if (!window.__frameTitle) { window.__frameTitle = true; const ap
     api.title(last); } }; send(); new MutationObserver(send).observe(document.head || document.documentElement,
     {subtree: true, childList: true, characterData: true}); } }"""
 TITLE_MAX = 200
+STAMP_MAX = 600          # FrameApi.stamp: one switch timing line (P54-50)
 # Restore layout's ask (G2, oc g48 room:31525): WM_COPYDATA on the tray's window, dwData the magic ("TS", version 1),
 # lpData UTF-8 JSON that is exactly {"url": str}, at most COPYDATA_MAX bytes, no NUL. room/layout.py FRAME_MAGIC and
 # FRAME_MAX are the sender's copy; both tests pin the same bytes.
@@ -395,6 +396,14 @@ class FrameApi:
 
     def popout(self, url):
         return self._frame.popout(url)
+
+    def stamp(self, text):
+        """P54-50: a page's one-line switch timing record -> frame.log, so a walk reads where a room switch spent its time. Only a
+        single printable line that starts with `switch` and is at most STAMP_MAX long; anything else is refused (False), never cut."""
+        if not isinstance(text, str) or len(text) > STAMP_MAX or not text.startswith("switch") or not text.isprintable():
+            return False
+        log.info("%s", text)
+        return True
 
     def title(self, text):
         """The page's title -> this api's own window, only while that window shows a room page. Unchanged is a no-op."""
@@ -958,18 +967,21 @@ class Frame:
     def watch_first_render(self, window):
         """The page is one inline module with ~13 imports. If the daemon refuses one (a full listen backlog, or a restart
         in the middle of the load), none of its JS runs and #conn keeps the markup's own "connecting…" for good. So: if it
-        still reads exactly that RENDER_WAIT_S after load, reload, at most RENDER_TRIES times, each logged. Any other text,
-        or no #conn at all (the waiting page), is left alone. Reloads and failed looks are counted apart (cxv _027 F1): a
-        look that fails mid-navigation is tried again next round and never spends a reload."""
+        still reads exactly that RENDER_WAIT_S after load, reload, at most RENDER_TRIES times, each logged. Any other text
+        is left alone. Reloads and failed looks are counted apart (cxv _027 F1): a look that fails mid-navigation, or reads
+        no mark yet, is tried again next round for as long as the window lives (the startup watchdog is the bound) and never
+        spends a reload."""
         reloads = failed_looks = 0
         while not self.stop.wait(RENDER_WAIT_S):
             try:
-                text = window.evaluate_js(PAGE_MARK_JS)
+                # run_js, not evaluate_js: evaluate_js wraps the script in pywebview.stringify, which exists only after the
+                # navigation completes (load event), so it reads None until then and the launch never finished (P56-20).
+                text = window.run_js(PAGE_MARK_JS)
             except Exception as e:     # noqa: BLE001 - mid-navigation; look again next round
                 failed_looks += 1
-                if failed_looks > RENDER_TRIES:
-                    log.error("could not read the page %d times (%s); leaving it", failed_looks, e)
-                    return
+                log.warning("could not read the page (%d looks): %s", failed_looks, e)
+                continue
+            if text is None:           # no mark yet: the document is still loading, or the page has not wired its mark
                 continue
             if text != UNRENDERED:
                 if isinstance(text, str) and text.strip():
@@ -998,7 +1010,9 @@ class Frame:
         attempted = False
         while self.rendered.is_set() and not self.stop.wait(RECOVER_POLL_S):
             try:
-                text = window.evaluate_js(PAGE_MARK_JS)
+                # run_js, not evaluate_js: evaluate_js wraps the script in pywebview.stringify, which exists only after the
+                # navigation completes (load event), so a rendered page still loading reads None and was reloaded (P54-50).
+                text = window.run_js(PAGE_MARK_JS)
             except Exception:  # noqa: BLE001 - WebView2 can reject a look mid-navigation
                 text = None
             if isinstance(text, str) and text.strip() and text != UNRENDERED:
@@ -1009,13 +1023,26 @@ class Frame:
             if missing_since is None:
                 missing_since = time.monotonic()
                 log.info("cockpit document missing after render; waiting for the room")
-            home = self.page or self.url          # the last validated page, even when the document now shown is an error page
-            if attempted or time.monotonic() - missing_since < RECOVER_MISSING_S or not daemon_up(home):
+            # The page the window is on, when it is an allowed origin: a room just switched to is still loading and self.page
+            # (set on a finished load) names the room left, so reloading that is a bounce. Else the last validated page, even
+            # when the document now shown is an error page.
+            home = self.page or self.url
+            try:
+                current = window.get_current_url()
+                if self.allowed(current) is not None:
+                    home = current
+            except Exception:  # noqa: BLE001 - no URL mid-navigation: the last validated page stands
+                pass
+            # Still on the markup's "connecting…" is a slow first render (the first-render watch's own window), not a lost document.
+            wait = RENDER_WAIT_S if text == UNRENDERED else RECOVER_MISSING_S
+            if attempted or time.monotonic() - missing_since < wait or not daemon_up(home):
                 continue
             attempted = True
-            # Assign a different Source: WebView2 may ignore load_url() for the URL it already shows.
+            # Assign a different Source: WebView2 may ignore load_url() for the URL it already shows. An earlier recovery's
+            # _frame_recover is dropped first (it stacked), every other pair and the fragment stay.
             parts = urllib.parse.urlsplit(home)
-            query = parts.query + ("&" if parts.query else "") + f"_frame_recover={time.monotonic_ns()}"
+            kept = [pair for pair in parts.query.split("&") if pair and not pair.startswith("_frame_recover=")]
+            query = "&".join([*kept, f"_frame_recover={time.monotonic_ns()}"])
             target = urllib.parse.urlunsplit(parts._replace(query=query))
             try:
                 window.load_url(target)

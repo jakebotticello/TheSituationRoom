@@ -215,10 +215,17 @@ WALK_RULE = "the configured chairs whose walk is true (room.toml)"
 # oc#182 (note room:131904): each role's lifecycle limits in used tokens, live room state (config.ROLE_LIMITS) that
 # the owner edits from Settings > Roles. seam = find a seam, handoff = hand off now, hard = the room closes the chair's work.
 LIMIT_KEYS = ("seam", "handoff", "hard")
+IDLE_STOP_MINUTES = 30
 
 
 class RoomConfigError(Exception):
     """room.toml will not do. The daemon does not boot on it: a room that cannot say who its chairs are serves nobody."""
+
+
+def check_idle_minutes(value):
+    if type(value) is not int or not 1 <= value <= 2**53 - 1:
+        raise RoomConfigError("minutes must be a positive whole number within the safe integer range")
+    return value
 
 
 @dataclasses.dataclass(frozen=True)
@@ -252,6 +259,7 @@ class RoomConfig:
     role_seats: dict = dataclasses.field(default_factory=dict)      # role -> {vendor, model?}: a NEW seat's default (orch#89)
     roles: dict = dataclasses.field(default_factory=dict)           # role -> {color}, room.toml's display overrides
     role_limits: dict = dataclasses.field(default_factory=dict)     # role -> {seam, handoff, hard}; empty: the defaults
+    idle_stop_minutes: int = IDLE_STOP_MINUTES
     lean_tools: object = None      # this room's launch policy (load_launch): None with no launch_policy.toml, else its bool
     walk_hosts: dict = dataclasses.field(default_factory=dict)      # room id -> (hostname, ...): [walk] hosts
     retention_mode: str = "off"                                     # [retention] mode: the default for a room with no entry
@@ -437,6 +445,7 @@ class RoomConfig:
                 "roles": {r: {**dict(t), **self.roles.get(r, {})} for r, t in role_table.ROLE_TABLE.items()},
                 "role_table": {r: {**dict(t), **self.roles.get(r, {})} for r, t in role_table.ROLE_TABLE.items()},
                 "role_limits": {r: dict(v) for r, v in (self.role_limits or default_limits()).items()},
+                "idle_stop_minutes": self.idle_stop_minutes,
                 "role_keys": list(ROLES),               # every role the room enforces: the roster's seat form (cc7#1)
                 # the ids Settings > Roles may offer: the sealed catalog's, never a free field (oc#40 slice 2)
                 "catalog": {v: {"ids": sorted(models.vendor(v).profiles), "fallback": models.fallback(v)}

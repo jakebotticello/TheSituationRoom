@@ -41,12 +41,12 @@ LIFECYCLE_OPS = ("start", "restart", "stop")
 REGISTRY_OPS = ("hide", "configure", "unregister")
 MOVE_OPS = ("move_home", "move_home_undo")        # P36-17: stop, prove, rename the home, flip the row, re-point the tasks, start
 READ_OPS = ("create_status", "gh_account", "accounts", "creates")         # P46-13: reads that name no room and carry no receipt: a create's record by id, the gh login the form shows, the push accounts' label and owner, and (P46-22) the recent creates with their full ids
-OPS = (*LIFECYCLE_OPS, *REGISTRY_OPS, *MOVE_OPS, "create", "discard", "resume", "status", *READ_OPS)      # discard (P46-13) and resume (P46-17) name a create, not a room
+OPS = (*LIFECYCLE_OPS, *REGISTRY_OPS, *MOVE_OPS, "create", "discard", "resume", "mode", "status", *READ_OPS)      # discard (P46-13) and resume (P46-17) name a create, not a room; mode (P23-267) sets the named room's own mode
 MUTATION = {"op", "room", "receipt_id", "reason"}
 CREATE_REQUIRED = {"op", "receipt_id", "reason", "display_name", "project_dir"}      # a create names no room, so it carries no `room`
 ON_CREATE = {"op", "create_id", "receipt_id", "reason"}      # a discard names the create it unwinds and a resume the create it re-enters, so neither carries `room`; resume has no `adopt`, the owner's own pass
 FIELDS = {"status": {"op", "room", "op_id", "before"}, "hide": MUTATION | {"hidden"},
-          "configure": MUTATION | {"display_name", "canon_foundation"}, "move_home_undo": MUTATION | {"home"},
+          "configure": MUTATION | {"display_name", "canon_foundation"}, "move_home_undo": MUTATION | {"home"}, "mode": MUTATION | {"mode"},
           "create": CREATE_REQUIRED | CREATE_FIELDS, "discard": ON_CREATE, "resume": ON_CREATE, "create_status": {"op", "create_id"}, "gh_account": {"op"},
           "accounts": {"op"}, "creates": {"op"}}      # per-op exact keys; start, restart and stop take MUTATION
 REQUIRED = {"status": {"op", "room"}, "create": CREATE_REQUIRED, "discard": ON_CREATE, "resume": ON_CREATE, "create_status": {"op", "create_id"},
@@ -139,6 +139,35 @@ def _no_room_answer(request, body):
     return None
 
 
+def mode_core(room, mode, receipt):
+    """P23-267: set one linked room's own mode over its steward link; the room writes it (Mode.set), this process never touches that room's
+    home. -> {mode: the room's stored read-back}. A refusal before anything left, or the room's own 4xx answer (auth, input, an old route), is a
+    409 (nothing changed); a request that had begun to leave without a usable answer, a room 5xx, or an answer that does not echo this receipt,
+    room, mode and source "state", is a 502: the room may have changed, so the caller reconciles with room_state's mode and never reruns the receipt."""
+    from . import mode as room_mode
+    try:
+        room_mode.check(mode)
+        status, answer, _ = steward_link.set_mode(room, mode, receipt)
+    except ValueError as exc:
+        raise Refusal(400, str(exc)) from None
+    except steward_link.StewardLinkError as exc:
+        raise Refusal(502 if exc.maybe_sent else 409,
+                      f"room {room} mode {mode}: {exc.kind}: {exc}" + ("; it may have changed, read room_state's mode" if exc.maybe_sent else "; nothing was changed")) from None
+    if status != 200:
+        detail = next((answer[k] for k in ("detail", "error") if isinstance(answer, dict) and isinstance(answer.get(k), str)), "no detail")
+        if status >= 500:      # Mode.set writes mode.json before it records the event, so a room's 5xx may already have changed the mode
+            raise Refusal(502, f"room {room} answered {status} to the mode change: {detail[:300]}; it may have changed, read room_state's mode")
+        raise Refusal(409, f"room {room} answered {status} to the mode change: {detail[:300]}; nothing was changed"
+                           + ("; a 404 means the room still runs an older daemon" if status == 404 else ""))
+    answer = answer if isinstance(answer, dict) else {}
+    echo = answer.get("mode")
+    if not (isinstance(answer.get("receipt"), dict) and answer["receipt"].get("id") == receipt and isinstance(echo, dict)
+            and echo.get("mode") == mode and echo.get("source") == "state"):
+        raise Refusal(502, f"room {room} answered 200 to the mode change without the expected echo (receipt, mode {mode}, source state); "
+                           "it may have changed, read room_state's mode")
+    return {"mode": echo}
+
+
 def room_route(request, caller):
     if not isinstance(caller, switchboard.Room):
         return _answer(401, {"error": "a room credential is required"})
@@ -157,7 +186,9 @@ def room_route(request, caller):
             done = completion(read["receipt"], read["live"], room, body.get("op_id"), body.get("before")) if body.get("op_id") else None
             return _answer(200, {"op": op, "room": room, "op_id": body.get("op_id"), "completion": done, **read})
         refuse_steward_port(_entry(room), op)            # before any core call, whatever id holds 8781
-        if op in REGISTRY_OPS:                           # registry rows only: no launch, so no boot id before and no op id
+        if op == "mode":                                 # the room writes its own mode; no launch, so no boot id before and no op id
+            status, before, answer = 200, None, {"room": _entry(room), **mode_core(room, body["mode"], body["receipt_id"])}
+        elif op in REGISTRY_OPS:                          # registry rows only: no launch, so no boot id before and no op id
             status, before = 200, None
             if op == "unregister":                       # the row may be gone while the credential or link is not: the answer says which
                 answer = unregister_retiring(request.server, room)

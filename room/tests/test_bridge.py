@@ -17,7 +17,7 @@ import urllib.request
 from datetime import datetime, timezone
 from unittest import mock
 
-from room import batches, bridge, config, db, hook_posttooluse, mcp, roomconfig
+from room import batches, bridge, clock, config, db, hook_posttooluse, mcp, roomconfig
 from room.tests import ny_clock
 from room.relay import RelayScanner
 from room.server import make_server
@@ -125,10 +125,10 @@ class Bridge(Base):
 
     def test_a_rejected_explicit_id_to_the_owner_records_no_skipped_mirror(self):
         (self.arc / "inbox").rmdir()                                    # no inbox: a legacy say records a skipped mirror
-        r = self.call("say", {"to": "jake", "body": "x", "command_id": "k3"})
+        r = self.call("say", {"to": "jake", "body": "x", "command_id": "k3", "alert": True})      # alert: a routine say to jake is refused first (P57-5)
         self.assertTrue(r["isError"])
         self.assertEqual(self.log.since(0), [])
-        legacy = self.call("say", {"to": "jake", "body": "x"})["structuredContent"]
+        legacy = self.call("say", {"to": "jake", "body": "x", "alert": True})["structuredContent"]
         self.assertEqual(legacy["relay_skipped"], f"no inbox on {ARC}")  # the no-id path keeps its behavior
         self.assertEqual(self.commands_rows(), 0)
 
@@ -908,16 +908,14 @@ class Bridge(Base):
         self.assertEqual([e["id"] for e in bridge.unread(self.store, "c1", SEATED)], [refused["id"], other["id"]])
         self.assertIn(ok["id"], [e["id"] for e in self.log.since(0)])
 
-    def test_the_booted_bucket_is_read_only_when_an_ack_is_waiting(self):
-        """oc 62535: unread runs per chair per tick, and the booted bucket grows with every boot."""
-        self.order_for_c1()
+    def test_a_waiting_ack_never_reads_the_booted_bucket(self):
+        """oc 62535: unread runs per chair per tick, and the booted bucket grows with every boot; the fold answers."""
+        ok, refused = self.boot(), self.boot(frm="cc3", released=False)
         read, bucket = [], self.store.bucket
         with mock.patch.object(self.store, "bucket", side_effect=lambda *k: read.extend(k) or bucket(*k)):
-            bridge.unread(self.store, "c1", SEATED)
-            self.assertNotIn(("event", "booted"), read)
-            self.boot(released=False)
-            bridge.unread(self.store, "c1", SEATED)
-            self.assertIn(("event", "booted"), read, "the positive control: a waiting ack does read it")
+            got = [e["id"] for e in bridge.unread(self.store, "c1", SEATED)]
+        self.assertEqual(got, [refused["id"]], f"{ok['id']} stays hidden")
+        self.assertNotIn(("event", "booted"), read)
 
     def test_an_order_sent_while_the_chair_was_dead_survives_its_resume(self):
         """The latent half: with `recorded` as the cutoff, settle would ack this as pre-seating at the resume."""
@@ -1316,6 +1314,21 @@ class UnseatedChair(Base):
         self.assertTrue(p.with_name(p.name + ".c2.read").exists())
         self.assertEqual([e for e in self.room_events("c2") if e["kind"] == "order"], [])
 
+    def test_the_walk_is_floored_and_the_named_window_still_serves_direct_mail_sent_to_room_too(self):
+        self.seat("seat_added", "c2", self.ADDED)
+        def sent(to, body, ts):                # `said` re-stamps the hot dict only; the walk's floor reads the fold's stamp
+            with mock.patch("room.db.utc_now", return_value=ts):
+                return db.record(self.log, self.store, frm="oc", to=to, kind="say", arc=ARC, body=body)
+
+        old = sent(["room"], "before the seat", "2026-09-26T03:50:00Z")
+        order = sent(["room", "c2"], "in the window", self.SAID)            # below `room`'s floor, inside c2's own
+        since = self.spawn("c2", self.SPAWNED)
+        with mock.patch.object(bridge, "_mail_for", wraps=bridge._mail_for) as walk:
+            self.assertEqual(self.served("c2", since), ["in the window"])
+        walked = [e["id"] for e in bridge._mail_for(*walk.call_args.args)]
+        self.assertIn(order["id"], walked)
+        self.assertNotIn(old["id"], walked, "history below the floor never reaches the predicate")
+
     def test_a_later_generation_cuts_at_its_own_spawn(self):
         self.seat("seat_added", "c2", self.ADDED)
         self.said(["c2"], "for the first occupant", self.SAID)
@@ -1367,15 +1380,16 @@ class KeepFilter(unittest.TestCase):
                     for eid, stamp in rows:
                         with self.subTest(group=group, floor=floor, window=window, row=eid):
                             want = bridge.is_mail_for({"id": eid, "ts": stamp, "to": to}, "c1", since, named)
-                            self.assertEqual(bridge._keep_for("c1", since, named, set())(to[0], eid, stamp), want)
-                            self.assertEqual(bridge._keep_for("c1", since, named, set(), below=True)(to[0], eid, stamp), not want)
-        early = ("room:40", ts(-50))                                            # before the floor, inside the named window
+                            when = bridge.epoch_of({"ts": stamp})               # what mail_where hands keep
+                            self.assertEqual(bridge._keep_for("c1", since, named, set())(to[0], eid, when), want)
+                            self.assertEqual(bridge._keep_for("c1", since, named, set(), below=True)(to[0], eid, when), not want)
+        early = ("room:40", base - 50)                                          # before the floor, inside the named window
         self.assertTrue(bridge._keep_for("c1", base, base - 100, set())("c1", *early))
         self.assertFalse(bridge._keep_for("c1", base, base - 100, set())("@ENG", *early))
         self.assertFalse(bridge._keep_for("c1", base, base - 100, set())("room", *early))
-        self.assertEqual([bridge._keep_for("c1", same, None, set())("c1", f"room:{n}", ts(0)) for n in (49, 50, 51)],
+        self.assertEqual([bridge._keep_for("c1", same, None, set())("c1", f"room:{n}", base) for n in (49, 50, 51)],
                          [False, False, True])
-        self.assertFalse(bridge._keep_for("c1", bridge.NO_CUTOFF, None, {"room:60"})("c1", "room:60", ts(30)))   # delivered: never read
+        self.assertFalse(bridge._keep_for("c1", bridge.NO_CUTOFF, None, {"room:60"})("c1", "room:60", base + 30))  # delivered: never read
 
 
 class EpochParse(unittest.TestCase):
@@ -1406,7 +1420,7 @@ class EpochParse(unittest.TestCase):
             def strptime(cls, *args):
                 raise AssertionError("a canonical stamp reached strptime")
 
-        with mock.patch.object(bridge, "datetime", NoStrptime):
+        with mock.patch.object(clock, "datetime", NoStrptime):
             got = bridge._epoch_of_ts.__wrapped__("2026-12-05T13:25:09Z")
         self.assertEqual(got, self.by_strptime("2026-12-05T13:25:09Z"))
 

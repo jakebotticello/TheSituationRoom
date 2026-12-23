@@ -39,6 +39,20 @@
 profile = "present"
 hold_s = 120
 
+[[rule]]
+class = "api key env read"
+tool = ["Bash", "PowerShell"]
+command = '''(?:\$\{?(?:env:)?(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY)\b|%(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY)%|\benv:[\\/]*(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY)\b|\b(?:getenv|GetEnvironmentVariable)\s*\(\s*["'](?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY)["']|\b(?:environ|env)(?:\s*\[\s*["'](?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY)["']|\.get\s*\(\s*["'](?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY)["']|\.(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY)\b)|\b(?:printenv|set)\s+(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CODEX_API_KEY)\b)'''
+disposition = "deny"
+why = "provider API keys are launch credentials; no chair reads them from an environment"
+
+[[rule]]
+class = "api key env dump"
+tool = ["Bash", "PowerShell"]
+command = '''(?:^|[\s;&|(])["']?(?:[^\s"']*[\\/])?(?:printenv|env|set|export)(?:\.exe)?["']?\s*(?=$|[;&|)])|\b(?:Get-ChildItem|gci|dir|ls|Get-Item|gi)\s+(?:(?:-Path|-LiteralPath)\s+)?["']?env:(?:[\\/]*\*?)?["']?(?=\s|$|[;&|)])|\bGetEnvironmentVariables\s*\(|\b(?:print|pprint|dumps|log|dir|list|dict)\s*\(\s*(?:\w+\.)*(?:environ|env)\b'''
+disposition = "deny"
+why = "an environment dump can expose provider API keys inherited by this chair"
+
 
 # oc#108: Frame actions pass through Approvals.decide inside the room MCP handler.
 # Owner 10-3-26: the OC chair drives the cockpit window too, click included (it is the click's escalation target).
@@ -79,6 +93,19 @@ command = '(^|[\s;&|(])sudo(\s|$)'
 disposition = "deny"
 why = "sudo is denied in the room (the project's deny)"
 
+# P23-258 (orch ruling room:1406745): the Desk's index-only removal in one _scratch worktree, the paths read from a file under _scratch.
+# `rm --cached` never touches the working tree. Only this exact form lifts, ahead of `delete`: no -r, -f, --force, `--`, second
+# pathspec, `..` or chain; -C and the pathspec file both stay under _scratch. (?-i:) pins the flags, the command search being
+# case-insensitive. The checkout and worktrees roots are the @ROOT@ and @WT@ tokens (P49-10, P49-29), as in the branch-delete row below.
+[[rule]]
+class = "desk index removal"
+tool = ["Bash", "PowerShell"]
+holds = "DESK"
+simple = true
+command = '''^\s*git(\.exe)?\s+(?-i:-C)\s+@WT@[\\/][A-Za-z0-9_][A-Za-z0-9_-]*\s+rm\s+(?-i:--cached)\s+(?-i:--pathspec-from-file)=@ROOT@[\\/]_scratch[\\/](?![\w./-]*\.\.)[A-Za-z0-9_][A-Za-z0-9_./-]*\s*$'''
+disposition = "allow"
+why = "the Desk's index-only removal (git rm --cached) of paths listed in a file under _scratch, in a _scratch worktree; -r, -f, a second pathspec and any other rm still deny (P23-258, orch room:1406745)"
+
 [[rule]]
 class = "delete"
 tool = ["Bash", "PowerShell"]
@@ -110,6 +137,19 @@ lacks = "DESK"
 disposition = "deny"
 why = "Shell git push is denied: hand the commit to @DESK for mcp__room__push through the protected broker; no direct Git fallback."
 
+# P57-6 D2 (orch 1706550, revw 1706535/1706592): no chair contacts a remote from a shell. That SSH goes through the owner's SSH agent
+# and can prompt them (owner 876696; the 9-26 `git fetch --dry-run` prompt was the same). fetch and pull deny whatever their operand, since
+# a local first operand does not prove no network (submodule recursion). `remote update`, `remote show <name>` and `submodule update`
+# or `add` deny. ls-remote and clone keep one exit, a first operand that is a local path (drive letter, `/`, `./`, `../`), and a clone
+# with --recurse-submodules or --recursive denies even then. A bare remote name or no operand denies: a regex cannot read git config.
+# Above every allow row, like the push rows. Not here: the Steward's own fetch (steward_rules.toml, its isolated engine).
+[[rule]]
+class = "git remote"
+tool = ["Bash", "PowerShell"]
+command = '''\bgit(?:\.exe)?["']?(?:\s+(?:--(?:git-dir|work-tree|namespace|config-env|exec-path|super-prefix)\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|-[Cc]\s+(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+|--?[A-Za-z][\w-]*(?:=(?:[^\s"']|"[^"]*"|'[^']*'|"(?![^"]*")|'(?![^']*'))+)?))*\s+["']?(?:fetch\b|pull\b|remote(?:\s+(?:-v|--verbose))*\s+(?:update\b|show\s+[^\s;&|)\r\n])|submodule\s+(?:update|add)\b|ls-remote\b(?!(?:\s+--?[\w-]+(?:=\S+)?)*\s+["']?(?:[A-Za-z]:[\\/]|/|\.{1,2}[\\/])[^\s"']*(?=[\s;&|)"']|$))|clone\b(?:(?!(?:\s+--?[\w-]+(?:=\S+)?)*\s+["']?(?:[A-Za-z]:[\\/]|/|\.{1,2}[\\/])[^\s"']*(?=[\s;&|)"']|$))|[^;&|\r\n]*\s--recurs(?:e-submodules|ive)(?=[\s=;&|)]|$)))'''
+disposition = "deny"
+why = "Shell git fetch, pull, submodule update, remote update and remote show reach the remote and are denied, as are ls-remote and clone to anything but a local path: that SSH goes through the owner's SSH agent and can prompt them (owner 876696). The push broker pushes only; it offers no fetch or pull. Local state is git status, log and diff. Ask @OC if you need remote state."
+
 # oc#267 (OC room:280211): the main checkout carries untracked and modified files that are not the landing, so a sweep commit
 # puts the wrong bytes on main. A Desk commit names its paths; these refuse the forms that pick them for you.
 [[rule]]
@@ -136,6 +176,16 @@ tool = ["Bash", "PowerShell"]
 command = '''(?s)^(?=.*(?<![\w.])(python|pythonw|python3|py|runpy)(?!\w))(?=.*(?<!\w)switchboard_creds)'''
 disposition = "deny"
 why = "the switchboard credential CLI is the owner's own terminal only; no chair runs it, in any spelling"
+
+# The chair's apiKeyHelper (room/key_helper.py) prints the stored Anthropic key: Claude Code runs it, a chair never does (P54-30).
+# A fence, not a seal: the two tokens must appear, so test_key_helper, key_helper_receipts.jsonl and a command with no python token
+# stay as they were, and a spelling that never writes the name is not caught.
+[[rule]]
+class = "key helper"
+tool = ["Bash", "PowerShell"]
+command = '''(?s)^(?=.*(?<![\w.])(python|pythonw|python3|py|runpy)(?!\w))(?=.*(?<!\w)key_helper(?!\w))'''
+disposition = "deny"
+why = "the chair's API key helper prints the stored key and is run only by Claude Code; no chair runs it, in any spelling"
 
 # The Validator (oc#102, owner room:44088): every known test run asks VAL, ahead of the allows below. With no VAL
 # ready (none seated, capped or booting) the room denies it at once and never asks OC (approve._val_target).
@@ -273,18 +323,32 @@ command = '''(^|[\s;&|('"\\/])(python3?|py)(\.exe)?['"]?\s+(-[\w-]+\s+)*['"]?([^
 disposition = "deny"
 why = "a test run goes to @VAL: & 'C:/Program Files/Git/usr/bin/env.exe' [ROOM_RULES=<_scratch path>] SEAM_WT=<tree> python @ROOT_PATH@/tools/seam_run.py <modules>. Bash forms that ask VAL: SEAM_WT=<tree> python tools/seam_run.py <args> (no pipe, no run id); SEAM_WT=<_scratch/wt/name> SEAM_RUN_ID=<32 hex> python tools/seam_run.py room.tests.<module> [1-10 modules] (no pipe); or, with no SEAM_RUN_ID, python tools/seam_run.py <args> | grep [-v|-c|-i|-F|-E] <pattern>, then optionally | head -n N or | tail -n N. PowerShell forms: the same pipe with | Select-String <pattern> [-NotMatch], then optionally | Select-Object -First/-Last N"
 
-# The Steward opens the owner's TSaR Chrome profile (orch G61, owner room:746629): this one whole command, nothing else, for the Steward's
-# own chair (role STEW) in the Steward room holding Browser. Above `process` and Run Local because the first match wins. The profile name
-# has a space, so its inner double quotes stay: without them the native process sees two arguments (revw2 1141010, orch 1141665).
+# The Chrome Profile 4 launch the Steward once ran with no ask is retired (owner 1728835, SO16 Brave only): without its allow row the
+# default would let it through, so this one whole command, the old row's, is refused for the Steward's own chair. Nothing else is
+# named, so the throwaway headless-Chrome rows (Run Local) and the pid-scoped stop below are unchanged.
+[[rule]]
+class = "browser launch retired"
+tool = ["PowerShell"]
+room = ["steward"]
+holds = "STEW"
+command = '''^\s*Start-Process\s+(-FilePath\s+)?'C:\\Program Files\\Google\\Chrome\\Application\\chrome\.exe'\s+-ArgumentList\s+'--profile-directory="Profile 4"'\s*$'''
+disposition = "deny"
+why = "the Steward no longer opens Chrome: browser work runs in Brave, Profile 6 (owner 1728835, SO16); use the Brave launch"
+
+# The Steward opens Brave, the owner's browser (owner 1116708): their TSaR profile folder is Profile 6 (owner 1136628). This one whole command,
+# nothing else, for the Steward's own chair (role STEW) in the Steward room holding Browser; no wildcard on the path or the profile
+# (orch 1136872). Above `process` and Run Local because the first match wins. There is no Chrome launch row (owner 1728835).
+# The profile name has a space, so the inner double quotes stay: Start-Process joins -ArgumentList text unquoted, and without them the
+# native process would see two arguments (revw2 1141010).
 [[rule]]
 class = "browser launch"
 tool = ["PowerShell"]
 room = ["steward"]
 holds = "STEW"
 permission = "browser"
-command = '''^\s*Start-Process\s+(-FilePath\s+)?'C:\\Program Files\\Google\\Chrome\\Application\\chrome\.exe'\s+-ArgumentList\s+'--profile-directory="Profile 4"'\s*$'''
+command = '''^\s*Start-Process\s+(-FilePath\s+)?'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave\.exe'\s+-ArgumentList\s+'--profile-directory="Profile 6"'\s*$'''
 disposition = "allow"
-why = "the Steward opens Chrome on the owner's TSaR profile (Profile 4) so its browser tools have a window (orch G61)"
+why = "the Steward opens Brave on the owner's TSaR profile (Profile 6) so its browser tools have a window (orch G60/G61, owner 1136628)"
 
 # orch#314/#328 (owner 935869: the Steward may close any Chrome window): the Steward stops chrome.exe processes BY THE PIDS IT NAMES. The image is fixed
 # in the WMI filter, so the query returns nothing for another process; the pids are digits, at most 10; nothing chains. The stop is
@@ -332,14 +396,28 @@ why = "stopping only the Chromes on a throwaway profile under _scratch\\wt; clea
 # orch#62 (three hand approvals, note 512396), narrowed by orch#127: an engineer stops a throwaway http.server it started under any
 # _scratch\wt leaf, BY THE PIDS IT NAMES. The pids are digits in the WMI filter; the runtime filter is fixed in this pattern, so a caller
 # cannot edit what it selects: python.exe whose whole command line is `-m http.server <port> --bind 127.0.0.1 --directory <one wt leaf>`,
-# port not 8787, nothing trailing. A sweep of every chair's server is not expressible (it killed other chairs' runs).
+# or the same with <repo or wt leaf>/web/tests/serve.py for `-m http.server` (orch#562), port not 8787, nothing trailing. A sweep of
+# every chair's server is not expressible (it killed other chairs' runs).
 [[rule]]
 class = "run local"
 tool = ["PowerShell"]
 holds = "ENG"
-command = '''^\s*Get-CimInstance\s+Win32_Process\s+-Filter\s+"Name\s*=\s*'python\.exe'\s+AND\s+\(ProcessId\s*=\s*\d{1,7}(\s+OR\s+ProcessId\s*=\s*\d{1,7})*\)"\s*\|\s*Where-Object\s*\{\s*\$_\.CommandLine\s+-match\s+'\^\(\?:"\[A-Za-z\]:\[\^"\]\*\\\\python\\\.exe"\|\[A-Za-z\]:\[\^\\s"\]\*\\\\python\\\.exe\|python\(\?:\\\.exe\)\?\) -m http\\\.server \(\?!8787 \)\\d\{4,5\} --bind 127\\\.0\\\.0\\\.1 --directory \(\?:"@WT_RE@\[\\\\/\]\[\\w-\]\[\\w\.-\]\*"\|@WT_RE@\[\\\\/\]\[\\w-\]\[\\w\.-\]\*\)\$'\s*\}\s*\|\s*ForEach-Object\s*\{\s*Stop-Process\s+-Id\s+\$_\.ProcessId(\s+-Force)?\s*\}\s*$'''
+command = '''^\s*Get-CimInstance\s+Win32_Process\s+-Filter\s+"Name\s*=\s*'python\.exe'\s+AND\s+\(ProcessId\s*=\s*\d{1,7}(\s+OR\s+ProcessId\s*=\s*\d{1,7})*\)"\s*\|\s*Where-Object\s*\{\s*\$_\.CommandLine\s+-match\s+'\^\(\?:"\[A-Za-z\]:\[\^"\]\*\\\\python\\\.exe"\|\[A-Za-z\]:\[\^\\s"\]\*\\\\python\\\.exe\|python\(\?:\\\.exe\)\?\) \(\?:-m http\\\.server\|\(\?:@ROOT_RE@\|@WT_RE@\[\\\\/\]\[\\w-\]\[\\w\.-\]\*\)\[\\\\/\]web\[\\\\/\]tests\[\\\\/\]serve\\\.py\) \(\?!8787 \)\\d\{4,5\} --bind 127\\\.0\\\.0\\\.1 --directory \(\?:"@WT_RE@\[\\\\/\]\[\\w-\]\[\\w\.-\]\*"\|@WT_RE@\[\\\\/\]\[\\w-\]\[\\w\.-\]\*\)\$'\s*\}\s*\|\s*ForEach-Object\s*\{\s*Stop-Process\s+-Id\s+\$_\.ProcessId(\s+-Force)?\s*\}\s*$'''
 disposition = "allow"
-why = "stopping only the named pids, and only if each is a python.exe running exactly `-m http.server <port> --bind 127.0.0.1 --directory <one _scratch\\wt leaf>`; never port 8787 (orch#62, orch#127)"
+why = "stopping only the named pids, and only if each is a python.exe running exactly `-m http.server` or web/tests/serve.py with `<port> --bind 127.0.0.1 --directory <one _scratch\\wt leaf>`; never port 8787 (orch#62, orch#127, orch#562)"
+
+# orch#419 (P21-34 b): a visible, direct `python -m http.server` that is not the canonical loopback form above asks the Validator: a
+# non-loopback bind, a foreign or relative --directory, no --bind, a chained call, a quoted or absolute interpreter path, a `&` or `.` call
+# operator, a NAME=v prefix. The canonical form and the pid-named stop above match first. Not fenced by a raw regex: a server inside a shell
+# wrapper string (`bash -c`), `env`, `uv run`, `cmd /c`, a python option with a value before -m, aliases, a dynamically built command.
+# orch#562: every direct launch of web/tests/serve.py asks too, the loopback worktree form included (unmatched, a script run is allowed).
+[[rule]]
+class = "run local"
+tool = ["Bash", "PowerShell"]
+command = '''(^|[;&|(\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[&.]\s+)?(?:(?P<q>["'])[^"'\n]*?(?:py|python[\d.]*)(?:\.exe)?(?P=q)|(?:[^\s"';&|()]*[\\/])?(?:py|python[\d.]*)(?:\.exe)?)\s+(?:-[\w.]+\s+)*(?:-m\s+http\.server|["']?[^\s"';&|()]*web[\\/]tests[\\/]serve\.py["']?)(?:\s|$)'''
+disposition = "escalate"
+to = "@VAL"
+why = "Run Local: a static server for a page test (web/tests/serve.py, orch#562, or an http.server that is not the loopback form bound to a worktree under _scratch\\wt); the Validator approves it (orch#419, P21-34)"
 
 # orch#419 (P21-34 b): a visible, direct `python -m http.server` that is not the canonical loopback form above asks the Validator: a
 # non-loopback bind, a foreign or relative --directory, no --bind, a chained call, a quoted or absolute interpreter path, a `&` or `.` call
@@ -358,9 +436,9 @@ class = "process"
 tool = ["Bash", "PowerShell"]
 command = '(Stop-Process|taskkill|Invoke-(Cim|Wmi)Method|\.\s*(Terminate|Kill)\s*\(|(^|[\s;&|(])wmic(\.exe)?(\s|$)|schtasks(\.exe)?\s+/(end|delete|change)|(Stop|Unregister|Disable)-ScheduledTask|(^|\s)kill(\s|$)|Stop-Service)'
 disposition = "escalate"
-why = '''stopping a process or a scheduled task needs @OC (p3 §4.4, oc#267). To stop your own throwaway http.server under your worktrees root, for a chair holding ENG, this exact PowerShell passes with no ask, with your pid(s) in place of 1234 (find them with a read-only Get-CimInstance listing; orch#62, orch#127): Get-CimInstance Win32_Process -Filter "Name = 'python.exe' AND (ProcessId = 1234 OR ProcessId = 5678)" | Where-Object { $_.CommandLine -match '^(?:"[A-Za-z]:[^"]*\\python\.exe"|[A-Za-z]:[^\s"]*\\python\.exe|python(?:\.exe)?) -m http\.server (?!8787 )\d{4,5} --bind 127\.0\.0\.1 --directory (?:"@WT_RE_TEXT@[\\/][\w-][\w.-]*"|@WT_RE_TEXT@[\\/][\w-][\w.-]*)$' } | ForEach-Object { Stop-Process -Id $_.ProcessId }. For the Steward chair, in the Steward room, to stop Chrome by pid (orch#328; no `$`, which a Codex exec mangles): Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' AND (ProcessId = 1234 OR ProcessId = 5678)" | Invoke-CimMethod -MethodName Terminate'''
+why = '''stopping a process or a scheduled task needs @OC (p3 §4.4, oc#267). To stop your own throwaway http.server or web/tests/serve.py under your worktrees root, for a chair holding ENG, this exact PowerShell passes with no ask, with your pid(s) in place of 1234 (find them with a read-only Get-CimInstance listing; orch#62, orch#127): Get-CimInstance Win32_Process -Filter "Name = 'python.exe' AND (ProcessId = 1234 OR ProcessId = 5678)" | Where-Object { $_.CommandLine -match '^(?:"[A-Za-z]:[^"]*\\python\.exe"|[A-Za-z]:[^\s"]*\\python\.exe|python(?:\.exe)?) (?:-m http\.server|(?:@ROOT_RE_TEXT@|@WT_RE_TEXT@[\\/][\w-][\w.-]*)[\\/]web[\\/]tests[\\/]serve\.py) (?!8787 )\d{4,5} --bind 127\.0\.0\.1 --directory (?:"@WT_RE_TEXT@[\\/][\w-][\w.-]*"|@WT_RE_TEXT@[\\/][\w-][\w.-]*)$' } | ForEach-Object { Stop-Process -Id $_.ProcessId }. For the Steward chair, in the Steward room, to stop Chrome by pid (orch#328; no `$`, which a Codex exec mangles): Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe' AND (ProcessId = 1234 OR ProcessId = 5678)" | Invoke-CimMethod -MethodName Terminate'''
 
-# oc#267 (owner 10-7): a plain GET (curl, wget, Invoke-WebRequest, WebFetch, WebSearch, git fetch) is allowed. Anything that
+# oc#267 (owner 10-7): a plain GET (curl, wget, Invoke-WebRequest, WebFetch, WebSearch) is allowed; a shell git fetch is not (P57-6 D2, above). Anything that
 # sends data out asks: a body, a form, an upload, a non-GET method, or a remote shell or copy. These sit above every allow.
 # The short-flag class before [dFT] is curl's NO-argument flags: a flag that takes one (-o) swallows the rest of its cluster as
 # the argument, so `-oFile.txt` is a download, not -F.
@@ -421,7 +499,7 @@ why = "a Codex chair asks to open one https origin in Chrome; if you accept, the
 # The Steward's browser (orch G60,owner room:745965, 746629: "That's profile 4, TSaR"): the Steward's own chair, in the Steward room
 # only, runs node_repl with Browser and no ask. `room` is the daemon's own boot identity (config.PROJECT), `holds` the STEW role (the
 # Steward's chair is `stew`, so the rule keys on the role, not an id) and `permission` the owner's grant: all three must
-# hold, so tsar's OC (other room) and any other Steward-room chair keep the escalate row below. Same rows launch the Chrome profile
+# hold, so tsar's OC (other room) and any other Steward-room chair keep the escalate row below. Same rows launch the Brave profile
 # it drives with one whole-command Start-Process (G61).
 [[rule]]
 class = "browser js"

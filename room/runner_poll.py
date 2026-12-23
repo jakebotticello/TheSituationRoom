@@ -3,6 +3,7 @@ not a read-path shortcut). Every INTERVAL_S it checks each submitted nonce that 
 logs ONE allowlisted `system` event (dedup on the nonce, so a later reread never double-logs); nothing back after
 NO_RESULT_S logs `no_result` once. A privileged update gets a room receipt whether or not a chair ever calls `read`.
 """
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -21,30 +22,44 @@ def _epoch(iso_ts):
 class RunnerPoll:
     def __init__(self, log, store, arc):
         self.log, self.store, self.arc = log, store, arc
+        self._lock = threading.Lock()
+        self._floors = {kind: 0 for kind in ("runner_submit", "runner_result", "runner_no_result")}
+        self._pending, self._closed = {}, set()
 
-    def _submitted(self):
-        """{nonce: its submission ts} off every runner_submit event on this arc."""
-        out = {}
-        for ev in self.log.by_kind("runner_submit", arc=self.arc):
-            meta = ev.get("meta")
-            if isinstance(meta, dict) and isinstance(meta.get("nonce"), str):
-                out[meta["nonce"]] = ev["ts"]
-        return out
+    def _sync(self):
+        """Fold new runner events and return a copy of the pending submissions. A failed read advances nothing."""
+        with self._lock:
+            submitted = self.log.by_kind("runner_submit", arc=self.arc, floor_rowid=self._floors["runner_submit"])
+            if not submitted and not self._pending:
+                return {}
+            rows = {"runner_submit": submitted}
+            for kind in ("runner_result", "runner_no_result"):
+                rows[kind] = self.log.by_kind(kind, arc=self.arc, floor_rowid=self._floors[kind])
+            # Finish every read before changing either the floors or their folded state.
+            for kind in ("runner_result", "runner_no_result"):
+                for ev in rows[kind]:
+                    meta = ev.get("meta")
+                    if isinstance(meta, dict) and isinstance(meta.get("nonce"), str):
+                        self._closed.add(meta["nonce"])
+                        self._pending.pop(meta["nonce"], None)
+            for ev in submitted:
+                meta = ev.get("meta")
+                if isinstance(meta, dict) and isinstance(meta.get("nonce"), str) and meta["nonce"] not in self._closed:
+                    self._pending[meta["nonce"]] = ev["ts"]
+            for kind, events in rows.items():
+                if events:
+                    self._floors[kind] = events[-1]["source"]["rowid"]
+            return dict(self._pending)
 
-    def _logged(self, kind):
-        """The nonces `kind` (runner_result | runner_no_result) has already been logged for, on this arc."""
-        return {ev["meta"]["nonce"] for ev in self.log.by_kind(kind, arc=self.arc)
-               if isinstance(ev.get("meta"), dict) and isinstance(ev["meta"].get("nonce"), str)}
+    def owed(self):
+        """-> the nonces submitted on this arc and not yet closed by a logged `runner_result` or `runner_no_result` (the terminal events
+        pass_ writes). Whatever the log cannot answer raises: the park gate reads that as unknown, never as none owed."""
+        return list(self._sync())
 
     def pass_(self, now=None, reader=runner.read):
         now = time.time() if now is None else now
-        submitted = self._submitted()
-        if not submitted:
-            return
-        done = self._logged("runner_result") | self._logged("runner_no_result")
+        submitted = self._sync()
         for nonce, ts in submitted.items():
-            if nonce in done:
-                continue
             result = None
             try:
                 result = reader(nonce)

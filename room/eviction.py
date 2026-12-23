@@ -17,7 +17,7 @@ mail from the hot set, so the mail trim pauses while any migration is open, by m
 replay (`_open_migrations` reads the log first, so the replay cannot evict what an open carry later needs); migrate.start
 refuses outright once mail has been evicted.
 """
-from . import batches, ledger, projections, receipts, steward
+from . import batches, deskfold, ledger, projections, receipts, steward
 from .store import MAIL
 
 MANIFEST_CAP = 50       # hot handoff manifests (~55 KB each: a phase snapshot); the readers pick by the fold and read an old one from SQLite
@@ -37,9 +37,13 @@ PLAN = (("delivered", "delivered", projections._Delivered),
         ("batches.batch_acked", "batch_acked", batches._Closed),
         ("batches.batch_sent", "batch_sent", batches._Sent),
         ("batches.item", "item", batches._Items),           # a Codex chair's own output (store.own_output)
-        ("batches.turn", "turn", batches._Completed))
+        ("batches.turn", "turn", batches._Completed),
+        ("notes", ledger.EVENT, ledger._Notes),             # P55-3 rank 3: a note's text is read back for the rows shown
+        ("booted", "booted", projections._Booted))          # P55-3 rank 8: the newest ack's docs are read back by id
 # meta.event kinds that no reader walks (approve.py writes them; the overrule reads approvals from SQLite): capped, no fold.
-CAPPED = ("approval", "ran", "ignition", "wake_held", "mediated")   # G98: the last three are write-only system rows (no bucket reader)
+CAPPED = ("approval", "ran", "ignition", "wake_held", "mediated", "claude_turn", "tool_time", "steward_read",   # G98: ignition, wake_held and mediated are write-only system rows (no bucket reader); P54-3c: claude_turn too, the tracker reads SQLite; P54-19: tool_time too; P55-3 rank 5: steward_read, which no reader asks for by name
+          "approval_pending",   # P55-3 rank 8: a permission call's record is its approval_calls row, so nothing reads this event's dict back by name
+          "phase_rule")         # P55-3 rank 9: phases.py reads SQL, and ledger._cleared reads the log's event-name index
 # meta.event kinds that are also mail (a chair's say, filed under MAIL and its own key): capped with no fold, and evicted
 # from both buckets (Store.cap paired). final_response's one reader, handoff_status.evidence, reads SQLite (G98).
 CAPPED_MAIL = ("final_response",)
@@ -90,6 +94,7 @@ def register(store, log):
     if _open_migrations(log):
         store.hold_eviction(MAIL, REPLAY_HOLD)
     store.register_fold("mail", MAIL, projections._Mail, cap=MAIL_CAP, hysteresis=MAIL_HYSTERESIS)
+    store.register_fold("desk", ("desk",), deskfold.DeskFold)          # P55-8 1b.1: uncapped, nothing evicts a desk row yet
 
 
 def settle(store):

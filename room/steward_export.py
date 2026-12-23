@@ -14,7 +14,7 @@ import time
 
 from pushbroker import policy
 
-from . import approval_overrule, board, desk, handoff_status, ledger, roomconfig
+from . import approval_overrule, board, desk, handoff_status, ledger, projections, roomconfig
 from .roles import OWNER_ROLES, is_owner
 
 CLOCK = time.monotonic     # the one clock the timings read; a test injects its own
@@ -495,7 +495,7 @@ def brief(store, arc, room_id, mode=None, phases=None, timings=None):
         return [p for p in rows[:30] if p is not None]
 
     def asks_section():
-        rows = [r for r in desk.build_desk(store.all_events())[0] if r.get("arc") == arc][:20]
+        rows = [r for r in desk.desk_rows(*desk.open_set(store)) if r.get("arc") == arc][:20]
         out = []
         for r in rows:
             ask = project(r, ASK, f"asks[{r.get('id')}]", problems)
@@ -550,10 +550,11 @@ def roots_check(section, entry, boot_id, code_ref):
     return True, ""
 
 
-def state(store, arc, mode=None, requests=None, overrules=None, timings=None, roots=None):
+def state(store, arc, mode=None, requests=None, overrules=None, timings=None, roots=None, park=None):
     """Per-record field projections. `requests`: a callable returning the request records; `overrules`: Overrules (its Desk list is the
     safe approval preview: ids, hashes never, no call). Sections not served yet are named in `not_served`. `timings`: as in brief.
-    `roots`: the daemon's {room_id, boot_id, code_ref, home, chairs, state}, projected through ROOTS (roots_check reads it)."""
+    `roots`: the daemon's {room_id, boot_id, code_ref, home, chairs, state}, projected through ROOTS (roots_check reads it).
+    `park`: a callable returning the park gate's block (room/park_gate.py); with none, the section says so and a park is refused."""
     cfg, problems = roomconfig.current(), []
 
     def seats_section():
@@ -586,14 +587,13 @@ def state(store, arc, mode=None, requests=None, overrules=None, timings=None, ro
             return {"unknown": "the roster has not been built yet"}
         out = []
         # P46 `booted`: true only when the log holds this generation's accepted boot ack (the room's own `booted` event, which only
-        # occupancy.boot_ack writes), read from the event's own bucket (`booted` is not a capped kind, eviction.py CAPPED). False reads
-        # "no such record in that bucket now": a seat whose ack the store no longer holds would read false, not proved unbooted.
-        acked = {((e.get("meta") or {}).get("chair"), (e.get("meta") or {}).get("generation")) for e in store.bucket(("event", "booted")) if e.get("arc") == arc}
+        # occupancy.boot_ack writes), asked of the booted fold, which every such event fed whether or not it is still in memory.
+        seen = projections.booted(store)
         for r in rows:
             rec = {"chair": r.get("chair"), "arc": r.get("arc"), "state": r.get("state"), "presence": r.get("presence"),
                    "generation": r.get("generation"), "vendor": r.get("vendor"), "occupant_pid": r.get("pid"),
                    "occupant_model": r.get("model"), "occupant_workspace": r.get("cwd"), "spawned_at": r.get("spawned_at"),
-                   "booted": (r.get("chair"), r.get("generation")) in acked}
+                   "booted": r.get("generation") in seen.generations.get((arc, r.get("chair")), ())}
             row = project(rec, SEATING, f"seating[{r.get('chair')}]", problems)
             if row is not None:
                 row["roles"] = list(cfg.roles_of(r.get("chair")))
@@ -669,6 +669,7 @@ def state(store, arc, mode=None, requests=None, overrules=None, timings=None, ro
            "requests": _section("requests", requests_section, problems, timings),
            "failures": _section("failures", failures_section, problems, timings),
            "approvals": _section("approvals", approvals_section, problems, timings), "usage": _section("usage", usage_section, problems, timings),
+           "park": (_section("park", park, problems, timings) if park is not None else {"unknown": "this daemon reports no park block"}),
            "not_served": NOT_SERVED}
     out["problems"] = problems[:40]
     return _fit(scrub(out), STATE_BYTES, ("requests", "failures", "approvals", "lifecycle", "seating", "seats", "role_limits"))
@@ -737,13 +738,10 @@ def _anchor_read(store, arc, params, problems):
             return {"arc": arc, **why}
     elif not (isinstance(chair, str) and chair in cfg.chairs and cfg.arc_of(chair) in (None, arc)):
         raise ValueError("read anchor takes the name of a chair of this room")
-    ack = None
-    for e in store.bucket(("event", "booted")):                  # uncapped, first-sight order: the later of two acks in one generation wins (a resumed generation can ack a new manifest)
-        m = e.get("meta") or {}
-        if e.get("arc") == arc and m.get("chair") == chair and type(m.get("generation")) is int and (ack is None or m["generation"] >= ack["generation"]):
-            ack = m
-    if ack is None:
+    newest = projections.booted(store).newest.get((arc, chair))
+    if newest is None:
         return {"arc": arc, "chair": chair, "unknown": "no accepted boot ack for this chair in the log"}
+    ack = store.get(newest[2])["meta"]                          # the one event read back
     docs = [d for d in (project(d, ANCHOR_DOC, f"anchor.docs[{i}]", problems) for i, d in enumerate(ack.get("docs") or ())
                         if isinstance(d, dict)) if d is not None]
     if not docs:

@@ -82,6 +82,6 @@ test("the page mounts the card in the Steward-only ribbon slot, painted with the
   assert.match(page, /<div id="stewardRulings" class="steward-slot" hidden><\/div>/);
   assert.match(page, /rulingsCard\.init\(\{api, room, active: inStewardWindow, repaint: \(\) => paintStewardRulings\(\)\}\)/);
   assert.match(page, /rulingsSlot\.hidden = !inStewardWindow\(\);[^]*rulingsCard\.cardHtml\(rulings\.view\(\), fmtDateTime\)/);
-  assert.match(css, /html\[data-window="steward"\] \.status-ribbon \{ grid-template-columns: repeat\(6, minmax\(0, 1fr\)\); \}/);      // P38-9: six cards, Rulings fourth
+  assert.match(css, /html\[data-window="steward"\] \.status-ribbon \{ display: grid; grid-template-columns: repeat\(auto-fit, minmax\(11rem, 1fr\)\); \}/);      // P38-9: six cards, Rulings fourth
   assert.match(css, /html\[data-window="steward"\] #stewardRulings \{ order: 4; \}/);
 });

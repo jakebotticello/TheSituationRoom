@@ -8,7 +8,8 @@ scratch/
 poop/
 
 node_modules/
-vendor/
+vendor/*
+!vendor/tzdata/
 __pycache__/
 # the room's durable log and runtime state - never committed, never in _scratch
 state/

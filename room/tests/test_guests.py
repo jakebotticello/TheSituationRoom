@@ -312,7 +312,8 @@ class Tools(Base):
         _, token = self.add()
         self.add("chatgpt")
         for ok in ("cc1", ["cc1", "cc2"], "jake", "@OC", "chatgpt", "room", ["cc1", "room"]):
-            self.assertFalse(self.result("cowork", token, "say", {"to": ok, "body": "x"})["isError"], ok)
+            args = {"to": ok, "body": "x", **({"alert": True} if ok == "jake" else {})}      # P57-5: a routine say to the owner is refused
+            self.assertFalse(self.result("cowork", token, "say", args)["isError"], ok)
         before = len(self.store.all_events())
         for bad in ("all", "huddle", "phone", "cc1.prev", "cowork", "nobody", "@ENG2", "OC", ["cc1", "all"]):
             res = self.result("cowork", token, "say", {"to": bad, "body": "x"})
@@ -754,6 +755,65 @@ class GuestTool(Base):
         self.assertEqual(c["env"]["ROOM_ID"], config.PROJECT)
         self.assertEqual(set(c["env"]), {"PYTHONPATH", "ROOM_ID"})
 
+    def installed(self, launcher=True):
+        """A fake installed room: <app>/<sha>/INSTALLED_REF and, unless told otherwise, the published <app>/guest_stdio.py."""
+        version = self.dir / "app" / ("a" * 40)
+        version.mkdir(parents=True, exist_ok=True)               # a test may call this twice (launcher missing, then present)
+        (version / "INSTALLED_REF").write_text("a" * 40, encoding="ascii")
+        if launcher:
+            (self.dir / "app" / "guest_stdio.py").write_text("# launcher\n", encoding="utf-8")
+        return mock.patch.object(config, "REPO", version)
+
+    def test_an_installed_room_names_the_published_launcher_and_no_release_folder(self):
+        with self.installed():
+            c = guests_mod.Guests.connector("cowork")
+        self.assertEqual(c["args"], [str(self.dir / "app" / "guest_stdio.py"), "cowork"])
+        self.assertEqual((c["command"], c["env"]), (sys.executable, {"ROOM_ID": config.PROJECT}))
+        self.assertNotIn("a" * 40, json.dumps(c))                      # no PYTHONPATH, so no sha anywhere in the entry
+
+    def test_an_installed_room_with_no_launcher_or_an_unreadable_marker_refuses_by_name_and_never_the_old_pin(self):
+        with self.installed(launcher=False), self.assertRaisesRegex(guests_mod.GuestError, "no published guest launcher"):
+            guests_mod.Guests.connector("cowork")
+        with self.installed(), mock.patch.object(pathlib.Path, "stat", side_effect=PermissionError), \
+                self.assertRaisesRegex(guests_mod.GuestError, "INSTALLED_REF cannot be read"):
+            guests_mod.Guests.connector("cowork")
+
+    def test_the_marker_and_launcher_names_match_the_installer_that_publishes_them(self):
+        from room import install
+        self.assertEqual((guests_mod.INSTALLED_MARKER, guests_mod.LAUNCHER), (install.MARKER, install.GUEST_LAUNCHER))
+
+    def test_the_connector_op_returns_a_live_guests_entry_and_mints_rotates_and_logs_nothing(self):
+        _, token = self.add()
+        path, rows, added = self.dir / "guests" / "cowork.token", self.guests.rows(), self.events("guest_added")
+        with self.installed():
+            status, body = self.owner("/api/guests", {"op": "connector", "name": "cowork"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(set(body), {"guest", "fingerprint", "connector"})
+        self.assertIsNone(body["fingerprint"])
+        self.assertEqual(body["connector"]["args"], [str(self.dir / "app" / "guest_stdio.py"), "cowork"])
+        self.assertNotIn(token, json.dumps(body))
+        self.assertEqual((path.read_text(encoding="utf-8").strip(), self.guests.rows(), self.events("guest_added")), (token, rows, added))
+
+    def test_the_connector_op_refuses_a_revoked_or_unknown_guest_and_an_extra_key_by_name(self):
+        self.add()
+        self.guests.revoke("cowork")
+        for body in ({"op": "connector", "name": "cowork"}, {"op": "connector", "name": "nobody"}):
+            with self.subTest(body=body):
+                status, out = self.owner("/api/guests", body)
+                self.assertEqual(status, 400, out)
+                self.assertIn("not a live guest", json.dumps(out))
+        status, out = self.owner("/api/guests", {"op": "connector", "name": "cowork", "token": "x"})
+        self.assertEqual(status, 400)
+        self.assertIn("connector", json.dumps(out))                  # the 400 names the ops, one of which is connector
+
+    def test_an_add_on_an_installed_room_with_no_launcher_still_adds_and_says_the_entry_could_not_be_built(self):
+        with self.installed(launcher=False):
+            status, body = self.owner("/api/guests", {"op": "add", "name": "cowork"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["guest"]["name"], "cowork")
+        self.assertNotIn("connector", body)
+        self.assertIn("no published guest launcher", body["connector_error"])
+
     def test_an_oc_revokes_and_the_guests_next_call_is_refused(self):
         _, token = self.add()
         self.result("cowork", token, "inbox")                            # it works until the revoke
@@ -985,6 +1045,7 @@ class UnseatReseat(Base):
         self.assertTrue((self.dir / "guests" / "cowork.token").exists())
 
 
+CAP_ERR = "Error: failed to queue session message: thread/queue/add failed: queue cannot contain more than 100 submissions (code -32600)"
 THREAD ="01a106c9-00ec-7511-a354-eb94cabc9083"
 OTHER_THREAD = "01a106c9-00ec-7511-a354-eb94cabc9084"
 
@@ -1219,7 +1280,7 @@ class Join(Base):
         self.assertIsNone(self.wake_row(), "no malformed try armed anything")
         self.assertEqual(self.claim("cowork", wake=self.wake())[0], 200)
 
-    # ---- a Codex guest's join: the thread the guest named, armed only when its rollout file is on this machine
+    # ---- a Codex guest's join: the thread the guest named, armed with or without a rollout file on this machine
     def codex_sessions(self, rollout=True):
         folder = self.dir / "codex_sessions"
         (folder / "2026" / "11").mkdir(parents=True, exist_ok=True)
@@ -1238,17 +1299,16 @@ class Join(Base):
         set_event = self.events_of("guest_wake_set")[-1]
         self.assertEqual((set_event["by"], set_event["source"], set_event["thread"]), ("join", "join", THREAD))
 
-    def test_a_codex_thread_with_no_rollout_arms_nothing_keeps_the_wake_in_force_and_tells_oc(self):
+    def test_a_codex_thread_with_no_rollout_arms_codex_queue_too(self):
         self.codex_sessions(rollout=False)
         self.add()
         out = self.claim("cowork", wake={"kind": "codex_queue", "thread": THREAD})[1]
-        self.assertEqual((out["wake"]["armed"], out["wake"]["effective"]), (False, {"kind": "self_armed"}))
-        self.assertIn("no Codex session file", out["wake"]["reason"])
-        self.assertIsNone(self.wake_row())
-        self.assertEqual(len(self.events_of("guest_wake_unarmed")), 1)
-        self.guests.set_wake("cowork", "claude_remote", by="oc", session=self.SESSION)
-        out = self.claim("cowork", wake={"kind": "codex_queue", "thread": THREAD})[1]
-        self.assertEqual(out["wake"]["effective"], {"kind": "claude_remote", "session": self.SESSION}, "a rejoin that cannot arm changes nothing")
+        self.assertEqual((out["wake"]["armed"], out["wake"]["effective"]), (True, {"kind": "codex_queue", "thread": THREAD}))
+        self.assertIs(out["wake"]["no_rollout"], True, "the join reply warns on this; with a rollout the key is absent")
+        self.assertEqual(self.events_of("guest_wake_unarmed"), [])
+        out = self.claim("cowork", wake={"kind": "unarmed", "why": "no thread was given"})[1]
+        self.assertNotIn("no_rollout", out["wake"], "only an armed codex_queue join carries it")
+        self.assertEqual(out["wake"]["effective"], {"kind": "codex_queue", "thread": THREAD}, "a rejoin that cannot arm changes nothing")
 
     def test_a_codex_join_wake_takes_exactly_a_lowercase_thread(self):
         self.codex_sessions()
@@ -1310,7 +1370,7 @@ class Wake(Base):
     def setUp(self):
         super().setUp()
         codex_pin.use(self)
-        self.now, self.calls, self.rc = [1000.0], [], 0
+        self.now, self.calls, self.rc, self.err = [1000.0], [], 0, "boom"
         self.sessions = self.dir / "sessions"
         self.sessions.mkdir()
         self.guests.run = self.fake
@@ -1321,7 +1381,7 @@ class Wake(Base):
 
     def fake(self, argv, **kw):
         self.calls.append((argv, kw))
-        return mock.Mock(returncode=self.rc, stderr="boom" if self.rc else "", stdout="")
+        return mock.Mock(returncode=self.rc, stderr=self.err if self.rc else "", stdout="")
 
     def mail(self, to="chatgpt"):
         return db.record(self.log, self.store, frm="cc1", to=[to], kind="say", arc=ARC, body="x")["id"]
@@ -1413,7 +1473,7 @@ class Wake(Base):
             self.assertEqual(self.events("guest_wake")[-1]["at"], self.now[0])
         self.assertEqual(self.events("guest_wake")[-1]["covered"], [first])
 
-    def test_a_codex_nudge_holds_while_no_activity_is_observed_since_it_across_a_restart(self):
+    def test_a_codex_nudge_holds_while_its_rollout_shows_no_activity_since_it_across_a_restart(self):
         self.mail()
         self.guests.wake_pass()
 
@@ -1421,14 +1481,73 @@ class Wake(Base):
             for _ in range(4):
                 self.now[0] += guests_mod.WAKE_REARM_S
                 guests.wake_pass()
-        intervals(self.guests)                              # no rollout file
         self.activity(999.0)                                # last written before the nudge
         intervals(self.guests)
-        blind = self.restarted()
-        blind.sessions = mock.Mock(rglob=mock.Mock(side_effect=OSError("denied")))
-        intervals(blind)                                    # the rollout will not read
         intervals(self.restarted())
         self.assertEqual(len(self.calls), 1)
+
+    def test_with_no_readable_rollout_a_codex_nudge_goes_again_once_per_timeout_across_a_restart(self):
+        def blind():
+            guests = self.restarted()
+            guests.sessions = mock.Mock(rglob=mock.Mock(side_effect=OSError("denied")))
+            return guests
+        self.mail()
+        self.guests.wake_pass()
+        for expected, build in ((2, self.restarted), (3, blind)):     # no rollout file, then one that will not read
+            guests = build()
+            self.now[0] += guests_mod.WAKE_REARM_S - 1
+            guests.wake_pass()
+            self.assertEqual(len(self.calls), expected - 1, "inside the interval: still outstanding")
+            self.now[0] += 1
+            guests.wake_pass()
+            guests.wake_pass()
+            self.assertEqual(len(self.calls), expected)
+
+    def test_park_is_held_by_a_recent_call_or_a_turn_in_progress_and_by_neither_once_past_its_window(self):
+        self.assertIsNone(self.guests.park_hold("chatgpt"), "registered is not in use")
+        self.guests.last_seen["chatgpt"] = self.now[0] - guests_mod.WAKE_REARM_S + 1
+        self.assertIn("called this room", self.guests.park_hold("chatgpt"))
+        self.guests.last_seen["chatgpt"] -= 1
+        self.assertIsNone(self.guests.park_hold("chatgpt"))
+        self.activity(self.now[0] - guests_mod.WAKE_QUIET_S + 1)
+        self.assertEqual(self.guests.park_hold("chatgpt"), "is mid-turn")
+        self.activity(self.now[0] - guests_mod.WAKE_QUIET_S)
+        self.assertIsNone(self.guests.park_hold("chatgpt"))
+        self.guests.path.write_text("{", encoding="utf-8")
+        with self.assertRaises(guests_mod.GuestError):
+            self.guests.park_hold("chatgpt")
+
+    def test_park_is_held_by_an_unread_codex_wake_past_the_rearm_time_and_released_at_the_stall_time(self):
+        self.mail()
+        self.guests.wake_pass()
+        self.activity(self.now[0] - guests_mod.WAKE_QUIET_S)    # quiet, and the thread has not run since the nudge
+        for age, held in ((0, True), (guests_mod.WAKE_REARM_S, True), (guests_mod.WAKE_STALL_S - 1, True), (guests_mod.WAKE_STALL_S, False)):
+            with self.subTest(age=age):
+                self.now[0] = 1000.0 + age
+                self.assertEqual(self.guests.park_hold("chatgpt"), "has an unread wake" if held else None)
+
+    def test_park_is_not_held_by_a_wake_that_ran_moved_thread_or_was_read(self):
+        def nudged():
+            self.mail()
+            self.guests.wake_pass()
+            self.activity(self.now[0] - guests_mod.WAKE_QUIET_S)
+            self.assertEqual(self.guests.park_hold("chatgpt"), "has an unread wake")
+        nudged()
+        self.activity(self.now[0] + 1)                      # the thread ran after the nudge, and has been quiet since
+        self.now[0] += guests_mod.WAKE_REARM_S
+        self.assertIsNone(self.guests.park_hold("chatgpt"))
+        self.groom.call("chatgpt", "inbox", {})
+        self.mail()
+        self.guests.wake_pass()                             # a new nudge, and the rollout (written before it) is quiet
+        self.assertEqual(self.guests.park_hold("chatgpt"), "has an unread wake")
+        self.groom.call("chatgpt", "inbox", {})
+        self.assertIsNone(self.guests.park_hold("chatgpt"), "read mail holds nothing")
+        self.mail()
+        self.guests.wake_pass()
+        self.assertEqual(self.guests.park_hold("chatgpt"), "has an unread wake")
+        other = THREAD[:-1] + ("0" if THREAD[-1] != "0" else "1")
+        self.guests.set_wake("chatgpt", "codex_queue", other, by="oc")
+        self.assertIsNone(self.guests.park_hold("chatgpt"), "a nudge queued on another thread holds nothing")
 
     def test_activity_after_a_codex_nudge_rearms_it_once_the_thread_is_quiet(self):
         self.mail()
@@ -1449,6 +1568,7 @@ class Wake(Base):
         self.assertEqual([argv[3] for argv, _ in self.calls], [THREAD, OTHER_THREAD])
 
     def test_an_hour_with_no_activity_tells_oc_once_per_nudge_across_a_restart(self):
+        self.activity(500.0)
         self.mail()
         self.guests.wake_pass()
         self.now[0] += 3599
@@ -1488,6 +1608,127 @@ class Wake(Base):
         for change in (cleared, repointed, reseated, lambda: self.activity(self.now[0] - 200, OTHER_THREAD)):
             an_hour_then(change)
         self.assertEqual((len(self.calls), self.events("guest_wake_stalled")), (5, []), "each change: a fresh nudge, no alert")
+
+    def capsays(self, store=None):
+        return [e for e in (store or self.store).all_events()
+                if (e.get("meta") or {}).get("event") == "guest_wake_capped" and e["kind"] == "say"]
+
+    def owned(self, by="cc1", name="owned", thread=OTHER_THREAD):
+        self.guests.add(name, by=by)
+        self.guests.set_wake(name, "codex_queue", thread, by="oc")
+        return name
+
+    def test_a_full_queue_is_named_once_to_oc_and_the_owner_and_never_queued_into_again_across_a_restart(self):
+        name = self.owned()
+        self.activity(500.0, OTHER_THREAD)              # a rollout that shows no run since
+        self.mail(name)
+        self.rc, self.err = 1, CAP_ERR
+        for _ in range(3):
+            self.guests.wake_pass()
+            self.now[0] += guests_mod.WAKE_RETRY_S
+        self.assertEqual(len(self.calls), 1, "one refused call, then none: a full queue is not three tries")
+        (say,) = self.capsays()
+        self.assertEqual(sorted(guests_mod.to_of(say)), ["cc1", "oc"])
+        self.assertIn("full queue (100 submissions)", say["body"])
+        self.assertIn("Owner: cc1.", say["body"])
+        self.assertEqual((self.events("guest_wake_failed"), self.events("guest_wake_gave_up")), ([], []))
+        self.assertEqual(self.events("guest_wake_capped")[0]["thread"], OTHER_THREAD)
+        again = self.restarted()
+        self.now[0] += guests_mod.WAKE_REARM_S * 2
+        again.wake_pass()
+        self.assertEqual((len(self.calls), len(self.capsays(again.store))), (1, 1), "the event is the ledger: a restart holds too")
+
+    def test_a_guest_whose_owner_is_not_a_chair_is_told_to_oc_alone_and_the_notice_says_so(self):
+        for by, name in (("jake", "chatgpt"), ("steward:abc123", "svc"), ("nobody", "unk")):
+            with self.subTest(by=by):
+                if name != "chatgpt":
+                    name = self.owned(by=by, name=name, thread=THREAD if by != "nobody" else OTHER_THREAD)
+                self.mail(name)
+                self.rc, self.err = 1, CAP_ERR
+                self.guests.wake_pass()
+        says = self.capsays()
+        self.assertEqual(len(says), 3)
+        for say in says:
+            self.assertEqual(guests_mod.to_of(say), ["oc"])
+            self.assertIn("Owner unresolved", say["body"])
+
+    def test_any_other_queue_failure_keeps_the_three_tries_and_the_generic_notice(self):
+        self.mail()
+        self.rc, self.err = 1, "thread/queue/add failed: session x is archived. (code -32600)"
+        for _ in range(4):
+            self.guests.wake_pass()
+            self.now[0] += guests_mod.WAKE_RETRY_S
+        self.assertEqual((len(self.calls), len(self.events("guest_wake_failed")), self.events("guest_wake_capped")), (3, 3, []))
+        self.assertEqual(len(self.events("guest_wake_gave_up")), 1)
+
+    def test_a_capped_thread_gets_one_try_after_new_activity_and_a_repeat_cap_does_not_alert_again(self):
+        self.mail()
+        self.rc, self.err = 1, CAP_ERR
+        self.guests.wake_pass()
+        self.activity(self.now[0] - 1)                                  # written before the cap: not new activity
+        self.now[0] += guests_mod.WAKE_REARM_S
+        self.guests.wake_pass()
+        self.assertEqual(len(self.calls), 1)
+        self.activity(self.now[0] + 1)
+        self.now[0] += guests_mod.WAKE_QUIET_S + 1
+        self.guests.wake_pass()
+        self.guests.wake_pass()
+        self.assertEqual((len(self.calls), len(self.events("guest_wake_capped")), len(self.capsays())), (2, 2, 1),
+                         "one more try for the activity, re-latched, still one alert")
+        self.rc = 0
+        self.activity(self.now[0] + 1)
+        self.now[0] += guests_mod.WAKE_QUIET_S + 1
+        self.guests.wake_pass()
+        self.guests.wake_pass()
+        self.assertEqual((len(self.calls), len(self.events("guest_wake"))), (3, 1), "a good try queues the line and clears the latch")
+
+    def test_a_reset_reseat_new_thread_or_cleared_mail_means_an_old_cap_holds_nothing_back(self):
+        self.mail()
+        self.rc, self.err = 1, CAP_ERR
+        self.guests.wake_pass()
+        self.assertEqual(len(self.calls), 1)
+        self.rc = 0
+        self.guests.set_wake("chatgpt", "codex_queue", THREAD, by="oc")        # reset, same thread
+        self.guests.wake_pass()
+        self.assertEqual(len(self.calls), 2)
+        self.rc = 1
+        self.guests.set_wake("chatgpt", "codex_queue", OTHER_THREAD, by="oc")   # new thread
+        self.guests.wake_pass()
+        self.assertEqual([argv[3] for argv, _ in self.calls], [THREAD, THREAD, OTHER_THREAD])
+        self.guests.revoke("chatgpt", by="oc", keep_name=True)                  # reseat: the cap was against the old session
+        self.now[0] += 5
+        self.guests.reseat("chatgpt", by="oc")
+        self.guests.set_wake("chatgpt", "codex_queue", OTHER_THREAD, by="oc")
+        self.guests.wake_pass()
+        self.assertEqual(len(self.calls), 4)
+        self.groom.call("chatgpt", "inbox", {})                                 # the capped mail is read, new mail arrives
+        self.mail()
+        self.guests.wake_pass()
+        self.assertEqual((len(self.calls), len(self.capsays())), (5, 4), "a new batch is tried at once and alerted")
+
+    def test_with_no_rollout_a_capped_thread_is_retried_once_per_timeout_and_alerts_once(self):
+        self.mail()
+        self.rc, self.err = 1, CAP_ERR
+        self.guests.wake_pass()
+        self.now[0] += guests_mod.WAKE_REARM_S - 1
+        self.guests.wake_pass()
+        self.assertEqual(len(self.calls), 1)
+        self.now[0] += 1
+        again = self.restarted()
+        again.wake_pass()
+        again.wake_pass()
+        self.assertEqual((len(self.calls), len(self.events("guest_wake_capped", again.store)), len(self.capsays(again.store))), (2, 2, 1))
+
+    def test_the_stall_notice_reaches_the_owner_too(self):
+        name = self.owned()
+        self.activity(500.0, OTHER_THREAD)
+        self.mail(name)
+        self.guests.wake_pass()
+        self.now[0] += guests_mod.WAKE_STALL_S
+        self.guests.wake_pass()
+        (say,) = [e for e in self.store.all_events() if (e.get("meta") or {}).get("event") == "guest_wake_stalled"]
+        self.assertEqual(sorted(guests_mod.to_of(say)), ["cc1", "oc"])
+        self.assertIn("Owner: cc1.", say["body"])
 
     def test_a_guest_wake_event_with_no_time_is_not_outstanding_for_the_same_batch_or_a_new_one(self):
         first = self.mail()

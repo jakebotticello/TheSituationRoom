@@ -137,18 +137,17 @@ for (const [w, h] of [[3856, 1048], [2688, 722]]) {
       declared: true, presence: 'room', activity: 'busy', task: {text: 'Task ' + i}}));
     room.emit('roster', room.state.roster); await new Promise((z) => setTimeout(z, 180));
     const grid = document.getElementById('workroomTiles');
+    const view = grid.closest('.view');
     const cards = [...grid.querySelectorAll('section.tile')].map((t) => ({
-      h: Math.round(t.getBoundingClientRect().height), selected: (() => { const b = t.querySelector('.seat-tab[aria-selected=true]');
-        return b && {id: b.querySelector('strong').textContent, state: b.querySelector('.tab-state').textContent,
-          task: b.querySelector('.tab-task').textContent}; })(),
-      body: Math.round(t.querySelector('.body')?.getBoundingClientRect().height || 0),
-      jump: !!t.querySelector('.jump')?.offsetParent}));
-    const compact = grid.classList.contains('short-cards');
+      id: t.querySelector('.seat-line strong')?.textContent, state: t.querySelector('.seat-state')?.textContent,
+      task: t.querySelector('.seat-task')?.textContent, clip: t.scrollWidth - t.clientWidth,
+      body: Math.round(t.querySelector('.body')?.getBoundingClientRect().height || 0)}));
+    const scrolls = view.scrollHeight > view.clientHeight;
     room.state.roster = prior; room.emit('roster', prior);
-    document.querySelector('[data-go="dashboard"]').click(); return {cards, compact}; })()`);
-  check("short Workroom role cards retain role, id, state and task while body and jump pill disappear",
-    short.compact && short.cards.length === 20 && short.cards.every((t) => t.h <= 90 && !t.body && !t.jump
-      && t.selected?.state === 'busy' && t.selected.task === `Task ${t.selected.id.slice(4)}`), short);
+    document.querySelector('[data-go="dashboard"]').click(); return {cards, scrolls}; })()`);
+  check("twenty Workroom roles each keep their seat's summary and a readable feed, unclipped, and the page scrolls",
+    short.scrolls && short.cards.length === 20 && short.cards.every((t) => t.body >= 200 && t.clip === 0
+      && t.state === 'busy' && t.task === `Task ${t.id.slice(4)}`), short);
   if (q.logs.length) { console.log(q.logs.join("\n")); fails++; }
   await q.close();
 }
@@ -170,8 +169,7 @@ check("dashboard Roster: each active window has role, name, state and its contex
 
 const tiles = await p.ev(`[...document.querySelectorAll('#workroomTiles section.tile')].map((t) => ({role: t.dataset.role,
   seat: t.dataset.seat, label: t.getAttribute('aria-label'), pop: t.querySelector('a.pop')?.getAttribute('href') || "",
-  tabs: [...t.querySelectorAll('.seat-tab')].map((b) => ({id: b.querySelector('strong').textContent,
-    state: b.querySelector('.tab-state').textContent, task: b.querySelector('.tab-task').textContent})),
+  tabs: [...t.querySelectorAll('.seat-tab')].map((b) => { const [id, state, task] = b.title.split(' · '); return {id, state, task}; }),
   hasSay: !!t.querySelector('[data-say]:not([hidden])'), sayPainted: t.querySelector('[data-say]')?.getBoundingClientRect().height > 0,
   picker: !!t.querySelector('.toolbar:not([hidden])'), pickerPainted: t.querySelector('.toolbar')?.getBoundingClientRect().height > 0}))`);
 check("Workroom: active fixture seats remain grouped by role with an informative tab per seat",
@@ -185,8 +183,7 @@ const readable = await p.ev(`(async () => { const {room} = await import('/web/ro
     .concat([{arc, instance: "cxv", seat: "CX", role: "REVIEW", label: "Codex seat", origin: "relay", presence: "relay", state: "vacant", activity: "idle",
       last_active_at: "2026-09-23T21:30:00-04:00", task: {text: "Make every seat readable", source: "board", key: "oc#6", at: "2026-09-23T21:49:00Z"}}]);
   room.emit("roster", room.state.roster); await new Promise((z) => setTimeout(z, 100));
-  const tabs = [...document.querySelectorAll('.seat-tab')].map((b) => ({id: b.querySelector('strong').textContent,
-    state: b.querySelector('.tab-state').textContent, task: b.querySelector('.tab-task').textContent}));
+  const tabs = [...document.querySelectorAll('.seat-tab')].map((b) => { const [id, state, task] = b.title.split(' · '); return {id, state, task}; });
   const out = {hiddenGone: !tabs.some((x) => x.id === 'c1'), tabs,
     showAll: document.querySelector('[data-show-all]').textContent, roles: [...document.querySelectorAll('#workroomTiles section.tile')].map((t) => t.dataset.role)};
   room.state.roster = prior; room.emit("roster", prior); await new Promise((z) => setTimeout(z, 100)); return out; })()`);
@@ -196,8 +193,7 @@ check("tiles: hidden test chairs disappear while role tabs show chair id, idle t
       && readable.tabs.some((x) => x.id === 'cxv' && /^idle since \d{2}:\d{2}$/.test(x.state) && x.task === 'Make every seat readable'), readable);
 
 const showAll = await p.ev(`(async () => { const b = document.querySelector('[data-show-all]'); b.click(); await new Promise((z) => setTimeout(z, 80));
-  const shown = [...document.querySelectorAll('.seat-tab')].map((x) => ({id: x.querySelector('strong').textContent,
-    state: x.querySelector('.tab-state').textContent, task: x.querySelector('.tab-task').textContent}));
+  const shown = [...document.querySelectorAll('.seat-tab')].map((x) => { const [id, state, task] = x.title.split(' · '); return {id, state, task}; });
   b.click(); return {shown, label: b.textContent}; })()`);
 check("tiles: show all never resurrects a vacant chair and toggles back to the active-room default",
       !showAll.shown.some((x) => x.id === "c1" && x.state === "vacant") && showAll.label === "show all", showAll);
@@ -366,11 +362,15 @@ check("workspace: non-finite, non-numeric, zero, and negative saved shares fall 
 
 // P21-67: Projects is the Steward's own page framed (its origin from GET /api/rooms, no room-level forms), and the picker lists active rooms only.
 const projectsPane = await p.ev(`(async () => {
+  // Projects frames the Steward only while it is the view shown (F4/P55-6), so open it, read, and go back to the dashboard.
+  document.querySelector('.nav-item[data-go="projects"]').click();
   const deadline = performance.now() + 5000;
   let frame;
   while (performance.now() < deadline && !(frame = document.querySelector('#view-projects iframe'))) await new Promise((done) => setTimeout(done, 100));
   const picker = [...document.querySelector('#arc').options].map((option) => option.value);
-  return {src: frame?.getAttribute('src'), forms: document.querySelectorAll('#view-projects form, [data-create]').length, picker}; })()`);
+  const result = {src: frame?.getAttribute('src'), forms: document.querySelectorAll('#view-projects form, [data-create]').length, picker};
+  document.querySelector('.nav-item[data-go="dashboard"]').click();
+  return result; })()`);
 check("Projects: the panel frames the Steward origin from /api/rooms with no room-level forms, and the picker lists active rooms only",
       projectsPane.src === 'about:blank' && projectsPane.forms === 0 && projectsPane.picker.join() === 'tsar,kestrel', projectsPane);   // about:blank is fixtures.js's steward
 
@@ -406,6 +406,36 @@ await p.close();
   if (p.logs.length) { console.log("PAGE CONSOLE:\n" + p.logs.join("\n")); fails++; }
   await p.close();
 }
+// P54-2: a monitor with no saved workspace and a window under 1700 starts at 30/33/37 so the OC conversation keeps a usable width, the 1080
+// boundary flips narrow mode on the same pixel as room.css, and a saved split (the 49-inch's) is never replaced. Each page is a fresh monitor key.
+for (const [w, h] of [[1280, 800], [1081, 800], [1699, 900], [1700, 900]]) {
+  const p = await open(base, w, h);
+  const f = await p.ev(FIT);
+  const cols = await p.ev(`(async () => { const L = await import('/web/layout.js');
+    const saved = L.workspaceKey("A", "3840x1080@0,0x1.00"); localStorage.setItem("tsar." + saved, JSON.stringify({cols: [0.4, 0.2, 0.4]}));
+    return {fresh: L.loadWorkspace(L.workspaceKey("P54-2", "fresh-" + innerWidth)).cols, saved: L.loadWorkspace(saved).cols}; })()`);
+  const center = f.regions.find((r) => r.name === "center");
+  const small = w < 1700, want = small ? [0.3, 0.33, 0.37] : [0.4, 0.2, 0.4], near = (a) => a.every((x, i) => Math.abs(x - want[i]) < 1e-9);
+  check(`${w}x${h}: fresh monitor loads ${want.join("/")}, a saved 0.4/0.2/0.4 split is untouched, three regions, no sideways scroll${small ? ", center over 280px" : ""}`,
+        near(cols.fresh) && cols.saved.join() === "0.4,0.2,0.4" && !f.narrow && f.regions.every((r) => r.shown)
+        && f.docScroll <= f.inner && (!small || center.w > 280), {cols, f});
+  await p.ev(`Object.keys(localStorage).filter((k) => k.includes("3840x1080@0,0x1.00")).forEach((k) => localStorage.removeItem(k))`);
+  if (p.logs.length) { console.log(p.logs.join("\n")); fails++; }
+  await p.close();
+}
+{
+  const p = await open(base, 1080, 800);
+  const f = await p.ev(FIT);
+  check("1080x800: narrow mode on exactly at NARROW (the 1080 css block applies there), one region, tabs visible, no sideways scroll",
+        f.narrow && f.regions.filter((r) => r.shown).length === 1 && f.docScroll <= f.inner
+        && (await p.ev(`!!document.getElementById('regionTabs').offsetParent`)), f);
+  await p.resize(1081, 800);
+  const wide = await p.ev(FIT);
+  check("1081x800 by resize: narrow mode off, three regions shown", !wide.narrow && wide.regions.every((r) => r.shown), wide);
+  if (p.logs.length) { console.log(p.logs.join("\n")); fails++; }
+  await p.close();
+}
+
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 record("cockpit_v2", checks - fails, checks);
 setTimeout(() => process.exit(fails ? 1 : 0), 300);

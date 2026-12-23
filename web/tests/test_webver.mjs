@@ -1,7 +1,7 @@
 // oc#198: an open page whose code is older than main's shows a Refresh bar on its 5 s tick, never reloads by itself, and
 // keeps a typed draft. The daemon's version is stubbed; test_webver.py pins the daemon's side. Run against a STATIC
 // server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1   (in the worktree root)
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_webver.mjs http://127.0.0.1:8799/web/index.html?fixtures=1 <cdp port>
 import {record} from "../tools/testboard.mjs";
 import {CDP_PORT} from "./cdp_port.mjs";

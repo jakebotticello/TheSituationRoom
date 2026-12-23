@@ -71,8 +71,11 @@ class Routine(unittest.TestCase):
         p = self.tmp / "rules.toml"
         p.write_text(MINIMAL, encoding="utf-8")
         self.r = rules.Rules(p, roles_of=lambda c: ROLES.get(c, ()))
+        # The seam's TEMP now lies under C:\projects (P23-265), so the fixture's projects root is the fixture repo and the pad
+        # base (tmp/t) sits outside it, as a live chair's %TEMP% pad sits outside C:\projects.
         for patch in (mock.patch.object(config, "REPO", self.repo),
                       mock.patch.object(config, "PROJECT_DIR", self.repo),
+                      mock.patch.object(resolve, "PROJECTS_ROOT", str(self.repo)),
                       mock.patch.object(rules, "SCRATCH_BASE", str(self.tmp / "t"), create=True)):  # create: red run
             patch.start()
             self.addCleanup(patch.stop)

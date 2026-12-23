@@ -200,5 +200,129 @@ class AssignBind(unittest.TestCase):
                     self.assertEqual((bound["class"], bound["disposition"]), (written["class"], written["disposition"]), (bound, written))
 
 
+PYCHECK = ("python -c \"import ast,sys;[ast.parse(open(p,encoding='utf-8').read(),p) for p in sys.argv[1:]];print('ok')\" "
+           "{w}/room/a.py {w}/room/tests/b.py; Get-FileHash -Algorithm SHA256 {w}/room/a.py, {w}/room/tests/b.py | "
+           "ForEach-Object { \"$($_.Hash.ToLower()) $($_.Path | Split-Path -Leaf)\" }")      # room:1483913's shape
+
+
+class PowerShellAssignBind(unittest.TestCase):
+    """P54-7 (orch#538): leading `$name = '<literal path>';` in a PowerShell call binds `$name` for judgment only, the P37-29b sibling.
+    Every bound call must get exactly the verdict of the same call with the path written out; anything else returns None and asks."""
+    setUp = AssignBind.setUp
+
+    def verdict(self, command):
+        work = str(self.cwd / "work")
+        return resolve.resolve("shell", [], command, work, work, roots=self.roots, msys=False)["verdict"]
+
+    def same_as_written(self, path, template):
+        bound = f"$w = '{path}'; " + template.replace("{w}", "$w")
+        written = template.replace("{w}", path)
+        self.assertEqual(self.verdict(bound), self.verdict(written), (bound, written))
+        return self.verdict(bound)
+
+    def test_the_asked_shape_is_located_like_the_written_out_call(self):
+        wt = f"{self.base}/work/sub"
+        self.assertEqual(self.verdict(PYCHECK.replace("{w}", "$w")), "unparsed")          # the control: today's answer
+        self.assertEqual(self.same_as_written(wt, PYCHECK), "in_tree")
+        for command in (f"$w='{wt}'; git -C $w status --short", f"$w='{wt}'\ngit -C $w status --short",
+                        f"$W = '{wt}';git -C $w status --short", f"$w='{wt}'; git -C ${{w}} status --short",
+                        f"$w='{wt}'; $v='{wt}/room'; Get-FileHash $w/a.py, $V/b.py"):
+            with self.subTest(command=command):
+                self.assertEqual(self.verdict(command), "in_tree")
+
+    def test_the_validators_hash_readout_with_the_verb_first_leaf_name_is_located(self):
+        """P54-7 (room:1499981, 1500054, 1500150, 1500216): `$w='<path>'; Get-FileHash "$w/a","$w/b" | ForEach-Object { "$($_.Hash)
+        $(Split-Path $_.Path -Leaf)" }` asked because the formatter spelled the leaf name verb first; the binder was never the cause."""
+        wt = f"{self.base}/work/sub"
+        readout = 'Get-FileHash -Algorithm SHA256 "{w}/a.py","{w}/b.py" | ForEach-Object { "$($_.Hash) $(Split-Path $_.Path -Leaf)" }'
+        self.assertEqual(self.same_as_written(wt, readout), "in_tree")
+        listen = "Get-NetTCPConnection -State Listen -LocalPort 9333 -ErrorAction SilentlyContinue | Select-Object LocalPort,OwningProcess; "
+        self.assertEqual(self.same_as_written(wt, listen + readout), "in_tree")
+        self.assertEqual(self.same_as_written(wt, readout.replace("$_.Hash", "$_.Hash.Substring(0,8)")), "in_tree")
+        for path, tail, expected in ((f"{self.base}/state", "room.token", "secret"), ("C:/Windows/System32", "drivers", "outside")):
+            self.assertEqual(self.same_as_written(path, 'Get-FileHash "{w}/' + tail + '" | ForEach-Object { "$($_.Hash) $(Split-Path $_.Path -Leaf)" }'), expected)
+        stray = readout.replace("-Leaf)", "-Leaf -Resolve)")            # a spelling that is not the one: the string stays a judged word
+        self.assertEqual(self.verdict(f"$w = '{wt}'; " + stray.replace("{w}", "$w")), "unparsed")
+
+    def test_secret_and_outside_values_are_still_fenced(self):
+        for path, tail, expected in ((f"{self.base}/state", "room.token", "secret"), (f"{self.base}/state", "x", "secret"),
+                                     ("C:/Windows", "win.ini", "outside"), ("C:/Windows/System32", "drivers", "outside")):
+            with self.subTest(path=path):
+                self.assertEqual(self.same_as_written(path, "Get-FileHash {w}/" + tail), expected)
+
+    def test_value_is_judged_even_when_never_used(self):
+        self.assertEqual(self.verdict(f"$w='{self.base}/state'; Get-Date"), "secret")
+        self.assertEqual(self.verdict("$w='C:/Windows'; Get-Date"), "outside")
+
+    def test_unfenced_shapes_stay_unbound(self):
+        for command in ('$w="C:/a"; ls $w', "$w='C:/a'+'/b'; ls $w", "$w=$o; ls $w", "$w='C:/a/$v'; ls $w", "$w='a/b'; ls $w",
+                        "$w='C:\\a'; ls $w", "$w='C:/a b'; ls $w", "$w='C:/a,b'; ls $w", "$w='C:/a@b'; ls $w", "$w='C:/a+b'; ls $w",
+                        "$w='C:/*'; ls $w", "$w='/c/a'; ls $w", "$w='C:a'; ls $w", "$w='C:/a'; $w='C:/b'; ls $w", "$w='C:/a'; $W='C:/b'; ls $w",
+                        "$w='C:/a';", "ls $w; $w='C:/a'", "Get-Date; $w='C:/a'; ls $w", "$w='C:/a' ls $w", "$w='C:/a'; ls $w.Length",
+                        "$w='C:/a'; ls $w:x", "$w='C:/a'; ls $w[0]", "$w='C:/a'; ls @'\n$w\n'@", "$w='C:/a'; ls $w # note"):
+            with self.subTest(command=command):
+                self.assertIsNone(resolve._assign_pieces(command, False))
+
+    def test_every_reassignment_form_is_none(self):
+        for text in ("$w = 'C:/b'", "$w='C:/b'", "$W = 'C:/b'", "${w} = 'C:/b'", "${W}='C:/b'", "$w += '/b'", "$w -= 1", "$w *= 2", "$w /= 2",
+                     "$w %= 2", "$w ??= 'C:/b'", "$w++", "$w--", "++$w", "--$w", "$x, $w = 1, 2", "$w, $x = 1, 2", "${w}++",
+                     "$w =\t'C:/b'", "if ($true) { $w = 'C:/b' }", "& { $w = 'C:/b' }", "'x' | ForEach-Object { $w += $_ }"):
+            with self.subTest(text=text):
+                self.assertIsNone(resolve._assign_pieces(f"$w='C:/a'; ls $w; {text}; ls $w", False))
+        for text in ("$w -eq 'C:/b'", "$w == 1", "$wx = 1", "$w2 = 1"):               # not a change of `$w`: still bound
+            with self.subTest(text=text):
+                self.assertIsNotNone(resolve._assign_pieces(f"$w='C:/a'; ls $w; {text}", False))
+
+    def test_a_word_that_can_change_the_variable_is_none_outside_quotes_only(self):
+        for text in ("Set-Variable w x", "sv w x", "New-Variable w x", "Get-ChildItem -OutVariable w", "iex 'x'", "Invoke-Expression 'x'",
+                     "ls variable:w", "[ref]$o", "foreach ($p in 'a') { ls $p }", "while ($false) { }", "switch (1) { }", "$ExecutionContext.SessionState",
+                     "ls $(Set-Variable w x)", "ls \"$(Set-Variable w x)\""):
+            with self.subTest(text=text):
+                self.assertIsNone(resolve._assign_pieces(f"$w='C:/a'; ls $w; {text}", False))
+        for text in ("python -c \"[1 for p in range(3)]\"", "git commit -m 'set the variable'", "Write-Output 'Set-Variable w x'"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(resolve._assign_pieces(f"$w='C:/a'; ls $w; {text}", False))
+
+    def test_other_variables_and_single_quotes(self):
+        self.assertEqual(self.verdict(f"$w='{self.base}/work'; ls $w/a $x"), "unparsed")        # $x stays unknown
+        self.assertEqual(resolve._assign_pieces("$w='C:/a'; echo '$w' $w ${W} \"$w/b\"", False),
+                         ["echo C:/a", "echo '$w' C:/a C:/a \"C:/a/b\""])
+
+    def test_nine_assignments_bind_nothing_and_eight_bind(self):
+        """revw 1486954: the ninth leading assignment unbinds the whole form, used or not, so no value goes unjudged."""
+        head = "".join(f"$v{i}='C:/a{i}'; " for i in range(9))
+        for rest in ("ls $v0 $v8", "ls $v0"):
+            with self.subTest(rest=rest):
+                self.assertIsNone(resolve._assign_pieces(head + rest, False))
+        self.assertEqual(self.verdict(head + "ls $v0"), "unparsed")                              # the ninth's `$v8=` word stays unknown
+        eight = "".join(f"$v{i}='C:/a{i}'; " for i in range(8))
+        self.assertEqual(len(resolve._assign_pieces(eight + "ls $v0 $v7", False)), 9)             # eight values and the rest
+
+    def test_a_bound_name_where_a_command_word_stands_asks_on_the_original_text(self):
+        for command in ("$w='C:/a/x.ps1'; & $w", "$w='C:/a/x.ps1'; . $w", "$w='C:/a'; & $w/x.ps1 1", "$w='C:/a'; & \"$w/x.ps1\""):
+            with self.subTest(command=command):
+                self.assertEqual(self.verdict(command), "unparsed")
+
+    def test_the_decision_layer_gets_the_written_out_verdict(self):
+        policy = rules.Rules(config.RULES, roles_of=lambda chair: ("ENG",), permissions_of=lambda chair: ())
+        work = str(self.cwd / "work")
+        live_rules = pathlib.Path(config.RULES)
+        cases = ((f"{self.base}/work/sub", "x.py", "allow"), (f"{self.base}/state", "room.token", "deny"), ("C:/Windows", "win.ini", None),
+                 (live_rules.parent.as_posix(), live_rules.name, "not allow"))
+        with mock.patch.object(resolve, "Roots", return_value=self.roots):
+            for path, tail, expected in cases:
+                written = policy.evaluate("PowerShell", {"command": f"Get-FileHash {path}/{tail}"}, work, work, chair="engi")
+                bound = policy.evaluate("PowerShell", {"command": f"$w = '{path}'; Get-FileHash $w/{tail}"}, work, work, chair="engi")
+                with self.subTest(path=path):
+                    self.assertEqual((bound["class"], bound["disposition"]), (written["class"], written["disposition"]), (bound, written))
+                    if expected == "not allow":
+                        self.assertNotEqual(bound["disposition"], "allow", bound)
+                    elif expected:
+                        self.assertEqual(bound["disposition"], expected, bound)
+            chained = policy.evaluate("PowerShell", {"command": f"$w = '{self.base}/work/sub'; Get-FileHash $w/x.py; Set-Content C:/x/y 1"},
+                                      work, work, chair="engi")
+            self.assertNotEqual(chained["disposition"], "allow", chained)                        # the write keeps its own verdict
+
+
 if __name__ == "__main__":
     unittest.main()

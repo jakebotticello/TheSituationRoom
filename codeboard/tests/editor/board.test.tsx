@@ -1,10 +1,10 @@
 // The Board surface on the fixture board, through the workspace's own block registry.
 import {act} from "react";
 import {createRoot, type Root} from "react-dom/client";
-import {afterEach, describe, expect, it, vi} from "vitest";
-import {apply} from "../../src/contracts/model.ts";
+import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
+import {apply, copyBlock} from "../../src/contracts/model.ts";
 import type {BlockActions} from "../../src/contracts/renderers.ts";
-import type {Op, Receipt, VersionRecord} from "../../src/contracts/types.ts";
+import type {Block, BoardDocument, Op, Receipt, VersionRecord} from "../../src/contracts/types.ts";
 import {surface} from "../../src/editor/index.tsx";
 import fixture from "../fixtures/board_v1.json";
 
@@ -148,6 +148,54 @@ describe("Board surface", () => {
     expect(sent).toEqual([]);                              // nothing is removed until it has somewhere to go
     await press("call1", "Paste above");
     expect(sent).toEqual([[{op: "move", id: "peek1", parent: "sec1", before: "call1"}]]);
+  });
+
+  describe("a block copied from an imported board", () => {
+    const outside = (document: BoardDocument) => ({...record, document: {...document, origin: "imported"}}) as unknown as VersionRecord;
+    // The fixture with one more section holding a copy of its diagram: a drawing one level down.
+    const base = fixture as unknown as BoardDocument;
+    const drawn = copyBlock(base.blocks.find((held) => held.id === "dg1")!, () => crypto.randomUUID());
+    const nested = apply(base, [{op: "insert", block: {id: "secD", kind: "section", title: "Drawn", children: [drawn]}}]).document;
+    const inserted = (sent: Op[][]) => sent.flat().filter((op) => op.op === "insert");
+    beforeEach(() => void vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} }));     // the map block's canvas
+    afterEach(() => void vi.unstubAllGlobals());
+
+    /** Copy `id` while the imported board is open, then open the board drawn here and paste above md1. */
+    async function carry(id: string, from: BoardDocument, to: VersionRecord = record) {
+      const shown = await show();
+      await shown.render(outside(from));
+      await shown.press(id, "Copy");
+      await shown.render(to);
+      const frames = shown.place.querySelectorAll("iframe").length;
+      await shown.press("md1", "Paste above");
+      return {...shown, frames};
+    }
+
+    it("is refused when it is a drawing, before anything is written", async () => {
+      const {sent, place, frames} = await carry("dg1", base);
+      expect(sent).toEqual([]);
+      expect(place.textContent).toContain("can't be pasted into a board drawn here");
+      expect(place.querySelectorAll("iframe")).toHaveLength(frames);
+    });
+
+    it("is refused when a drawing is inside the section copied", async () => {
+      const {sent, place} = await carry("secD", nested);
+      expect(sent).toEqual([]);
+      expect(place.textContent).toContain("can't be pasted into a board drawn here");
+    });
+
+    it("still pastes when it holds no drawing", async () => {
+      const {sent} = await carry("md1", base);
+      expect(inserted(sent)).toHaveLength(1);
+    });
+
+    it("still pastes a drawing between boards drawn here", async () => {
+      const {sent, press} = await show();
+      await press("dg1", "Copy");
+      await press("md1", "Paste above");
+      expect(inserted(sent)).toHaveLength(1);
+      expect((inserted(sent)[0] as unknown as {block: Block}).block.kind).toBe("diagram");
+    });
   });
 
   it("asks for the lease on the innermost focused block", async () => {

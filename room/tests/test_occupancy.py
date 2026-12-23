@@ -133,6 +133,34 @@ class Rig(unittest.TestCase):
         return Principal("x1", self.occ.generation("x1"), "current")
 
 
+class IdleResume(Rig):
+    def test_idle_suspension_exits_the_appserver_without_archiving_the_session(self):
+        echo = self.seat()
+        handle = self.occ.ref("x1").handle
+        archived = Mock()
+        self.occ.archive_codex = archived
+        self.occ.suspend_idle("x1", echo["generation"], lambda: None)
+        self.assertTrue(self.occ.idle_vacancy("x1"))
+        self.assertIsNotNone(handle.rpc.proc.poll())
+        archived.assert_not_called()
+        resumed = self.occ.spawn("x1", "http://127.0.0.1:1", resume=True, vacant_only=True)
+        self.assertEqual((resumed["generation"], resumed["session_id"]), (echo["generation"], echo["session_id"]))
+        self.assertIsNot(self.occ.ref("x1").handle, handle)
+
+    def test_idle_guard_and_current_generation_are_checked_before_stopping(self):
+        echo = self.seat()
+        original = self.occ.ref("x1")
+        with self.assertRaises(Stale):
+            self.occ.suspend_idle("x1", echo["generation"] + 1, lambda: None)
+
+        def guard():
+            raise Refused("new work arrived")
+        with self.assertRaisesRegex(Refused, "new work"):
+            self.occ.suspend_idle("x1", echo["generation"], guard)
+        self.assertIs(self.occ.ref("x1"), original)
+        self.assertIsNone(original.handle.rpc.proc.poll())
+
+
 class SeatLifecycle(Rig):
     def test_fresh_start_archives_a_prior_codex_thread_after_success(self):
         self.seating.update("x1", generation=1, session_id="prior-codex-thread", vendor="codex", fresh_required=True)
@@ -516,6 +544,7 @@ class RowFour(Rig):
                  if e["meta"].get("event") in ("occupant_candidate", "occupant_activated", "handoff_lease_granted")]
         self.assertEqual(order, ["occupant_candidate", "occupant_activated", "handoff_lease_granted"])
         cand = self.events("occupant_candidate")[-1]["meta"]
+        self.assertEqual(self.events("occupant_activated")[-1]["meta"]["vendor"], "codex")     # what Agent Hours bills it to
         self.assertEqual((cand["generation"], cand["predecessor"]), (2, 1))
         self.assertIn("rollout", cand)               # the session's rollout rides on the candidate event (a successor has no spawn)
         self.assertEqual(cand["sha256"], __import__("hashlib").sha256(b"where I am, what is next").hexdigest())
@@ -1173,6 +1202,71 @@ class Lifecycle(unittest.TestCase):
         self.race(lambda: self.occ.wrap(prev), lambda: self.occ.cancel("x1"), lambda: self.occ.close_lease("x1", "x"))
         self.assertEqual(self.count("handoff_lease_closed"), 1)
         self.invariant()
+
+    # ---- P23-269 S2b: a generation's temp root is retired only where its process is PROVEN gone ----
+    def ends(self):
+        """Patch chair_tmp.retire; -> the calls it will have recorded as (chairs root, chair, generation)."""
+        calls = []
+        patcher = patch("room.chair_tmp.retire", side_effect=lambda *args: calls.append(args) or True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_a_fresh_spawn_over_a_live_occupant_retires_its_root_once_the_new_one_is_recorded(self):
+        calls = self.ends()
+        self.occ.spawn("x1", "http://o")
+        self.assertEqual(calls, [])
+        self.occ.spawn("x1", "http://o")
+        self.assertEqual(calls, [(config.CHAIRS_ROOT, "x1", 1)])
+        self.assertEqual(self.occ.generation("x1"), 2)
+
+    def test_a_resume_retires_nothing(self):
+        calls = self.ends()
+        self.occ.spawn("x1", "http://o")
+        self.occ.spawn("x1", "http://o", resume=True)
+        self.assertEqual(calls, [])
+
+    def test_a_plain_stop_retires_nothing_and_the_next_fresh_spawn_retires_the_vacated_generation(self):
+        calls = self.ends()
+        self.occ.spawn("x1", "http://o")
+        self.occ.stop("x1", 1, why="test", idle_only=False)
+        self.assertEqual(calls, [])
+        self.occ.spawn("x1", "http://o")
+        self.assertEqual(calls, [(config.CHAIRS_ROOT, "x1", 1)])
+
+    def test_a_failed_fresh_launch_keeps_the_old_root_until_a_replacement_is_recorded(self):
+        calls = self.ends()
+        self.occ.spawn("x1", "http://o")
+        self.a.fail = "the app-server would not start"
+        with self.assertRaises(AdapterError):
+            self.occ.spawn("x1", "http://o")
+        self.assertEqual(calls, [])
+        self.a.fail = None
+        self.occ.spawn("x1", "http://o")
+        self.assertEqual(calls, [(config.CHAIRS_ROOT, "x1", 1)])
+
+    def test_a_cancelled_candidate_with_a_proven_stop_retires_its_root(self):
+        calls = self.ends()
+        cand = self.pending()
+        self.occ.cancel("x1")
+        self.assertEqual(calls, [(config.CHAIRS_ROOT, "x1", cand.generation)])
+
+    def test_an_unproven_stop_retires_nothing(self):
+        calls = self.ends()
+        cand = self.pending()
+        self.a.stop = Mock(side_effect=AdapterError("would not stop", status=502))
+        self.occ.cancel("x1")
+        self.assertEqual(calls, [])
+        self.assertIsNotNone(cand)
+
+    def test_a_lease_close_retires_the_predecessor_root_but_the_successor_going_current_does_not(self):
+        calls = self.ends()
+        cand = self.pending()
+        self.a.states[id(cand.handle)] = "idle"
+        self.occ._advance("x1")
+        self.assertEqual(calls, [])                                       # the successor being current is not the end of the predecessor
+        self.occ.close_lease("x1", "x")
+        self.assertEqual(calls, [(config.CHAIRS_ROOT, "x1", 1)])
 
     # ---- oc#104 slice 1: the chair's lock is not held while the adapter starts a process ----
     def in_flight(self, **kw):

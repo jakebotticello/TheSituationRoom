@@ -21,9 +21,11 @@ reader after a write sees it, exactly as a fresh walk of store.events would.
 import array
 import bisect
 import itertools
+import json
 import queue
 import re
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -31,6 +33,8 @@ from . import arcid, config, hidden_arcs, relay, roles
 
 ROOM_ID = re.compile(r"room:([1-9][0-9]{0,8})\Z")      # a rowid-shaped id: its spine slots are dense arrays (below 10**9)
 WALK_CHUNK = 512                                       # positions hydrated per SQLite read in a cold walk
+SPINE_WINDOW = 8 * WALK_CHUNK                          # positions copied per lock hold in events_before (32 KiB)
+SCAN_BUDGET = 16 * WALK_CHUNK                          # positions one events_scan examines: ~16 us each for a cold q search, so ~130 ms a call
 MAIL = ("mail",)
 RELAY_META = ("relay_files", "relay_file", "source_file", "mirrored")    # a room row tied to a relay file: never evicted mail
 
@@ -39,9 +43,45 @@ class StoreError(RuntimeError):
     """A Store invariant refused: the call changed nothing."""
 
 
+SSE_MAX = 5000                                         # items an SSE subscriber may hold queued
+SSE_BYTES = 8 * 1024 * 1024                            # and the UTF-8 JSON bytes of their payloads, weighed once at admission
+
+
+def _weight(item):
+    """The UTF-8 JSON size of a (name, data) frame's data, the bytes a stalled client's queue pins; None, the wake, weighs 0.
+    Admission weight, not exact heap: it is not recomputed if the object is mutated later."""
+    return 0 if item is None else len(json.dumps(item[1], ensure_ascii=False, default=str).encode("utf-8"))
+
+
 class _Subscriber(queue.Queue):
-    """An SSE subscriber's queue. `dropped` is set when the store detaches it after an overflow."""
+    """An SSE subscriber's queue. `dropped` is set when the store detaches it after an overflow. It holds at most SSE_MAX items and
+    SSE_BYTES of payload: an item that does not fit raises queue.Full, as the count cap does, and the store drops the subscriber
+    (the client reconnects and resyncs). get() still returns the bare item. The queued weight is kept under the queue's mutex."""
     dropped = False
+
+    def __init__(self, maxsize=SSE_MAX, max_bytes=SSE_BYTES):
+        super().__init__(maxsize)
+        self.max_bytes, self.queued_bytes = max_bytes, 0
+
+    def put(self, item, block=True, timeout=None):
+        """Every direct put (put_nowait included) is weighed here, then queued as a plain (item, weight) tuple, so a memory walk
+        reads it whole."""
+        super().put((item, _weight(item)), block, timeout)
+
+    def offer(self, item, weight):
+        """The store's own non-blocking put, for a frame it weighed once for every subscriber. Raises queue.Full like put_nowait."""
+        super().put((item, weight), False)
+
+    def _put(self, entry):
+        if self.queued_bytes + entry[1] > self.max_bytes:
+            raise queue.Full
+        self.queued_bytes += entry[1]
+        super()._put(entry)
+
+    def _get(self):
+        entry = super()._get()
+        self.queued_bytes -= entry[1]
+        return entry[0]
 
 
 def utc_now():
@@ -135,13 +175,18 @@ class Store:
         self.tests = []           # the test board (testboard.py)
         self.tests_by_arc = {}    # each arc's test board, including the room's own arc
         self.usage = {"error": "not read yet"}
-        self.reviews = None       # the Reviews card (room/reviews.py): {source, last_activity, due, completed, legacy},
-                                  # or None before the first pass or when the projection fails
+        self.reviews = None       # the Reviews card (fable.Fable.card): {due, approved, declined},
+                                  # or None before the first pass or when building it fails
         self.reviews_by_arc = {}
         self.phases = None        # DB version/cursor/export status, published as SSE `phases`
         self.config = None        # () -> the room config's summary, asked per state read so a seat change shows (oc#50)
         self.errors = {}          # source name -> last error string, or absent
         self.desk_shadow = {"compared": 0, "nonzero": 0, "mismatched": 0, "inconclusive": 0, "errors": 0}   # desk.served_answered
+        self.desk_fold = {                  # deskfold's tally (P55-10): the Desk fold's cross-check against the log read, and what it retains
+            "early_dropped": 0, "errors": 0,
+            "oracle_compared": 0, "oracle_nonzero": 0, "oracle_mismatched": 0, "oracle_inconclusive": 0, "oracle_errors": 0,
+            "oracle_nonempty_tops": 0, "oracle_nonempty_wait": 0,
+            "retained_asks": 0, "retained_answers": 0, "retained_not_shown": 0, "readers": {}}
         self._subs = []           # SSE subscriber queues
 
     # ---- events ---------------------------------------------------------------------------
@@ -157,7 +202,8 @@ class Store:
             # the id as unpublished and files it whole.
             new, previous = keys_of(ev), (keys_of(old) if old is not None else ())
             seq = self.seq + 1
-            ev = dict(ev, seq=seq)
+            is_relay = (ev.get("source") or {}).get("type") == "relay_file"
+            ev = relay.RelayRow(ev, seq=seq) if is_relay else dict(ev, seq=seq)
             applies = []
             for k in new:
                 for state in self._eager_keys.get(k, ()):
@@ -259,16 +305,20 @@ class Store:
         with self.lock:
             return self._seq_for(eid) > 0
 
-    def get(self, eid):
+    def get(self, eid, probe=None):
         """The event under `eid`, or None: the hot dict, else an evicted room row read back from SQLite. A cold read is not
-        put back (reading publishes nothing) and holds no lock while it reads."""
+        put back (reading publishes nothing) and holds no lock while it reads. A `probe` (room/scanprobe.py) is told each real
+        cold read and its seconds."""
         with self.lock:
             ev = self.events.get(eid)
             seq = 0 if ev is not None else self._seq_for(eid)
             cold = self.cold
         if ev is not None or not seq or cold is None or self._rowid(eid) is None:
             return ev
+        started = time.perf_counter()
         row = cold.get(self._rowid(eid))
+        if probe is not None:
+            probe.cold(time.perf_counter() - started)
         return dict(row, seq=seq) if row is not None else None
 
     def get_many(self, eids):
@@ -373,13 +423,38 @@ class Store:
             snap = self._snapshot(max(0, int(since)), len(self._spine))
         return self._walk(snap, False, limit, arc, frm, kind, q)
 
+    def events_scan(self, since, limit=500, budget=None, arc=None, frm=None, kind=None, q=None):
+        """events_since over at most `budget` spine positions: -> (events, next_since, more). The spine copy, the walk and the
+        cold reads all stay inside that window, so one call never holds the interpreter through the whole history. `next_since`
+        resumes with nothing skipped: the last match's seq when `limit` stopped the walk, else the window's end, which is the
+        head read before the walk when the window reached it (a row landing during the walk is the next page's). `more` says
+        unexamined positions remain, so an empty page can still have `more`."""
+        budget = SCAN_BUDGET if budget is None else budget
+        with self.lock:
+            head = len(self._spine)
+            stop = max(0, min(head, int(since) + budget))
+            snap = self._snapshot(max(0, int(since)), stop)
+        found = self._walk(snap, False, limit, arc, frm, kind, q)
+        if len(found) >= limit:
+            return found, found[-1]["seq"], True
+        return found, stop, stop < head
+
     def events_before(self, before, limit=500, arc=None, frm=None, kind=None, q=None):
         """The newest `limit` matching events with seq < `before`, returned oldest first. A republish only moves an event
         up to a new head seq, so paging down by the lowest seq returned never repeats one. One republished mid-walk
-        leaves the range below the reader, who gets it as a live append instead."""
+        leaves the range below the reader, who gets it as a live append instead. The spine is copied a SPINE_WINDOW at a
+        time from the top, so a newest-page read copies one window, not the whole spine."""
         with self.lock:
-            snap = self._snapshot(0, max(0, min(int(before) - 1, len(self._spine))))
-        return self._walk(snap, True, limit, arc, frm, kind, q)[::-1]
+            hi = max(0, min(int(before) - 1, len(self._spine)))
+        out = []
+        while True:
+            lo = max(0, hi - SPINE_WINDOW)
+            with self.lock:
+                snap = self._snapshot(lo, hi)
+            out += self._walk(snap, True, limit - len(out), arc, frm, kind, q)
+            hi = lo
+            if hi == 0 or len(out) >= limit:
+                return out[::-1]
 
     def _snapshot(self, a, b):
         """orch#99, under the caller's `self.lock`: spine positions [a, b) (position p is change seq p+1), plus the live dict
@@ -497,26 +572,50 @@ class Store:
         return got[1] if got else None
 
     @staticmethod
-    def _evictable(ev, key, paired=frozenset()):
-        """An event whose dict may be dropped: a room row (so SQLite holds it byte-for-byte), never marked read, naming no
-        relay file, filed under no key but `key`, and one of three shapes: a system event from "room", a Codex chair's own
-        output (`own_output`), or plain mail (S2b): filed under ("mail",) and its revision keys only, so no meta.event, no
-        ask or answer (desk), no huddle; not the owner's words (ledger.project reads them); tied to no relay file. A relay row or
-        any mutable one stays. This is the explicit guard; it is not inferred from the kind.
+    def evict_guard(ev, key, paired=frozenset()):
+        """None when `ev`'s dict may be dropped under `key`, else the FIRST shape guard it fails, as a fixed word: the one
+        classifier `_evictable` and memsize's guard census share, so the rule and its measurement cannot drift. It names the
+        shape guards only; a hold, a witness or a cap keeps an event hot beside them.
+        An evictable event is a room row (so SQLite holds it byte-for-byte), never marked read, naming no relay file, filed
+        under no key but `key`, and one of three shapes: a system event from "room", a Codex chair's own output
+        (`own_output`), or plain mail (S2b): filed under ("mail",) and its revision keys only, so no meta.event, no ask or
+        answer (desk), no huddle; not the owner's words (ledger.project reads them); tied to no relay file. A relay row or any
+        mutable one stays. This is the explicit guard; it is not inferred from the kind.
         A fourth shape: plain mail that also carries a meta.event whose key is in `paired` (filed under MAIL and that one
-        event key, for either of the two)."""
-        if not ((ev.get("source") or {}).get("type") == "room" and not ev.get("read_by")
-                and not (ev.get("meta") or {}).get("relay_files") and Store._rowid(ev.get("id")) is not None):
-            return False
+        event key, for either of the two).
+        A fifth: a chair's `note`, `mediated` or `phase_rule` row, a system line from whoever wrote it (ledger._Notes
+        keeps what a note's readers pick by; the Codex adapter writes `mediated` as its chair, and no reader walks it; a
+        ruling is written as its actor, and its readers ask SQLite)."""
+        meta = ev.get("meta") or {}
+        if (ev.get("source") or {}).get("type") != "room":
+            return "not_room"
+        if ev.get("read_by"):
+            return "read_by"
+        if meta.get("relay_files"):
+            return "relay_files"
+        if Store._rowid(ev.get("id")) is None:
+            return "not_rowid"
         own = [k for k in keys_of(ev) if k[0] != "mail_to"]
         if key == MAIL or (key in paired and MAIL in own):
-            meta = ev.get("meta") or {}
-            if ev.get("from") == "jake" or any(meta.get(k) for k in RELAY_META):
-                return False
+            if ev.get("from") == "jake":
+                return "jake"
+            if any(meta.get(k) for k in RELAY_META):
+                return "relay_meta"
             if own == [MAIL]:
-                return key == MAIL
-            return len(own) == 2 and MAIL in own and key in own and next(k for k in own if k != MAIL) in paired
-        return ((ev.get("kind") == "system" and ev.get("from") == "room") or own_output(ev)) and keys_of(ev) == [key]
+                return None if key == MAIL else "key_not_mail"
+            if len(own) == 2 and MAIL in own and key in own and next(k for k in own if k != MAIL) in paired:
+                return None
+            other = next((k for k in own if k not in (MAIL, key)), None)       # the key that makes it more than plain mail
+            return "keys_" + {"desk": "desk", "event": "event", "huddle": "huddle"}.get(other[0] if other else None, "other")
+        by_room_or_note = ev.get("kind") == "system" and (ev.get("from") == "room" or meta.get("event") in ("note", "mediated", "phase_rule"))
+        if not (by_room_or_note or own_output(ev)):
+            return "shape"
+        return None if keys_of(ev) == [key] else "keys"
+
+    @staticmethod
+    def _evictable(ev, key, paired=frozenset()):
+        """Whether `ev`'s dict may be dropped under `key`: `evict_guard` names no failing guard."""
+        return Store.evict_guard(ev, key, paired) is None
 
     def _witnesses(self, bucket):
         """The ids in `bucket` that hold a per-author maximum seats.py and silence.py read: for each (from, arc), the newest
@@ -655,8 +754,12 @@ class Store:
                 at = held["at"] if held and held["detail"] == str(detail) else utc_now()    # the onset: a repeat keeps it
                 self.errors[source] = {"detail": str(detail), "at": at}
 
-    def state(self):
+    def state(self, timing=None):
+        """The /api/state snapshot. `timing`, when given, is filled with the seconds this call waited for the lock ("lock") and spent
+        building under it ("build"), so a slow read names which (P54-50)."""
+        asked = time.perf_counter()
         with self.lock:
+            got = time.perf_counter()
             projects = arcid.load()
             arcs = relay.merge_arcs(self.arcs)
             for row in arcs:
@@ -670,7 +773,7 @@ class Store:
                     row["repo_root"] = project.get("repo_root") if project else None
                     row["canon_foundation"] = project.get("canon_foundation") if project else None
             hidden = hidden_arcs.load()
-            return {
+            out = {
                 "boot_id": self.boot_id,
                 "now": utc_now(),
                 "cursor": self.seq,
@@ -687,11 +790,15 @@ class Store:
                 "config": self.config() if self.config else None,
                 "errors": dict(self.errors),
                 "desk_shadow": dict(self.desk_shadow),
+                "desk_fold": dict(self.desk_fold, readers=dict(self.desk_fold["readers"])),
             }
+        if timing is not None:
+            timing["lock"], timing["build"] = got - asked, time.perf_counter() - got
+        return out
 
     # ---- SSE -------------------------------------------------------------------------------
     def subscribe(self):
-        q = _Subscriber(maxsize=5000)
+        q = _Subscriber()
         with self.lock:
             self._subs.append(q)
         return q
@@ -704,9 +811,13 @@ class Store:
     def publish(self, name, data):
         with self.lock:
             subs = list(self._subs)
+        if not subs:
+            return
+        frame = (name, data)
+        weight = _weight(frame)                          # weighed once for every subscriber; the frame is never copied
         for q in subs:
             try:
-                q.put_nowait((name, data))
+                q.offer(frame, weight)
             except queue.Full:
                 self._drop(q)
 

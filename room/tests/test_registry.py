@@ -25,6 +25,29 @@ class RegistryTests(unittest.TestCase):
         local.start()
         self.addCleanup(local.stop)
 
+    def test_listing_is_empty_only_when_the_registry_file_is_proven_absent_and_every_other_reader_stays_strict(self):
+        """P56-11: a fresh machine has no rooms.json, which a LISTING reads as no rooms; load, get and stored still refuse by name."""
+        self.assertEqual(set(registry.listing(self.path)), {"tsar"})
+        absent = self.root / "no_such_folder" / "rooms.json"           # its folder is absent too: still a fresh machine
+        self.assertEqual(registry.listing(absent), {})
+        with mock.patch.object(registry, "PATH", absent):
+            self.assertEqual(registry.listing(), {})
+        for strict in (lambda: registry.load(absent), lambda: registry.get("tsar", absent), lambda: registry.stored("tsar", absent)):
+            with self.assertRaisesRegex(registry.RegistryError, "is missing"):
+                strict()
+
+    def test_listing_refuses_by_name_whatever_is_not_proven_absent(self):
+        corrupt, invalid, folder = (self.root / name for name in ("corrupt.json", "invalid.json", "folder.json"))
+        corrupt.write_text("{not json", encoding="utf-8")
+        invalid.write_text(json.dumps({"version": 2, "rooms": {}}), encoding="utf-8")
+        folder.mkdir()                                                  # not a registry file, though a lookup finds it
+        for path, why in ((corrupt, "will not read"), (invalid, "needs version 1"), (folder, "is missing")):
+            with self.subTest(path=path.name), self.assertRaisesRegex(registry.RegistryError, why):
+                registry.listing(path)
+        with mock.patch.object(pathlib.Path, "lstat", side_effect=PermissionError("denied")):        # a lookup that fails is not an absence
+            with self.assertRaisesRegex(registry.RegistryError, "will not read: .*denied"):
+                registry.listing(self.path)
+
     def test_create_adds_a_new_room_without_foundation_in_a_c_home(self):
         project = self.root / "2 New Project"
         project.mkdir()
@@ -275,22 +298,66 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(registry.RegistryError, "duplicate port"):
             registry.load(self.path)
 
-    def test_registry_loads_without_a_tsar_row_and_a_missing_file_refuses_by_name(self):
+    def test_registry_loads_without_a_tsar_row_and_a_missing_file_refuses_every_reader_and_writer_but_the_first_create(self):
         self.path.unlink()
         with self.assertRaisesRegex(registry.RegistryError, "is missing.*registry_import"):      # no row is invented
             registry.load(self.path)
+        with self.assertRaisesRegex(registry.RegistryError, "is missing"):      # _write still never creates the registry
+            registry._write(self.path, {"version": 1, "rooms": {}})
+        self.assertFalse(self.path.exists())
         project = self.root / "epsilon"
         project.mkdir()
-        with self.assertRaisesRegex(registry.RegistryError, "is missing"):      # a writer never creates the registry
-            registry.create("Epsilon", str(project), path=self.path)
-        self.assertFalse(self.path.exists())
-        self.path.write_text(json.dumps({"version": 1, "rooms": {"tsar": dict(HISTORIC_TSAR)}}), encoding="utf-8")
-        entry = registry.create("Epsilon", str(project), path=self.path)
-        data = json.loads(self.path.read_text(encoding="utf-8"))
-        del data["rooms"]["tsar"]
-        self.path.write_text(json.dumps(data), encoding="utf-8")
+        entry = registry.create("Epsilon", str(project), path=self.path)      # P56-12: the first create publishes the registry
         self.assertEqual(set(registry.load(self.path)), {entry["id"]})
         self.assertEqual(registry.get(entry["id"], self.path), entry)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"version": 1, "rooms": {entry["id"]: entry}})
+
+    def test_the_first_create_on_a_fresh_machine_leaves_no_temp_and_a_second_create_appends(self):
+        """P56-12: no registry and not even its folder -> one create publishes the registry holding that room; the next create appends."""
+        path = self.root / "fresh" / "machine" / "rooms.json"
+        one, two = self.root / "one", self.root / "two"
+        one.mkdir(); two.mkdir()
+        first = registry.create("One", str(one), path=path)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["rooms.json", "rooms.json.lock"])
+        second = registry.create("Two", str(two), path=path)
+        self.assertEqual(list(registry.load(path)), [first["id"], second["id"]])
+        self.assertNotEqual(first["port"], second["port"])
+
+    def test_the_first_create_never_overwrites_a_registry_that_appears_after_the_absence_was_proven(self):
+        """P56-12: the registry appears between the absence check and the publish -> a named refusal, the appeared file untouched, no temp left."""
+        path = self.root / "rooms_raced.json"
+        project = self.root / "raced"
+        project.mkdir()
+        winner = json.dumps({"version": 1, "rooms": {"tsar": dict(HISTORIC_TSAR)}})
+        stage = registry._stage
+
+        def appear(target, data):
+            temp = stage(target, data)
+            target.write_text(winner, encoding="utf-8")
+            return temp
+
+        with mock.patch.object(registry, "_stage", appear), \
+                self.assertRaisesRegex(registry.RegistryError, "appeared while the first room was being created"):
+            registry.create("Raced", str(project), path=path)
+        self.assertEqual(path.read_text(encoding="utf-8"), winner)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir() if p.suffix == ".tmp"), [])
+
+    def test_the_first_create_refuses_by_name_whatever_is_not_proven_absent(self):
+        """P56-12: a corrupt, invalid or folder-in-place registry, and a lookup that fails, never take the first-create path."""
+        project = self.root / "strict"
+        project.mkdir()
+        corrupt, invalid, folder = (self.root / name for name in ("corrupt.json", "invalid.json", "folder.json"))
+        corrupt.write_text("{not json", encoding="utf-8")
+        invalid.write_text(json.dumps({"version": 2, "rooms": {}}), encoding="utf-8")
+        folder.mkdir()
+        for path, why in ((corrupt, "will not read"), (invalid, "needs version 1"), (folder, "is missing")):
+            with self.subTest(path=path.name), self.assertRaisesRegex(registry.RegistryError, why):
+                registry.create("Strict", str(project), path=path)
+        self.assertEqual(corrupt.read_text(encoding="utf-8"), "{not json")
+        with mock.patch.object(pathlib.Path, "lstat", side_effect=PermissionError("denied")), \
+                self.assertRaisesRegex(registry.RegistryError, "will not read: .*denied"):
+            registry.create("Strict", str(project), path=self.root / "denied.json")
+        self.assertFalse((self.root / "denied.json").exists())
 
     def test_configure_changes_name_and_foundation_but_keeps_room_root(self):
         project, foundation = self.root / "delta", self.root / "canon"

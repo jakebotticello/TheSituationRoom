@@ -16,18 +16,86 @@ files stay (Phase 4 row 6); the log is the source the panel reads.
 """
 import json
 import os
+import re
 
-from . import config, db
+from . import config, db, resolve
 
 SECTIONS = ("built", "tobuild", "deferred", "skipped")
 SECTION_OF = {"add": "tobuild", "done": "built", "defer": "deferred", "skip": "skipped"}
 OP_OF = {s: op for op, s in SECTION_OF.items()}
 OPS = tuple(SECTION_OF) + ("claim", "verify")
 FIELDS = ("lede", "summary", "home", "trigger", "reason")
+# P23-269 S3a: an outside temp path an item owns, and the OC's reason it is still there. A chair's room.board sets them; the
+# relay importer copies FIELDS only, so a relay file never can.
+TEMP_FIELDS = ("temp_path", "temp_blocker")
+CLOSE_OPS = ("done", "skip")                                  # the two ways an item leaves the work queue for good; defer keeps it open
+CLOSE_SECTIONS = tuple(SECTION_OF[op] for op in CLOSE_OPS)
+_LOCAL_PATH = re.compile(r'[A-Za-z]:[\\/][^<>:"|?*\x00-\x1f]+')       # a drive path; no stream (`:`), wildcard or control character
 
 
 class BoardError(ValueError):
     pass
+
+
+def temp_path_ok(path):
+    """A registered temp path, judged BEFORE it is stored and before every probe: a literal local drive path (no share, device
+    or `..`), and the existing resolver fence must locate it outside every secret root, links followed. A fence error refuses
+    by name: never a path judged by a fence that could not run."""
+    if not (isinstance(path, str) and len(path) <= 260 and _LOCAL_PATH.fullmatch(path)
+            and resolve.local_form(path) == path and ".." not in re.split(r"[\\/]", path)):
+        raise BoardError(f"temp_path must be a literal local drive path (C:\\..., at most 260 characters, no '..'), got {path!r}")
+    try:
+        found = resolve.real(path)
+        reach = resolve.key_reach(found, walker=True) or resolve.Roots(None).root_of(found) in (resolve.SECRET, resolve.HOLDS_SECRET)
+    except Exception as e:      # noqa: BLE001 — any fence failure refuses; "no secret found" needs the fence to have run
+        raise BoardError(f"temp_path {path!r}: the path fence could not judge it ({type(e).__name__}); refused") from None
+    if reach:
+        raise BoardError(f"temp_path {path!r} reaches a protected root; refused")
+    return path
+
+
+def temp_receipt(path):
+    """The close check for a registered temp path, shared by room.board and the relay importer: -> the receipt the room stamps
+    on the close, or BoardError. It says the PATH IS ABSENT now, not that bytes were deleted. Present, or any answer but
+    not-found (a denied or unreadable parent), is no receipt."""
+    temp_path_ok(path)
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return {"path": path, "absent": True, "basis": "path absent at close"}
+    except OSError as e:
+        raise BoardError(f"temp_path {path!r} cannot be verified absent ({type(e).__name__}); no receipt") from None
+    raise BoardError(f"temp_path {path!r} still exists: clean it up, or the OC records a temp_blocker and the item is deferred")
+
+
+def temp_rules(op, item, stored, who, oc):
+    """The temp fields of one room.board write, against the STORED row `stored` (None on an add), never the request's word for
+    it. -> the extra event meta (a receipt on a close), or BoardError. A close (done, skip) of a row with a stored path needs
+    the room's own path-absence receipt, blocker or not: a blocker keeps a present path outstanding and never forges a receipt."""
+    path, blocker = item.get("temp_path"), item.get("temp_blocker")
+    held = (stored or {}).get("temp_path")
+    closing = op in CLOSE_OPS
+    if closing and (path or blocker):
+        raise BoardError(f"{op} takes no temp_path or temp_blocker: register them before the close")
+    if path and path != held:
+        if held:
+            raise BoardError(f"{stored['key']} already has the temp path {held!r}: one outside path per item, file another item")
+        if stored and (stored["section"] in CLOSE_SECTIONS or stored.get("owner") != who):
+            raise BoardError("temp_path is set once, by the owner of an open item")
+        temp_path_ok(path)
+    if blocker:
+        _blocker_ok(blocker, held, oc)
+    return {"temp_receipt": temp_receipt(held)} if closing and held else {}
+
+
+def _blocker_ok(blocker, held, oc):
+    """The OC's temp_blocker: only a verified OC, only on an item that has a path, at most 200 characters."""
+    if not oc:
+        raise BoardError("temp_blocker is the OC's")
+    if not held:
+        raise BoardError("temp_blocker needs the item's temp_path first")
+    if len(blocker) > 200:
+        raise BoardError("temp_blocker is at most 200 characters")
 
 
 def check(op, key, item, strict=True):
@@ -35,7 +103,7 @@ def check(op, key, item, strict=True):
     relay seat's file is mirrored as it is (65 of 389 items on 9-23 were deferred without a trigger), and flagged."""
     if op not in OPS:
         raise BoardError(f"op must be one of {list(OPS)}, got {op!r}")
-    item = {k: v for k, v in (item or {}).items() if k in FIELDS and isinstance(v, str) and v.strip()}
+    item = {k: v for k, v in (item or {}).items() if k in FIELDS + TEMP_FIELDS and isinstance(v, str) and v.strip()}
     if op == "add" and not item.get("lede"):
         raise BoardError("add needs a lede")
     if op != "add" and not key:
@@ -94,7 +162,8 @@ def import_files(store, log, directory=None, decls=None):
                             "lede": m["item"].get("lede") or was.get("lede"),
                             "owner": (m["owner"] if _sets_owner(m) else mover) or was.get("owner"),
                             "arc": (m.get("project") if _sets_owner(m) else None) or was.get("arc"), "ts": e.get("ts"),
-                            "imported": bool(m.get("source_file"))}
+                            "imported": bool(m.get("source_file")),
+                            "temp": m["item"].get("temp_path") or was.get("temp")}   # kept through events that omit it, replay included
     made, problems = [], []
     for name in sorted(os.listdir(d)):
         if not name.endswith(".json"):
@@ -127,15 +196,17 @@ def import_files(store, log, directory=None, decls=None):
                 continue                      # the room's change to this key is newer than the file's: it stands
             broke = section in ("deferred", "skipped") and not (it.get("home") and it.get("trigger"))
             try:
+                # a close of a row with a registered outside path meets the same check as room.board's; a refusal tables the item
+                receipt = temp_receipt(was["temp"]) if section in CLOSE_SECTIONS and was and was.get("temp") else None
                 ev = record(log, store, owner, arc, OP_OF[section], key, {k: it.get(k) for k in FIELDS}, strict=False,
                             owner=owner, session=hid, source_file=name,
-                            **({"no_home_or_trigger": True} if broke else {}))
+                            **({"no_home_or_trigger": True} if broke else {}), **({"temp_receipt": receipt} if receipt else {}))
             except BoardError as e:
                 problems.append(f"{name}: item {it.get('id')}: {e}")
                 continue
             made.append(ev)
             latest[key] = {"section": section, "lede": it.get("lede"), "owner": owner, "arc": arc,
-                           "ts": ev.get("ts"), "imported": True}
+                           "ts": ev.get("ts"), "imported": True, "temp": was.get("temp") if was else None}
     return made, problems
 
 
@@ -148,6 +219,8 @@ def show(view, arc, owner=None, last=0):
 
     def line(it):
         extra = [f"{k} {it[k]}" for k in ("home", "trigger") if it.get(k)]
+        if it.get("temp_path") and it["section"] in ("tobuild", "deferred"):       # an outside path still owed (P23-269 S3a)
+            extra.append(f"temp {it['temp_path']} " + (f"OC-HELD: {it['temp_blocker']}" if it.get("temp_blocker") else "OPEN"))
         return " · ".join([it["key"], str(it["owner"]), it.get("lede") or "", *extra])
 
     out = {"arc": arc, **{s: [line(it) for it in items if it["section"] == s] for s in ("tobuild", "deferred", "skipped")}}

@@ -4,7 +4,7 @@
 // a partial, nothing is "delivered"); the replies the daemon grouped show under their send as "room · chair" without the marker line.
 // Any other window keeps the Huddle as the arc's own group chat, with no rooms row.
 // Run through the runner against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1 --directory <worktree>
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/run_page.mjs test_huddle_cross.mjs "http://127.0.0.1:8799/web/index.html?fixtures=1&as=steward"
 import {CDP_PORT} from "./cdp_port.mjs";
 import {isFixturesUrl} from "./fixtures_url.mjs";

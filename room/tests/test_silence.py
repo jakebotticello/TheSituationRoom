@@ -517,6 +517,92 @@ class SilenceAlarm(unittest.TestCase):
         self.clock += silence.AWAY_TICK_S
         self.assertEqual(self.wake(a)["meta"]["backoff"], 0)
 
+    # ---- Away with no open work (orch#556) ------------------------------------------------------------------------
+    def idle_room(self):
+        """An Away room with an empty board, after its first wake, at the usual 30 minutes."""
+        self.say("cc5", at=self.t0)
+        s = self.alarm(mode=lambda: "away")
+        self.clock = self.t0 + 29 * MIN
+        self.assertIsNone(self.wake(s))
+        self.clock = self.t0 + 30 * MIN
+        first = self.wake(s)
+        self.assertEqual(first["meta"]["idle_n"], 0)
+        return s
+
+    def stamped_op(self, chair, op, key, at, **item):
+        self.op(chair, op, key, **item)
+        newest = max(self.store.events, key=lambda i: int(i.split(":")[1]))
+        self.store.events[newest]["ts"] = silence._iso(at)
+
+    def test_away_with_no_open_work_backs_off_30_60_120_240_and_holds_the_cap(self):
+        s = self.idle_room()
+        for n, gap in ((0, 30), (1, 60), (2, 120), (3, 240), (4, 240)):
+            wake_at = self.clock
+            self.say("oc", at=wake_at)                               # the OC's reply to each wake: not new work
+            self.clock = wake_at + gap * MIN - 1
+            self.assertIsNone(self.wake(s), f"n={n}: nothing before {gap} min")
+            self.clock = wake_at + gap * MIN
+            self.assertEqual(self.wake(s)["meta"]["idle_n"], n + 1, f"n={n}")
+
+    def test_a_mode_switch_carries_no_backoff_either_way(self):
+        mode = ["live"]
+        self.ask_owner(at=self.t0)                                    # an empty board and an owner wait: Live's own backoff
+        s = self.alarm(mode=lambda: mode[0])
+        self.clock = self.t0 + 30 * MIN
+        self.assertEqual(self.wake(s)["meta"]["backoff"], 0)
+        for n, gap in ((0, 30), (1, 60), (2, 120)):
+            self.clock += gap * MIN
+            self.assertEqual(self.wake(s)["meta"]["backoff"], n + 1)
+        mode[0] = "away"
+        for idle_n, gap in ((0, 30), (1, 30), (2, 60)):              # Away starts at 30 min, not Live's 240
+            self.clock += gap * MIN
+            self.assertEqual(self.wake(s)["meta"]["idle_n"], idle_n)
+        mode[0] = "live"
+        self.clock += 30 * MIN                                       # and Live starts at 30, not Away's 120
+        self.assertEqual(self.wake(s)["meta"]["backoff"], 1)
+
+    def after_the_second_idle_wake(self, act):
+        """`act(at)` one minute after the second idle wake (the next gap is 60 min), then the pass 31 minutes after that wake."""
+        s = self.idle_room()
+        self.clock += 30 * MIN
+        self.assertEqual(self.wake(s)["meta"]["idle_n"], 1)
+        act(self.clock + MIN)
+        self.clock += 31 * MIN
+        return self.wake(s)
+
+    def test_the_ocs_reply_does_not_clear_the_idle_backoff(self):
+        self.assertIsNone(self.after_the_second_idle_wake(lambda at: self.say("oc", at=at)))
+
+    def test_another_chairs_post_clears_the_idle_backoff(self):
+        out = self.after_the_second_idle_wake(lambda at: self.say("cc5", at=at))
+        self.assertEqual(out["meta"]["idle_n"], 0)
+
+    def test_a_board_op_that_leaves_the_board_empty_clears_the_idle_backoff(self):
+        def add_and_close(at):
+            self.stamped_op("oc", "add", "oc#99", at, lede="quick one")
+            self.stamped_op("oc", "done", "oc#99", at)
+
+        out = self.after_the_second_idle_wake(add_and_close)
+        self.assertEqual(out["meta"]["idle_n"], 0)
+
+    def test_a_new_open_item_restores_the_plain_cadence(self):
+        out = self.after_the_second_idle_wake(lambda at: self.stamped_op("jake", "add", "jake#1", at, lede="new work"))
+        self.assertIsNone(out["meta"]["idle_n"])                     # the owner is no chair: the item alone does it
+
+    def test_a_restart_keeps_the_idle_backoff(self):
+        s = self.idle_room()
+        self.clock += 30 * MIN
+        self.wake(s)
+        stamped = {e["id"]: e["ts"] for e in self.store.events.values()}
+        fresh = Store()
+        for ev in self.log.since(0):
+            fresh.upsert_event(dict(ev, ts=stamped.get(ev["id"], ev["ts"])))
+        again = self.alarm(fresh, mode=lambda: "away")
+        self.clock += 59 * MIN
+        self.assertIsNone(again.pass_())                             # the 60-min gap survived the replay
+        self.clock += MIN
+        self.assertEqual(again.pass_()["meta"]["idle_n"], 2)
+
     def test_a_claimant_nobody_can_reach_reads_unstaffed_and_stays_on_the_line(self):
         self.claim("cc6", "oc#33")
         self.claim("cc5", "oc#20")
@@ -561,6 +647,31 @@ class SilenceAlarm(unittest.TestCase):
         self.assertEqual(out["meta"]["event"], "silence_pending")
         sent.assert_called_once()
 
+    def folds(self, mode):
+        """How many times one fired pass folds the board (P55-16 F10), with an unclaimed item so the Steward is told too."""
+        self.claim("cc6", "oc#33")
+        self.op("oc", "add", "oc#50", lede="nobody's yet")
+        self.clock = self.t0 + 31 * MIN + 1
+        with unittest.mock.patch.object(silence.steward_emit, "emit") as sent, \
+                unittest.mock.patch.object(silence.board, "build_board", wraps=board.build_board) as fold:
+            out = self.alarm(mode=lambda: mode).pass_()
+        self.assertEqual(out["meta"]["event"], "silence_summary")
+        sent.assert_called_once()                                      # the pass reached _work and _tell_steward
+        return fold.call_count
+
+    def test_a_fired_pass_folds_the_board_once_in_live_and_in_away(self):
+        self.assertEqual(self.folds("live"), 1, "the line and the Steward's tell read one fold")
+
+    def test_a_fired_away_pass_folds_the_board_once_with_its_idle_check_too(self):
+        self.assertEqual(self.folds("away"), 1, "the line, the idle check and the Steward's tell read one fold")
+
+    def test_a_pass_that_finds_the_room_busy_folds_no_board(self):
+        self.claim("cc6", "oc#33")
+        self.clock = self.t0 + 5 * MIN
+        with unittest.mock.patch.object(silence.board, "build_board", wraps=board.build_board) as fold:
+            self.assertIsNone(self.alarm().pass_())
+        fold.assert_not_called()
+
     def test_a_backoff_wake_also_waits_for_the_room_to_be_quiet(self):
         s = self.backoff_room()
         wake1 = self.clock
@@ -573,7 +684,7 @@ class SilenceAlarm(unittest.TestCase):
     def test_leaving_dormant_restarts_the_quiet_clock(self):
         self.claim("cc6", "oc#33")
         left = self.t0 + 40 * MIN
-        ev = db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=ARC, body="room mode dormant -> live by jake",
+        ev = db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=ARC, body="room mode dormant -> live by the owner",
                        meta={"event": "mode", "mode": "live", "was": "dormant", "by": "jake"})
         self.store.events[ev["id"]]["ts"] = silence._iso(left)
         s = self.alarm()

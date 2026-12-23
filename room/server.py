@@ -37,7 +37,9 @@
     GET  /api/stream?id=room:<digits>        {boot_id, event}: one event by id, alone; 404 if the log has none
     GET  /api/chair/<instance>/transcript?since=&limit=200  {cursor, session_id, lines[]}
     GET  /api/away?arc=&since=&at=           {arc, watermark, since, kinds}: what changed since a watermark (room/away.py)
-    GET  /api/desk/answered?arc=&limit=50    {arc, total, answered[]}: the arc's answered Desk items, newest first
+    POST /api/tests/dismiss {arc, suite, sig, why, undo?} -> {event, arc, suite, sig, action, why}: the owner's Dismiss (a reason) or Undo
+                                             on one Test Board row; lapses when the row's file changes (P54-1; strict Origin)
+    GET  /api/desk/answered?arc=&limit=50   {arc, total, answered[]}: the arc's answered Desk items, newest first
     GET  /api/lists?arc=                     {arc, lists[]}: the open lists (arc empty: every arc), each item with its state (oc#177)
     POST /api/lists/mark {arc, id, item_key, state, comment?} -> {event, id, item_key, state, comment, marked_at, done?}: the owner's
                                              complete|defer|dismiss|open mark and comment on one item (strict Origin)
@@ -75,14 +77,20 @@
     POST /api/steward/prove_call · /prove_event · /api/letters/prove   a sender's proof challenge, before its bearer goes (attest.py; no bearer)
     POST /api/chair/prove {nonce, chair} · /guest/prove {nonce, guest}   a chair's / guest's proof challenge, before its bearer goes (attest.py; no bearer)
     POST /api/steward/event                  a linked room's event, on the steward room only (steward_link.py; its own link bearer, not the browser token)
+    GET|POST /api/steward/cinder · /api/cinder/pairing   answer "not available" (one stub handler; the Cinder gateway is not part of this distribution)
     GET  /api/steward/{brief,state} · POST /api/steward/{read,say}   the Steward's link bearer, checked first (steward_export.py, steward_link.require)
     POST /api/steward/{push,remote}          the Steward's link bearer: submit a push for this room / read a remote head, through this room's own broker credential (steward_push.py)
+    POST /api/steward/mode {mode}            the Steward's link bearer: this room sets its own mode (P23-267; Mode.set, by "steward")
     POST /api/steward/push_decide {request, action}   the Steward's link bearer: this room's own push client approves or denies its own Desk ask (G137 P3; push_approval.decide)
     POST /api/push/decide {room, request, action}   the owner's Approve/Deny on another room's waiting push, on the steward room only (browser token, strict Origin; G137 P3)
     POST /api/push/extend {hours, expires_utc}   the owner adds 4 or 24 hours to this room's own live push grant (browser token, strict Origin; P36-63)
     POST /api/steward/recover_seat {}        a linked room asks the steward room to recover its OC seat, on the steward room only (steward_seat.recover; its link bearer names the caller)
     GET  /api/guests                         {guests: [{name, revoked, added, unread, last_seen}]}: the cockpit's guest list (oc#202)
     POST /api/guests {op: add|revoke, name}  -> {guest, fingerprint}: the owner adds or revokes an outside-app guest (browser token)
+    GET  /api/logins                        {logins: [{service, label, state, account, why}]}: each service CLI's own status, probed now, never raw output (P54-29; browser token)
+    POST /api/logins {service}               -> {launched}: opens that CLI's own login in a visible Terminal window; state is read only by the next GET (strict Origin)
+    GET  /api/provider-auth                 {vendors[]}: provider key presence/write time and this room's selected billing mode (browser token)
+    POST /api/provider-auth                  {action, vendor, key?|auth_mode?}: cockpit-only key and mode writes; strict Origin, no key echo
     GET  /api/remote                         {port, listening, error, devices[]}: the phone page's door and its bearers, never a token (P20-1; browser token)
     POST /api/remote {op: add|revoke, name}  -> {device, token?}: mint (the token shown once) or remove a phone's bearer (strict Origin). The phone's own
                                              four routes live on a SECOND loopback socket (room/remote.py), never on this one
@@ -129,11 +137,15 @@ from . import slowreq, spawnjobs
 from .approve import ApprovalError
 from . import rollout
 from . import guests as guests_mod
+from . import logins as logins_mod
+from . import api_auth, api_keys, auth_mode
 from . import arcid, attest, coderef, keystore, local_http, models, peer, registry, room_tasks, service, switchboard_port
 from . import remote as remote_mod
-from . import native, native_watch
+from . import native, native_watch, scanprobe
 from . import letters_in, steward_export, steward_git, steward_gitops, steward_link, steward_guest, steward_overrule, steward_push, steward_seat, steward_topbar, switchboard_creds
 from . import roomconfig
+from . import park_gate
+from . import testboard
 from . import steward, terminal as terminal_host
 from .adapter import AdapterError, ClaudeAdapter, Unsupported
 from .codex import CodexAdapter
@@ -146,9 +158,9 @@ FEED_RE = re.compile(r"^/api/chair/([A-Za-z0-9][A-Za-z0-9_-]*)/feed$")
 # identity and the room list (frame discovery, attestation), the static pages, the terminal's and the Steward's own gates.
 TOAST_GET = frozenset({"/api/state", "/api/phases", "/api/notices"})      # the frame's toast poller may also prove itself (peer.frame_host_owned)
 PRIVATE_GET = TOAST_GET | frozenset({
-    "/api/stream", "/events", "/api/activity", "/api/projectmap", "/api/conversation", "/api/huddle", "/api/huddle/cross", "/api/guests",
-    "/api/keys", "/api/desk/answered", "/api/lists", "/api/cmds", "/api/progress", "/api/directives", "/api/spawns", "/api/away", "/api/approvals", "/api/steward/topbar",
-    "/api/remote", "/api/steward/pushlog", "/api/push/status"})
+    "/api/stream", "/events", "/api/activity", "/api/projectmap", "/api/conversation", "/api/huddle", "/api/huddle/cross", "/api/guests", "/api/logins",
+    "/api/keys", "/api/desk/answered", "/api/lists", "/api/cmds", "/api/progress", "/api/directives", "/api/spawns", "/api/away", "/api/approvals", "/api/steward/topbar", "/api/cinder/pairing",
+    "/api/remote", "/api/steward/pushlog", "/api/push/status", "/api/provider-auth"})
 HEAD_RE = re.compile(r"<head[^>]*>", re.I)
 TOKEN_META_RE = re.compile(r"""<meta\s+name=["']room-token["'][^>]*>""", re.I)
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -209,8 +221,13 @@ class PeerRoomStatuses:
         """Each peer's own answer now, for the Steward's Active Rooms: one concurrent /api/identity per room, PEER_PROBE_S each, the
         source Projects uses. -> {id: fields to lay over the cached status}. An answer for this room is up with its boot and code
         ref; a refusal is down; another room's id on the port is down and says so, whatever the cache holds. A hang or an error
-        gives the room no entry, so its cached value stands as unknown."""
+        gives the room no entry, so its cached value stands as unknown. A port nobody listens on (peer.listening_ports) is down at
+        once, the refusal's answer without Windows' ~2 s to refuse; None from the table probes every port."""
+        listening = peer.listening_ports()
+
         def one(entry):
+            if listening is not None and entry["port"] not in listening:
+                return {"observed_at": _status_time(time.time()), "age": 0, "up": False, "boot_id": None, "code_ref": None, "error": None}
             try:
                 identity = local_http.identity(entry["port"], PEER_PROBE_S)
             except (OSError, ValueError):
@@ -295,6 +312,16 @@ class RoomServer(ThreadingHTTPServer):
         self.guests = self.guest_room = None           # guests.Guests and guest_room.GuestRoom, set by __main__ (oc#202)
         self.codeboard = self.shares = None            # the Code Map's {call: handler} and its Shares, set by the runtime (P52-14)
         self.peer_statuses = PeerRoomStatuses()
+        self.room_rows = None                          # (rooms.json stat, rows): registry_rows()
+        # P53-9: the web walk is over a hundred file calls, each waiting for the GIL. An installed release's web/ is never rewritten
+        # and new web code needs a restart, so one walk here serves every request. A checkout (no marker), or a walk that
+        # fails here, leaves None: walked per request, where a failure is the named 503.
+        self.boot_web_version = None
+        if coderef.MARKER.is_file():
+            try:
+                self.boot_web_version = web_version()
+            except OSError:
+                pass
         self.slow = slowreq.SlowWatch()                # its thread starts with the first tracked request
         self.slow.lock = getattr(getattr(room, "log", None), "_lock", None)      # orch#134: a waiter on it is shown its holder
         self.boot_marker = None
@@ -302,6 +329,22 @@ class RoomServer(ThreadingHTTPServer):
         self._identity_logged = False
         self._identity_lock = threading.Lock()
         self.code_ref = coderef.launch_ref()           # read once at boot: the launch tree's HEAD, never loaded-bytes proof
+
+    def registry_rows(self):
+        """GET /api/rooms' registry read (P53-9): validated again only when rooms.json's stat changes, since load() resolves dozens of
+        paths. load() itself stays uncached, homes() feeds the state\\ fences. A failed stat or load raises as load() does and no
+        older rows are served in its place."""
+        try:
+            st = os.stat(registry.PATH)
+        except OSError:
+            return registry.load()                     # its own named refusal
+        key = (str(registry.PATH), st.st_mtime_ns, st.st_size, st.st_ino)
+        cached = self.room_rows
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        rows = registry.load()                         # raises before anything is kept
+        self.room_rows = (key, rows)
+        return rows
 
     def service_actions(self):
         super().service_actions()
@@ -371,6 +414,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, {"error": error, "detail": str(detail)})
 
     def _web_version(self):
+        if self.server.boot_web_version is not None:
+            return self.server.boot_web_version
         try:
             return web_version()
         except OSError as e:     # cc1#7: a web file that cannot be stat'd is a named refusal, never an opaque socket error
@@ -443,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/web-version":
                 return self._send(200, {"version": self._web_version()})
             if path == "/api/rooms":
-                entries = registry.load()
+                entries = self.server.registry_rows()
                 if config.PROJECT == service.ID and config.PROJECT not in entries:
                     entries = {service.ID: service.lookup(service.ID), **entries}      # the builtin Steward holds no registry row
                 if config.PROJECT not in entries:
@@ -482,21 +527,35 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/push/status":
                 return self._push_status(q)
             if path == "/api/state":
+                steps, mark = {"counts": 0.0}, time.perf_counter()          # P54-50: each step's seconds, sent as Server-Timing so a slow read names its leg
+                steps.update(dict.fromkeys(scanprobe.COUNT_LAPS, 0.0))      # NESTED in counts (its wait and its query), never added to the other laps
+                probe = scanprobe.Probe(steps)
+
+                def lap(name):
+                    nonlocal mark
+                    now = time.perf_counter()
+                    steps[name], mark = now - mark, now
                 counts = {}
                 if self.server.room is not None:
                     try:
-                        counts = self.server.room.log.desk_counts(self.server.room.arc)
+                        counts = self.server.room.log.desk_counts(self.server.room.arc, probe)
                     except Exception as e:                         # noqa: BLE001: a counter never fails /api/state
                         self.server.store.set_error("desk_shadow", f"counts: {type(e).__name__}: {e}")
-                state = self.server.store.state()
+                lap("counts")
+                state = self.server.store.state(steps)           # fills "lock" (the wait for the Store lock) and "build"
+                mark = time.perf_counter()
                 state["desk_shadow"].update(counts)
                 state["delivery"], state["mail"] = {}, {}      # per chair: native attempts; desired vs active mail mode
+                steps["delivery"] = steps["mail"] = 0.0         # seeded so the header always names both, in this order
+                steps.update(dict.fromkeys(scanprobe.LAPS, 0.0))   # NESTED in delivery (its two scans and their parts), never added to the other laps
                 if self.server.room is not None and self.server.room.occupancy is not None:
                     try:
-                        state["delivery"] = native_watch.delivery_rows(self.server.room)
+                        state["delivery"] = native_watch.delivery_rows(self.server.room, laps=steps, probe=probe)
+                        lap("delivery")
                         state["mail"] = native.mail_view(self.server.room)
                     except Exception as e:                     # noqa: BLE001: a cockpit row never fails /api/state
                         self.server.store.set_error("delivery", f"{type(e).__name__}: {e}")
+                lap("mail")
                 state["arcs"] = arcid.annotate(state.get("arcs"))      # each arc's project name and theme color
                 state["hidden_arcs"] = arcid.annotate(state.get("hidden_arcs"))
                 state["room_arc"] = config.ROOM_ARC
@@ -508,7 +567,12 @@ class Handler(BaseHTTPRequestHandler):
                 # P49-8: this daemon's configured review policy, a snapshot of the machine config's codex_pin taken at import ("full" with a
                 # default Codex build pinned, else "limited"). It changes only on a daemon restart and says nothing about a launch's success.
                 state["review_mode"] = models.review_mode()
-                return self._send(200, state)
+                lap("rest")
+                body = json.dumps(state, ensure_ascii=False).encode("utf-8")
+                lap("encode")
+                timing = [f"{k};dur={v * 1000:.1f}" for k, v in steps.items()]
+                timing += [f'{k};desc="{v}"' for k, v in probe.notes().items()] if probe.open else []      # counts and samples: desc, never dur
+                return self._send(200, body, extra={"Server-Timing": ", ".join(timing)})
             if path == "/api/stream":
                 return self._stream(q)
             m = CHAIR_RE.match(path)
@@ -546,12 +610,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._huddle_cross_get(q)
             if path == "/api/guests":
                 return self._guests_get()
+            if path == "/api/logins":
+                return self._logins_get()
+            if path == "/api/provider-auth":
+                if q:
+                    raise RoomError(400, "/api/provider-auth takes no query")
+                return self._provider_auth()
             if path == "/api/remote":
                 return self._remote_get(q)
             if path == "/api/keys":
                 return self._send(200, {"keys": keystore.list_keys()})
             if path == "/api/desk/answered":
                 return self._desk_answered(q)
+            if path in ("/api/cinder/pairing", "/api/steward/cinder"):
+                return self._cinder_unavailable()
             if path == "/api/lists":
                 return self._lists(q)
             if path == "/api/cmds":
@@ -890,19 +962,20 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, {"guests": self._guests().rows()})
 
     def _guests_set(self):
-        """POST /api/guests {op: add|revoke|invite|unseat|reseat, name}: the owner adds, revokes (for good), fetches the join prompt of,
-        unseats (credential stops, name kept; P46-38) or reseats (same name, a new token) a guest (oc#202, P23-81).
+        """POST /api/guests {op: add|revoke|invite|connector|unseat|reseat, name}: the owner adds, revokes (for good), fetches the join prompt or the
+        connector entry of, unseats (credential stops, name kept; P46-38) or reseats (same name, a new token) a guest (oc#202, P23-81).
+        `connector` is a read of a live guest's entry for a re-paste (P23-270): nothing minted, rotated, stored or logged.
         The token is written under state\\guests\\ and is never in this answer. A refused name is a 400 that says why; any other
         key is a 400 naming it. -> {guest, fingerprint}: the guest's row, read back from the registry so the echo is the stored
         state (Project Canon 0.4), the new token's fingerprint (an add's or a reseat's; null otherwise), on an add the connector entry (no token in
         it), and on an invite the join prompt (it holds no code, so it can be fetched again)."""
         body = self._json_body()
-        if not isinstance(body, dict) or set(body) != {"op", "name"} or body["op"] not in ("add", "revoke", "invite", "unseat", "reseat") \
+        if not isinstance(body, dict) or set(body) != {"op", "name"} or body["op"] not in ("add", "revoke", "invite", "connector", "unseat", "reseat") \
                 or not isinstance(body["name"], str):
-            raise RoomError(400, "/api/guests takes exactly {op: add|revoke|invite|unseat|reseat, name: a string}")
+            raise RoomError(400, "/api/guests takes exactly {op: add|revoke|invite|connector|unseat|reseat, name: a string}")
         guests = self._guests()
         try:
-            out = {"add": guests.add, "revoke": guests.revoke, "invite": guests.invite, "reseat": guests.reseat,
+            out = {"add": guests.add, "revoke": guests.revoke, "invite": guests.invite, "reseat": guests.reseat, "connector": guests.connector_entry,
                    "unseat": lambda name: guests.revoke(name, keep_name=True)}[body["op"]](body["name"])
         except guests_mod.GuestError as e:
             raise RoomError(400, str(e)) from e
@@ -911,10 +984,40 @@ class Handler(BaseHTTPRequestHandler):
         row = next((r for r in guests.rows() if r["name"] == body["name"]), None)
         echo = {"guest": row, "fingerprint": (out or {}).get("fingerprint")}
         if body["op"] == "add":
-            echo["connector"] = guests.connector(body["name"])        # the app-config entry for THIS room: carries its ROOM_ID
+            try:
+                echo["connector"] = guests.connector(body["name"])    # the app-config entry for THIS room: carries its ROOM_ID
+            except guests_mod.GuestError as e:                        # the guest IS added; only its entry could not be built
+                echo["connector_error"] = str(e)
+        if body["op"] == "connector":
+            echo["connector"] = out["connector"]
         if body["op"] == "invite":
             echo.update(prompt=out["prompt"])
         return self._send(200, echo)
+
+    def _logins_get(self):
+        """GET /api/logins -> {logins: [{service, label, state, account, why}]}: every service's own status command, run now (P54-29)."""
+        return self._send(200, {"logins": logins_mod.probe_all()})
+
+    def _logins_set(self):
+        """POST /api/logins {service}: open that service's own login in a visible Terminal window. -> {launched: service}. The reply says only that the
+        window was asked for: a row's signed-in state comes from the next GET, never from this answer. An unknown service or any other key is a 400 naming it."""
+        body = self._json_body()
+        if not isinstance(body, dict) or set(body) != {"service"} or body["service"] not in logins_mod.SERVICES:
+            raise RoomError(400, f"/api/logins takes exactly {{service: {'|'.join(logins_mod.SERVICES)}}}")
+        try:
+            logins_mod.launch(body["service"])
+        except logins_mod.LoginError as e:
+            raise RoomError(400, str(e)) from e
+        return self._send(200, {"launched": body["service"]})
+
+    def _provider_auth(self, post=False):
+        """Cockpit-only provider key/billing controls. Only safe state fields can enter the reply."""
+        try:
+            settings = api_auth.Settings()
+            result = settings.post(self._json_body(8192)) if post else settings.get()
+        except (api_keys.KeyStoreError, auth_mode.ModeError) as e:
+            raise RoomError(400, str(e)) from None
+        return self._send(200, result)
 
     def _remote_get(self, q):
         """GET /api/remote -> {port, listening, error, devices: [{name, fingerprint, added}]}: the phone page's door and its bearers
@@ -1455,14 +1558,15 @@ class Handler(BaseHTTPRequestHandler):
         body = self._json_body()
         if not isinstance(body, dict):
             raise RoomError(400, "posttool body must be a JSON object")
-        unknown = sorted(set(body) - {"session_id", "tool_name", "tool_use_id", "emitted", "response_id", "agent_id"})
+        unknown = sorted(set(body) - {"session_id", "tool_name", "tool_use_id", "emitted", "response_id", "agent_id",
+                                      "duration_ms"})
         if unknown:
             raise RoomError(400, f"/api/chair/posttool does not handle {unknown}")
         # A predecessor's nudge is only its own mail (`<chair>.prev`): orders for the chair are its successor's.
         return self._send(200, srv.room.posttool(who.address, body.get("tool_use_id"), body.get("tool_name"),
                                                  generation=who.generation, session=body.get("session_id"),
                                                  emitted=body.get("emitted"), response_id=body.get("response_id"),
-                                                 agent_id=body.get("agent_id")))
+                                                 agent_id=body.get("agent_id"), duration_ms=body.get("duration_ms")))
 
     def _native(self, op):
         """POST /api/chair/native/<op>: the room-receipts mod's native mail calls (room/native.py). The gate is the shared
@@ -1612,6 +1716,12 @@ class Handler(BaseHTTPRequestHandler):
             raise RoomError(503, "the room is not enabled on this daemon")
         return self._send(200, read(room))
 
+    def _cinder_unavailable(self):
+        """GET or POST /api/steward/cinder and /api/cinder/pairing: this distribution has no Cinder gateway, so all four answer 404 "not available"
+        (D12). One stub for both routes; a POST's body is left unread, so the connection closes."""
+        self.close_connection = True
+        return self._error(404, "not available", self.path)
+
     def _steward_topbar(self, q):
         """GET /api/steward/topbar (P38): the top-bar data, steward_topbar.view: the watch's last scheduled readings and the newest sample per room."""
         return self._steward_cached(q, "/api/steward/topbar", lambda room: steward_topbar.view(self.server.store, getattr(room, "watch", None)))
@@ -1663,6 +1773,7 @@ class Handler(BaseHTTPRequestHandler):
                 reqs, approvals = getattr(srv, "requests", None), getattr(srv, "approvals", None)
                 data = steward_export.state(srv.store, arc, mode, reqs.snapshot if reqs else None, approvals.overrules if approvals else None,
                                             timings=sections,
+                                            park=lambda: park_gate.block(srv, room, arc, park_gate.configured_chairs(arc)),
                                             roots={"room_id": config.PROJECT, "boot_id": srv.store.boot_id, "code_ref": srv.code_ref,
                                                    "home": str(config.ROOM_HOME), "chairs": str(config.CHAIRS_ROOT), "state": str(config.STATE)})
             else:
@@ -1805,7 +1916,7 @@ class Handler(BaseHTTPRequestHandler):
     def _steward_guest(self):
         """POST /api/steward/guest {op, name} (P46-8, steward_guest.py): the Steward adds or invites one guest of this room. The link bearer is
         checked before the body or any state is read; exact keys, any other refused by name; an add is once per receipt (X-Steward-Receipt),
-        an invite is a read. There is no revoke. The answer is safe metadata and the join prompt, never a token."""
+        an invite and a connector are reads. There is no revoke. The answer is safe metadata and the join prompt, never a token."""
         steward_link.require(self)
         srv, room = self.server, self.server.room
         if room is None or srv.guests is None:
@@ -1819,6 +1930,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if body["op"] == "invite":
                 out = steward_guest.invite(srv.guests, body["name"])
+            elif body["op"] == "connector":
+                out = steward_guest.connector(srv.guests, body["name"])
             else:
                 receipt = self.headers.get("X-Steward-Receipt") or ""
                 out = steward_guest.add(srv.guests, functools.partial(steward_link.once, room.log, srv.store),
@@ -1862,6 +1975,30 @@ class Handler(BaseHTTPRequestHandler):
         except steward_push.PushError as e:
             raise RoomError(e.status, e.detail) from None
         return self._send(200, out)
+
+    def _steward_mode(self):
+        """POST /api/steward/mode {mode} (P23-267): the Steward's room_lifecycle op=mode. THIS room sets its own mode through Mode.set, so the
+        file, the `mode` event and the SSE are a local change's. The link bearer is checked before the body or any state is read; exact keys,
+        any other refused by name; an unknown mode is a 400 naming the allowed list. The answer is the stored read-back and the receipt id
+        (X-Steward-Receipt); the once-per-receipt record lives on the Steward's side, and an unchanged mode writes nothing."""
+        steward_link.require(self)
+        modes = getattr(self.server.room, "mode", None)
+        if modes is None:
+            raise RoomError(503, "the room's mode is not running on this daemon")
+        receipt = self.headers.get("X-Steward-Receipt") or ""
+        if not steward_link.RECEIPT_ID.fullmatch(receipt):
+            raise RoomError(400, "the receipt id is 32 lowercase hex")
+        body = self._json_body()
+        if not isinstance(body, dict) or set(body) != {"mode"}:
+            raise RoomError(400, "/api/steward/mode takes exactly {mode: live|away|dormant}" + (
+                f"; it does not handle {sorted(map(str, set(body) - {'mode'}))}" if isinstance(body, dict) and set(body) - {"mode"} else ""))
+        try:
+            echo = modes.set(body["mode"], "steward")
+        except ValueError as e:
+            raise RoomError(400, str(e)) from e
+        except Exception as e:      # noqa: BLE001: Mode.set writes the file first, then records the event, so a failure here may follow a real change
+            raise RoomError(500, f"the mode change failed ({type(e).__name__}); the room's mode may or may not have changed, read it") from e
+        return self._send(200, {"receipt": {"id": receipt}, "mode": echo})
 
     def _steward_push_decide(self):
         """POST /api/steward/push_decide {request, action} (G137 P3, push_approval.decide): the Steward's owner click, decided by THIS room's own push
@@ -1926,12 +2063,13 @@ class Handler(BaseHTTPRequestHandler):
                                      body=f"STEWARD OVERRIDE: {meta['op']} {meta.get('outcome', phase)} (receipt {receipt[:8]})",
                                      meta={"event": steward_gitops.EVENT, "phase": phase, **meta})
                 db.publish(room.log, srv.store, ev)
-                return True
+                return ev["id"] if meta.get("op") == "fetch" else True
             except Exception:                  # noqa: BLE001 - the caller says the row was not logged
                 return False
         try:
             out = steward_gitops.run(config.PROJECT_DIR, functools.partial(steward_link.once, room.log, srv.store),
-                                     functools.partial(steward_link.record_outcome, room.log, srv.store), emit, receipt, self._json_body())
+                                     functools.partial(steward_link.record_outcome, room.log, srv.store), emit, receipt, self._json_body(),
+                                     client=getattr(room, "push_client", None), summary_get=lambda event: room.log.get(int(event.split(":", 1)[1])))
         except steward_gitops.GitOpError as e:
             raise RoomError(e.status, e.detail) from None
         return self._send(200, out)
@@ -2281,6 +2419,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return self._send(200, seats.set_limits(seatreg.JAKE, body.get("role"),
                                                     {k: v for k, v in body.items() if k != "role"}))
+        except seatreg.SeatError as e:
+            raise RoomError(e.status, e.detail)
+
+    def _role_idle(self):
+        body = self._json_body()
+        seats = getattr(self.server.room, "seats", None)
+        if seats is None:
+            raise RoomError(503, "idle policy is not editable on this daemon")
+        try:
+            return self._send(200, seats.set_idle_minutes(seatreg.JAKE, body))
         except seatreg.SeatError as e:
             raise RoomError(e.status, e.detail)
 
@@ -2769,7 +2917,7 @@ class Handler(BaseHTTPRequestHandler):
     def _desk_answer(self):
         payload = self._json_body()
         ask_id = payload.get("ask") if isinstance(payload, dict) else None
-        ask = self.server.store.events.get(ask_id) if isinstance(ask_id, str) else None
+        ask = self.server.store.get(ask_id) if isinstance(ask_id, str) else None
         if ask and (ask.get("meta") or {}).get("push_approval"):
             from . import push_approval
             client = getattr(self.server.room, "push_client", None)
@@ -2794,6 +2942,7 @@ class Handler(BaseHTTPRequestHandler):
                                                                     h.server.seating)),
                            False),
         "/api/desk/answer": (lambda h, q: h._desk_answer(), True),
+        "/api/cinder/pairing": (lambda h, q: h._cinder_unavailable(), True),      # D12: the stub answers 404 "not available"; strict like the route it replaces
         "/api/chair/spawn": (lambda h, q: h._spawn(), False),
         "/api/chair/handoff": (lambda h, q: h._handoff(), False),
         "/api/chair/handoff/cancel": (lambda h, q: h._handoff(cancel=True), False),
@@ -2813,9 +2962,13 @@ class Handler(BaseHTTPRequestHandler):
         "/api/silence": (lambda h, q: h._silence(), True),
         "/api/voice": (lambda h, q: h._voice(), True),            # P40-1: it sets how OC writes to the owner, so strict
         "/api/mode": (lambda h, q: h._mode(), True),             # P11-5: it idles or wakes the whole room, so strict
+        "/api/tests/dismiss": (lambda h, q: h._send(200, testboard.dismiss(h._json_body(), h.server.store, h.server.room.log)),
+                               True),                                    # P54-1: it clears a red from the owner's card with his reason, so strict
         "/api/huddle": (lambda h, q: h._huddle_set(), True),      # it picks who a message to the huddle reaches, so strict
         "/api/huddle/cross": (lambda h, q: h._huddle_cross(), True),      # it posts as the owner into other rooms, so strict
         "/api/guests": (lambda h, q: h._guests_set(), True),      # it mints and revokes a credential, so strict (oc#202)
+        "/api/logins": (lambda h, q: h._logins_set(), True),      # it opens a login window on the owner's desktop, so strict (P54-29)
+        "/api/provider-auth": (lambda h, q: h._provider_auth(post=True), True),
         "/api/remote": (lambda h, q: h._remote_set(), True),      # it mints and revokes the phone's bearer, so strict (P20-1)
         "/api/project": (lambda h, q: h._project_create(), True),
         "/api/rooms/create": (lambda h, q: h._rooms_create(), True),
@@ -2830,6 +2983,7 @@ class Handler(BaseHTTPRequestHandler):
         "/api/chair/interrupt": (lambda h, q: h._interrupt(), True),
         "/api/seat": (lambda h, q: h._seat(), True),
         "/api/roles/limits": (lambda h, q: h._role_limits(), True),
+        "/api/roles/idle": (lambda h, q: h._role_idle(), True),
         "/api/diff/comment": (lambda h, q: h._diff_comment(), True),     # oc#148: it types into a chair, so strict
         "/api/codeboard": (lambda h, q: h._codeboard(), True),           # P52-14: it stores boards as the owner, so strict
         "/api/keys": (lambda h, q: h._send(200, keystore.post(h._json_body())),
@@ -2879,6 +3033,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._prove({"/api/steward/prove_call": "call", "/api/steward/prove_event": "event"}.get(path, "letters"))
             if path == "/api/steward/event":
                 return self._steward_event()
+            if path == "/api/steward/cinder":
+                return self._cinder_unavailable()
             if path == "/api/steward/read":
                 return self._steward_export("read")
             if path == "/api/steward/say":
@@ -2895,6 +3051,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._steward_push(path.rsplit("/", 1)[1])
             if path == "/api/steward/push_decide":
                 return self._steward_push_decide()
+            if path == "/api/steward/mode":
+                return self._steward_mode()
             if path == "/api/steward/git":
                 return self._steward_git()
             if path == "/api/steward/guest":

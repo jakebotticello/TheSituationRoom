@@ -60,21 +60,32 @@ def _result(n, d, text, uuid, status=None):
     return _line(n, d, tool_result_text(head + (text or "")), uuid=uuid)
 
 
+def raw_call_id(raw):
+    """A raw tool call's identity; result and bookkeeping lines contribute nothing."""
+    marker = b'"call_id"' if isinstance(raw, bytes) else '"call_id"'
+    if marker not in raw:
+        return None
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return None
+    p = d.get("payload") if isinstance(d, dict) and d.get("type") == "response_item" else None
+    if (isinstance(p, dict) and p.get("type") in ("function_call", "custom_tool_call")
+            and isinstance(p.get("call_id"), str)):
+        return p["call_id"]
+    return None
+
+
 def _raw_calls(f, upto):
-    """call_ids of the raw tool calls in lines [0, upto), scanned once per file.
+    """Tailer-owned raw-call IDs when primed; otherwise incrementally scan this context's prefix.
     A call is written before the item that repeats it (170 of 170 on this box, 9-23), so the lines before n
     are enough; no look-ahead, and a page that starts mid-file still knows every earlier call."""
     if f.get("_scan", 0) > len(f["lines"]):         # the tailer reset a truncated file
         f["_scan"], f["_calls"] = 0, set()
     calls = f.setdefault("_calls", set())
     for raw in f["lines"][f.get("_scan", 0):upto]:
-        if '"call_id"' in raw and '"response_item"' in raw:
-            try:
-                p = json.loads(raw).get("payload") or {}
-            except ValueError:
-                continue
-            if p.get("type") in ("function_call", "custom_tool_call"):
-                calls.add(p.get("call_id"))
+        if (call_id := raw_call_id(raw)) is not None:
+            calls.add(call_id)
     f["_scan"] = max(f.get("_scan", 0), upto)
     return calls
 
@@ -115,7 +126,7 @@ def _item(n, d, it):
 
 
 def compact_line(d, n, f):
-    """One rollout line -> a line, a list of lines, or None. `f` is the tailer's cache of this file."""
+    """One rollout line -> a line, a list of lines, or None. `f` is the request's file context."""
     t, p = d.get("type"), d.get("payload") or {}
     pt = p.get("type")
     if t == "event_msg":

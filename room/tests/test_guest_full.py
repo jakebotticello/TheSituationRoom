@@ -107,7 +107,7 @@ class Ask(GuestFull):
 
     def test_a_guest_may_say_and_ask_the_room_and_the_owner(self):
         for to in ("room", "jake"):
-            self.ok("say", {"to": to, "body": "x"})
+            self.ok("say", {"to": to, "body": "x", **({"alert": True} if to == "jake" else {})})      # P57-5: routine says to jake are refused
             self.ok("ask", {"to": to, "items": ["A1: x"]})
 
     def test_a_chair_removed_from_the_roster_is_refused(self):

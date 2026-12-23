@@ -98,11 +98,11 @@ try {
   check("a file offers Show in Files, and opens only that path", await ev(`(() => { [...document.querySelectorAll('.cmx-side .cmx-actions button')].find((b) => b.textContent === 'Show in Files').click(); return T.opened.join(); })()`) === "room/server.py");
 
   await ev(`${q('.cmx-hit')}.dispatchEvent(new MouseEvent('click', {bubbles: true}))`);
-  check("selecting a wire shows its supporting locations", await until(`document.querySelector('.cmx-side h4')?.textContent === 'Supporting locations'`));
+  check("selecting a wire shows its supporting locations", await until(`document.querySelector('.cmx-side h4')?.textContent === 'Supporting Locations'`));
 
   await ev(`${card("mcp.py")}.click()`);
   await ev(`document.querySelector('.cmx-side button.why').click()`);
-  check("a connection's evidence opens from the inspector's list, by button", await until(`document.querySelector('.cmx-side h4')?.textContent === 'Supporting locations'`)
+  check("a connection's evidence opens from the inspector's list, by button", await until(`document.querySelector('.cmx-side h4')?.textContent === 'Supporting Locations'`)
     && (await text(".cmx-eyebrow")).startsWith("Connection ·"), await text(".cmx-eyebrow"));
   await ev(`${card("server.py")}.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))`);
   await ev(`${card("server.py")}.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))`);
@@ -110,7 +110,7 @@ try {
   check("going back keeps the part where it was", await ev(`${card("Room core")}.getAttribute('aria-pressed')`) === "true");
 
   await ev(`(() => { const s = ${q(".cmx-search")}; s.value = "rules"; s.dispatchEvent(new Event('input', {bubbles: true})); })()`);
-  check("search lists what matched and where", await until(`document.querySelectorAll('.cmx-side li').length >= 1`) && (await text(".cmx-side h3")) === "Search results");
+  check("search lists what matched and where", await until(`document.querySelectorAll('.cmx-side li').length >= 1`) && (await text(".cmx-side h3")) === "Search Results");
   await ev(`document.querySelector('.cmx-side li button').click()`);
   check("a hit takes you to that entity among its siblings", await until(`document.querySelector('.cmx-side h3')?.textContent === 'rules.py'`) && JSON.stringify(await crumbs()) === JSON.stringify(["TSaR", "Approvals"]), await crumbs());
   check("search clears itself on arrival", await ev(`${q(".cmx-search")}.value`) === "");
@@ -118,14 +118,14 @@ try {
   await ev(`${crumbsTop()}.click()`);
   await until(`document.querySelectorAll('.cmx-card:not(.boundary)').length === 4`);
   await ev(`(() => { const f = ${q(".cmx-flow")}; f.value = 'approval'; f.dispatchEvent(new Event('change', {bubbles: true})); })()`);
-  check("a flow opens at step 1 of 5", await until(`document.querySelector('.cmx-eyebrow')?.textContent === 'Flow · step 1 of 5'`));
+  check("a flow opens at step 1 of 5", await until(`document.querySelector('.cmx-eyebrow')?.textContent === 'Flow · Step 1 of 5'`));
   check("the step names its ends and note", (await text(".cmx-step strong")) === "mcp.py → rules.py", await text(".cmx-step strong"));
   check("the active wire is visibly on, the rest dimmed", await n(".cmx-wire.on") >= 1 && await n(".cmx-wire.dim") >= 1);
   const nextBtn = `[...document.querySelectorAll('.cmx-side .cmx-actions button')].find((b) => b.textContent === 'Next')`;
   for (let i = 0; i < 4; i++) await ev(`${nextBtn}.click()`);
   check("the unresolved step says so, not a guess", (await text(".cmx-step strong")) === "No evidence for this step", await text(".cmx-step strong"));
   await ev(`${nextBtn}.click()`);
-  check("Next wraps to step 1", await text(".cmx-eyebrow") === "Flow · step 1 of 5");
+  check("Next wraps to step 1", await text(".cmx-eyebrow") === "Flow · Step 1 of 5");
   await ev(`[...document.querySelectorAll('.cmx-side .cmx-actions button')].find((b) => b.textContent === 'Exit flow').click()`);
   check("exiting a flow resets the control and the panel", await ev(`${q(".cmx-flow")}.value`) === "" && (await text(".cmx-side h3")) === "TSaR", await text(".cmx-side h3"));
 

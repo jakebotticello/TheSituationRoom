@@ -274,5 +274,92 @@ class Letters(unittest.TestCase):
         self.assertEqual(self.post(LETTER)[0], 200)                                         # the retry then queues it
 
 
+class DestLock(unittest.TestCase):
+    """P55-9: the per-destination lock and the retry-file reset a park will use."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        patch = mock.patch.object(letters, "spool_root", lambda: self.root / "spool")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.beta, self.alpha = self.root / "spool" / "beta", self.root / "spool" / "alpha"
+        for folder in (self.beta, self.alpha):
+            folder.mkdir(parents=True)
+
+    def test_reset_removes_only_the_destinations_retry_files(self):
+        for name in ("a.1.json", "a.1.try", "a.2.try"):
+            (self.beta / name).write_text("{}", encoding="utf-8")
+        (self.alpha / "b.1.try").write_text("{}", encoding="utf-8")
+        receipt = letters.receipts_root() / "beta" / "a.1.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text("{}", encoding="utf-8")
+        out = letters.reset_tries("beta")
+        self.assertEqual(out, {"removed": ["a.1.try", "a.2.try"], "failed": []})
+        self.assertEqual(sorted(p.name for p in self.beta.iterdir()), ["a.1.json"])
+        self.assertTrue((self.alpha / "b.1.try").exists() and receipt.exists())
+
+    def test_reset_of_a_destination_with_no_folder_removes_nothing(self):
+        self.assertEqual(letters.reset_tries("ghost"), {"removed": [], "failed": []})
+
+    def test_a_retry_file_that_will_not_go_is_named_not_hidden(self):
+        (self.beta / "a.1.try").mkdir()                                  # unlink of a directory fails
+        (self.beta / "a.2.try").write_text("{}", encoding="utf-8")
+        out = letters.reset_tries("beta")
+        self.assertEqual(out["removed"], ["a.2.try"])
+        self.assertEqual([name for name, _ in out["failed"]], ["a.1.try"])
+
+    def test_the_locked_helper_refuses_a_caller_that_does_not_hold_the_lock(self):
+        with self.assertRaises(RuntimeError):
+            letters.reset_tries_locked("beta")
+        with letters.dest_lock("alpha"), self.assertRaises(RuntimeError):      # another destination's lock is not this one's
+            letters.reset_tries_locked("beta")
+
+    def test_another_thread_holding_the_lock_does_not_let_this_thread_use_the_locked_helper(self):
+        held, release, errors = threading.Event(), threading.Event(), []
+        def holder():
+            with letters.dest_lock("beta"):
+                held.set()
+                release.wait(5)
+        thread = threading.Thread(target=holder)
+        thread.start()
+        self.assertTrue(held.wait(5))
+        try:
+            with self.assertRaises(RuntimeError) as caught:             # locked() is true, but it is not this thread's lock
+                letters.reset_tries_locked("beta")
+            self.assertIn("this thread to hold", str(caught.exception))
+        finally:
+            release.set()
+            thread.join(5)
+        with letters.dest_lock("beta", wait=0.05):
+            self.assertEqual(letters.reset_tries_locked("beta"), {"removed": [], "failed": []})
+
+    def test_a_destination_that_is_not_a_room_id_is_refused_by_name_before_any_lock_or_path(self):
+        for bad in ("", "Beta", "../x", "a/b", "a b", None, 7, "x" * 70):
+            with self.assertRaises(ValueError, msg=bad):
+                with letters.dest_lock(bad):
+                    pass
+            with self.assertRaises(ValueError, msg=bad):
+                letters.reset_tries(bad)
+        self.assertNotIn("../x", letters._DEST)
+
+    def test_the_lock_is_not_reentrant_and_a_busy_one_is_a_named_result_after_the_wait(self):
+        with letters.dest_lock("beta"):
+            with self.assertRaises(letters.DestBusy) as busy:
+                letters.reset_tries("beta", wait=0.05)                     # reset takes the lock itself: held here, so it is busy
+            self.assertIn("beta", str(busy.exception))
+            with letters.dest_lock("alpha", wait=0.05):                    # another destination is free
+                pass
+        with letters.dest_lock("beta", wait=0.05):                         # released after the with, and after a refusal
+            self.assertEqual(letters.reset_tries_locked("beta"), {"removed": [], "failed": []})
+
+    def test_a_raise_inside_the_lock_still_releases_it(self):
+        with self.assertRaises(KeyError), letters.dest_lock("beta"):
+            raise KeyError("x")
+        with letters.dest_lock("beta", wait=0.05):
+            pass
+
+
 if __name__ == "__main__":
     unittest.main()

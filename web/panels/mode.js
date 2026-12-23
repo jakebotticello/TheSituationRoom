@@ -1,4 +1,4 @@
-// The room mode slider (P11-5): Live, Away or Dormant, on a vertical three-way control in the nav rail above Settings.
+// The room mode slider (P11-5): Live, Away or Dormant, on a three-stop horizontal control in the nav rail above Settings.
 // The room owns the mode (state/mode.json); the page paints /api/state's `mode` or the POST echo, never its own guess.
 // Pure: no imports, so node tests it directly.
 

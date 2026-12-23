@@ -515,6 +515,66 @@ class Client(unittest.TestCase):
         self.assertIn("may have acted", str(caught.exception))
         self.assertNotIn("nothing was changed", str(caught.exception))
 
+    # P23-267: set_mode reaches a fixed path that no endpoint name, MCP tool or generic caller can name.
+
+    def test_mode_is_in_no_endpoint_table_and_call_by_name_refuses_it(self):
+        self.assertNotIn("mode", link.ENDPOINTS)
+        self.assertNotIn(link.MODE_PATH, [path for _, path in link.ENDPOINTS.values()])
+        with mock.patch.object(link.local_http, "identity") as ident, self.assertRaises(link.StewardLinkError) as caught:
+            self.go(endpoint="mode", body={"mode": "dormant"})
+        self.assertEqual(caught.exception.kind, "unknown-endpoint")
+        ident.assert_not_called()
+
+    def test_set_mode_posts_exactly_the_mode_to_the_fixed_path_after_the_identity_proof(self):
+        seen = {}
+
+        class Response:
+            status = 200
+
+            def read(self, n=-1):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(request, timeout):
+            seen.update(url=request.full_url, method=request.get_method(), data=request.data, auth=request.get_header("Authorization"),
+                        receipt=request.get_header("X-steward-receipt"), timeout=timeout)
+            return Response()
+        with mock.patch.object(link.local_http, "identity", return_value={"room_id": "alpha"}), mock.patch.object(link.local_http, "open_local", opener), \
+                mock.patch.object(config, "STATE", self.state):
+            status, parsed, rid = link.set_mode("alpha", "dormant", self.REQ)
+        self.assertEqual((status, parsed, rid), (200, {"ok": True}, self.REQ))
+        self.assertEqual((seen["url"], seen["method"], json.loads(seen["data"])), ("http://127.0.0.1:9001" + link.MODE_PATH, "POST", {"mode": "dormant"}))
+        self.assertEqual((seen["auth"], seen["receipt"], seen["timeout"]), ("Bearer " + "t" * 40, self.REQ, link.BUDGETS["mode"]))
+
+    def test_set_mode_refuses_a_bad_mode_or_receipt_by_name_before_any_token_or_network(self):
+        with mock.patch.object(link.local_http, "identity") as ident, mock.patch.object(link.creds, "read_token") as read:
+            for mode, receipt in (("sleepy", self.REQ), (None, self.REQ), (["live"], self.REQ), ("DORMANT", self.REQ), ("live", "short"), ("live", None), ("live", 7)):
+                with self.subTest(mode=mode, receipt=receipt), self.assertRaises(link.StewardLinkError) as caught:
+                    link.set_mode("alpha", mode, receipt)
+                self.assertEqual(caught.exception.kind, "refused")
+                self.assertFalse(caught.exception.maybe_sent)
+            ident.assert_not_called()
+            read.assert_not_called()
+        with self.assertRaisesRegex(link.StewardLinkError, r"\['live', 'away', 'dormant'\]"):
+            link.set_mode("alpha", "sleepy", self.REQ)
+
+    def test_a_set_mode_that_had_begun_to_leave_may_have_acted_and_one_that_never_left_did_not(self):
+        with mock.patch.object(link.local_http, "identity", return_value={"room_id": "alpha"}), \
+                mock.patch.object(link.local_http, "open_local", side_effect=TimeoutError("t")), mock.patch.object(config, "STATE", self.state), \
+                self.assertRaises(link.StewardLinkError) as caught:
+            link.set_mode("alpha", "away", self.REQ)
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertTrue(caught.exception.maybe_sent)
+        with mock.patch.object(link.local_http, "identity", side_effect=OSError("down")), mock.patch.object(config, "STATE", self.state), \
+                self.assertRaises(link.StewardLinkError) as caught:
+            link.set_mode("alpha", "away", self.REQ)
+        self.assertEqual((caught.exception.kind, caught.exception.maybe_sent), ("unreachable", False))
+
     def clock(self, *ticks):
         """link.CLOCK reading these seconds in order: began, then one reading per stamp the call takes."""
         return mock.patch.object(link, "CLOCK", side_effect=list(ticks))
@@ -671,7 +731,7 @@ class Client(unittest.TestCase):
                 link.forward({"op": "x"})
         self.assertEqual([t for _, t in seen], [link.CALL_TIMEOUT_S, 60, 120])
         self.assertEqual({"start": 480, "restart": 60, "stop": 480, "status": 20, "hide": 20, "configure": 20, "unregister": 120, "create": 120,
-                          "move_home": 600, "move_home_undo": 600, "create_status": 20, "gh_account": 45, "accounts": 20, "creates": 20, "discard": 180, "resume": 120},
+                          "move_home": 600, "move_home_undo": 600, "create_status": 20, "gh_account": 45, "accounts": 20, "creates": 20, "discard": 180, "resume": 120, "mode": 30},
                          link.LIFECYCLE_TIMEOUT_S)
 
     def test_refusals_are_named_and_never_carry_the_token(self):

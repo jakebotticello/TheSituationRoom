@@ -4,7 +4,10 @@ no team, and ENGs on alpha and gamma.
 
 The contract under test: the raw request is judged FIRST (before any default is filled), the effective team and arc are the room's
 own, `_authorize` judges the proposed or current chair, and start/stop/recover judge it again inside the occupancy transition."""
-from room import config, roomconfig, seatreg
+from room import config, db, mcp, roomconfig, seatreg
+from room.occupancy import Occupancy, OccupantRef
+from room.seating import Seating
+from room.store import Store
 from room.tests.test_team_seat_op import TeamBase
 
 ENG = {"vendor": "claude", "roles": ["ENG"]}
@@ -44,6 +47,44 @@ class LeadBase(TeamBase):
                 return {"generation": generation}
         self.seats.occupancy, self.seats.origin = LifecycleOcc(), "http://127.0.0.1:9876"
         return self.seats.occupancy
+
+
+class LeadIdleBusy(LeadBase):
+    def setUp(self):
+        super().setUp()
+        store, log = Store(), db.Log(self.tmp / "busy.db")
+        self.addCleanup(log.close)
+        room = mcp.Room(store, log, config.ROOM_ARC)
+        seating = Seating(self.tmp / "occupants.json", chairs=("engi4",), arc=config.ROOM_ARC)
+        seating.record({"chair": "engi4", "generation": 3, "session_id": "saved"})
+        self.live = Occupancy(seating, {}, mcp.Chairs(self.tmp / "busy_tokens.json"), room)
+        self.live._set("engi4", "current", OccupantRef("engi4", 3, "saved", {}, {}))
+        self.seats.occupancy = self.live
+
+    def test_own_team_busy_mark_is_stored_and_oc_can_clear_it(self):
+        echo = self.seats.lifecycle("lead", "busy", {"name": "engi4", "generation": 3, "busy": True})
+        mark = self.live.seating.last("engi4")["idle_busy"]
+        self.assertEqual(echo["idle_busy"], mark)
+        self.assertEqual((mark["generation"], mark["by"], mark["team"], mark["busy"]), (3, "lead", "alpha", True))
+        self.seats.lifecycle("oc", "busy", {"name": "engi4", "generation": 3, "busy": False})
+        self.assertFalse(self.live.seating.last("engi4")["idle_busy"]["busy"])
+
+    def test_other_team_and_eng_cannot_mark_and_bad_shapes_name_the_refusal(self):
+        for actor in ("lead2", "engi4"):
+            with self.subTest(actor=actor), self.assertRaises(seatreg.SeatError) as cm:
+                self.seats.lifecycle(actor, "busy", {"name": "engi4", "generation": 3, "busy": True})
+            self.assertEqual(cm.exception.status, 403)
+        for extra in ({"busy": 1}, {"busy": True, "unknown": True}, {"busy": True, "generation": "3"}):
+            with self.subTest(extra=extra), self.assertRaises(seatreg.SeatError) as cm:
+                self.seats.lifecycle("lead", "busy", {"name": "engi4", "generation": 3, **extra})
+            self.assertEqual(cm.exception.status, 400)
+        self.assertNotIn("idle_busy", self.live.seating.last("engi4"))
+
+    def test_stale_generation_cannot_write_a_busy_mark(self):
+        with self.assertRaises(seatreg.SeatError) as cm:
+            self.seats.lifecycle("lead", "busy", {"name": "engi4", "generation": 2, "busy": True})
+        self.assertEqual(cm.exception.status, 409)
+        self.assertNotIn("idle_busy", self.live.seating.last("engi4"))
 
 
 class LeadAdds(LeadBase):

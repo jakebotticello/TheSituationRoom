@@ -6,20 +6,20 @@
 
 Every stage first PROBES the machine's actual state (the installed ref, the seeded files, a listener, the vendor CLI's own status) and skips when
 the state is already what it wants, acts when it is absent, and refuses by name, changing nothing, when something else is there. No stage keys on a
-stored pid, an old environment variable or its own earlier record: the state file is a report for the person and the Desk, never an input.
+stored pid, an old environment variable or its own earlier record: the state file is a report for the person, never an input.
 
 The default stages, in order: check (conflicts first), deps (the envelope's job; probes only), seed (room.init --preview), then, when Codex is
 selected, cli:codex (its pinned CLI, room.preview_setup.install_step) and pin:codex (room.pin_codex on the recorded exe), so the host, the Steward and
 every room boot WITH the pin; install (the sample room's files excluded in the clone, then room.install with the explicit offline cache), host (the switchboard answers and the bundled room is seeded,
 paused), room (a running bundled room is restarted). Setup stops there, exits 0 and opens the frame: sign-in, Claude's CLI install and the automatic start of the one chair (seeded auto_start)
 belong to the app. auth and connect for the provider the chair runs on (the vendor CLI's own signed-in status with a bounded wait for the person, then
-room.vendor_mcp) run only on `--with-auth` or an explicit `--stage`, for a hand run or the Desk's diagnosis; they are preceded by cli. `providers` is
+room.vendor_mcp) run only on `--with-auth` or an explicit `--stage`, for a hand run or a diagnosis; they are preceded by cli. `providers` is
 the set the person selected; the provider the single chair runs on is DERIVED from it (Claude whenever Claude is selected, Codex only for a Codex-only
 selection), never passed.
 
 The same run is a fresh install, a re-run and an owned update. An installed version equal to the clone's `ref` is up to date; one that is an
-ancestor of it is updated by room.install, which stages and verifies the new version before selecting it and keeps the old one; anything else (a
-version that is not part of this clone's history, a port held by something that is not TSaR) is refused by name. Every run applies the install with
+ancestor of it is updated by room.install, which stages and verifies the new version before selecting it and keeps the old one; a version that is
+not part of this clone's history is refused by name. A default port held by something that is not TSaR is not refused here: room.install picks and saves another. Every run applies the install with
 --start-host --force-host (a stopped host is started, a running one is moved even on the same version) and then restarts the bundled room through
 its lifecycle owner when that proves it RUNNING (a stopped room stays stopped, and so does one a failed restart left stopped: the person starts it from
 the cockpit), so a widening Claude -> Both or Codex -> Both, or a pin, that an earlier run wrote and did not finish applying to the host is applied by
@@ -39,12 +39,13 @@ import time
 from dataclasses import dataclass, field
 
 STATE_VERSION = 1
-HOST_PORT, STEWARD_PORT = 8780, 8781
+HOST_PORT = 8780                                # the default; the port the host listens on is the one room.ports saved (host_port)
 PROVIDERS = ("claude", "codex")
 EXIT = {"done": 0, "refused": 1, "failed": 2, "waiting": 3}
 ROOM_FILES = ("/CLAUDE.md", "/AGENTS.md", "/canon/BOOT.md", "/canon/changelog/", "/canon/foundation/")      # exclude_room_files
+from room import ports
 from room.machine_config import CODEX_PIN_KEY, VENDORS_KEY
-from room.preview_setup import PIN_REQUIRED, Failed, Refusal, Waiting, install_step, probe, read_seed, run_command, start_login, vendor_exe      # the functions the Switchboard shares, in the payload  # noqa: F401
+from room.preview_setup import ISSUE, PIN_REQUIRED, Failed, Refusal, Waiting, install_step, probe, read_seed, run_command, start_login, vendor_exe      # the functions the Switchboard shares, in the payload  # noqa: F401
 
 
 def _listening(port):
@@ -90,7 +91,7 @@ class Ctx:
     @property
     def oc_vendor(self):
         """The one provider the sample chair runs on. A seeded machine keeps the `first` its seed recorded (a Codex machine widened to Both still runs
-        its chair on Codex); before any seed it is derived: Claude whenever it is selected, Codex only for a Codex-only selection (Public_Distro §3)."""
+        its chair on Codex); before any seed it is derived: Claude whenever it is selected, Codex only for a Codex-only selection."""
         held = (self.json_file(self.machine("bundled_room.json")) or {}).get("first")
         return held if held in PROVIDERS else "claude" if "claude" in self.providers else "codex"
 
@@ -120,7 +121,7 @@ class Ctx:
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as exc:
-            raise Refusal(f"{path} will not read ({type(exc).__name__})", "do not delete it; show the Desk") from None
+            raise Refusal(f"{path} will not read ({type(exc).__name__})", f"do not delete it; {ISSUE}") from None
 
 
 def installed_ref(ctx):
@@ -129,10 +130,19 @@ def installed_ref(ctx):
     try:
         current = json.loads(text.splitlines()[-1])["current"]
     except (ValueError, KeyError, IndexError, TypeError):
-        raise Failed(f"room.install --status gave no readable answer (exit {code})", "run again; if it repeats show the Desk") from None
+        raise Failed(f"room.install --status gave no readable answer (exit {code})", f"run again; if it repeats {ISSUE}") from None
     if current.get("error"):
-        raise Refusal(f"the installed version is unusable: {current['error']}", "do not change it; show the Desk")
+        raise Refusal(f"the installed version is unusable: {current['error']}", f"do not change it; {ISSUE}")
     return current.get("ref")
+
+
+def host_port(ctx):
+    """-> the switchboard port room.install chose and saved (the default before any is saved), read fresh from the machine's ports file: a held
+    default makes install pick another, so the import-time constant is not the host's port."""
+    try:
+        return ports.load(ctx.machine("ports.json"))["switchboard"]
+    except ports.PortsError as exc:
+        raise Failed(f"the switchboard port could not be read: {exc}", f"do not edit it; {ISSUE}") from None
 
 
 def wanted_ref(ctx):
@@ -154,19 +164,17 @@ def is_ancestor(ctx, older, newer):
 
 def check_probe(ctx):
     ref = installed_ref(ctx)
-    if ref is None and any(ctx.listening(port) for port in (HOST_PORT, STEWARD_PORT)):
-        raise Refusal(f"port {HOST_PORT} or {STEWARD_PORT} is held and TSaR is not installed here", "close the program holding it, then run setup again")
-    if ref is not None:
+    if ref is not None:                                         # a held default port is room.install's to route around (it picks and saves another)
         wanted = wanted_ref(ctx)
         if ref != wanted and not is_ancestor(ctx, ref, wanted):
-            raise Refusal(f"the installed version ({ref[:8]}) is not an earlier version of this clone ({wanted[:8]})", "setup does not replace it; show the Desk")
+            raise Refusal(f"the installed version ({ref[:8]}) is not an earlier version of this clone ({wanted[:8]})", f"setup does not replace it; run git pull in the clone, then setup again; if it repeats {ISSUE}")
     return "done"
 
 
 def deps_probe(ctx):
     for name in (ctx.python, ctx.git):
         if not (pathlib.Path(name).is_file() or ctx.runner(["where.exe", name])[0] == 0):
-            raise Refusal(f"{name} is not available", "the Setup envelope supplies it; this library only checks")
+            raise Refusal(f"{name} is not available", f"run Setup.exe again, which supplies it; if it repeats {ISSUE}")
     return "done"
 
 
@@ -175,12 +183,12 @@ def seed_probe(ctx):
     if config is None and trigger is None:
         return "todo"
     if config is None or trigger is None:
-        raise Refusal("the machine is partly seeded", "do not delete anything; show the Desk")
+        raise Refusal("the machine is partly seeded", f"do not delete anything; {ISSUE}")
     held, wanted, vendors = trigger.get("preference"), ctx.preference, config.get(VENDORS_KEY)
     if os.path.normcase(config.get("product_root", "")) != os.path.normcase(ctx.product_root) or trigger.get("roster") != []:
-        raise Refusal("this machine was seeded for something else", "setup never overwrites it; show the Desk")
+        raise Refusal("this machine was seeded for something else", f"setup never overwrites it; {ISSUE}")
     if vendors not in (None, held) and not (vendors == wanted == "both"):       # config first, then the seed: both-over-single is a widen the last run left half done
-        raise Refusal(f"this machine's vendors setting ({vendors}) does not match its seed ({held})", "do not edit it; show the Desk")
+        raise Refusal(f"this machine's vendors setting ({vendors}) does not match its seed ({held})", f"do not edit it; {ISSUE}")
     return "done" if held == wanted == vendors else "todo"
 
 
@@ -190,13 +198,13 @@ def seed_act(ctx):
     if ctx.json_file(ctx.machine("bundled_room.json")) is not None:
         code, text = ctx.run_here([ctx.python, "-m", "room.bundled_room", "widen", ctx.preference])
         if code:
-            raise Refusal(f"room.bundled_room widen refused: {text[-300:]}", "nothing else was changed; if it repeats show the Desk")
+            raise Refusal(f"room.bundled_room widen refused: {text[-300:]}", f"If you changed assistants, choose the previous one or Both; otherwise run setup again; if it repeats {ISSUE}")
         return
     argv = [ctx.python, "-m", "room.init", "--universal", ctx.universal, "--universal-docs", *ctx.universal_docs, "--product-root", ctx.product_root,
             "--preview", "--provider", ctx.preference]
     code, text = ctx.run_here(argv + (["--time-zone", ctx.time_zone] if ctx.time_zone else []))
     if code:
-        raise Refusal(f"room.init refused: {text[-300:]}", "setup stopped before changing anything else")
+        raise Refusal(f"room.init refused: {text[-300:]}", f"setup stopped before changing anything else; {ISSUE}")
 
 
 def install_probe(ctx):
@@ -213,7 +221,11 @@ def selection_report(ctx, wanted):
         selected = installed_ref(ctx)
     except (Failed, Refusal):
         return f"requested {wanted[:8]}; the selected version could not be read back, so the selection is unconfirmed"
-    return f"requested {wanted[:8]}, selected {selected[:8] if selected else 'none'}, host {'answering' if ctx.listening(HOST_PORT) else 'not answering'}"
+    try:
+        host = "answering" if ctx.listening(host_port(ctx)) else "not answering"
+    except Failed:
+        host = "unknown (its port file would not read)"
+    return f"requested {wanted[:8]}, selected {selected[:8] if selected else 'none'}, host {host}"
 
 
 def exclude_room_files(ctx):
@@ -221,7 +233,7 @@ def exclude_room_files(ctx):
     show them as the person's changes. They are excluded in this clone's own info/exclude, never the tracked .gitignore; only missing lines are added."""
     code, text = ctx.runner([ctx.git, "-C", ctx.product_root, "rev-parse", "--git-path", "info/exclude"])
     if code or not text.strip():
-        raise Failed(f"git did not name the clone's exclude file (exit {code})", "run setup again; if it repeats show the Desk")
+        raise Failed(f"git did not name the clone's exclude file (exit {code})", f"run setup again; if it repeats {ISSUE}")
     path = pathlib.Path(ctx.product_root) / text.strip()            # relative to the clone, or already absolute
     try:
         held = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
@@ -231,7 +243,7 @@ def exclude_room_files(ctx):
             with open(path, "a", encoding="utf-8", newline="\n") as stream:
                 stream.write(("\n" if held and not held.endswith("\n") else "") + "".join(f"{line}\n" for line in missing))
     except OSError as exc:
-        raise Failed(f"{path} could not be updated ({type(exc).__name__})", "run setup again; if it repeats show the Desk") from None
+        raise Failed(f"{path} could not be updated ({type(exc).__name__})", f"run setup again; if it repeats {ISSUE}") from None
 
 
 def install_act(ctx):
@@ -239,16 +251,22 @@ def install_act(ctx):
     wanted = wanted_ref(ctx)
     code, text = ctx.run_here([ctx.python, "-m", "room.install", wanted, "--runtime-cache", ctx.runtime_cache, "--start-host", "--force-host"])
     if code:
-        raise Failed(f"room.install failed (exit {code}): {text[-300:]}; {selection_report(ctx, wanted)}", "run setup again, which finishes or repairs it; if it repeats show the Desk")
+        raise Failed(f"room.install failed (exit {code}): {text[-300:]}; {selection_report(ctx, wanted)}", f"run setup again, which finishes or repairs it; if it repeats {ISSUE}")
+    try:                                                        # the success report: which ports the host and the Steward will use (state.json, and the run's printed stages)
+        chosen = json.loads(text.splitlines()[-1])["ports"]
+        return f"host port {chosen['switchboard']}, steward port {chosen['steward']} ({'chosen' if chosen['source'] == 'picked' else 'kept'})"
+    except (ValueError, KeyError, IndexError, TypeError):
+        return "room.install's answer did not name its ports"
 
 
 def host_probe(ctx):
+    port = host_port(ctx)
     deadline = ctx.clock() + ctx.host_wait_s
     while True:
         trigger = ctx.json_file(ctx.machine("bundled_room.json")) or {}
         if trigger.get("state") == "failed":
-            raise Refusal(f"the sample room was not registered: {trigger.get('reason')}", "show the Desk; never edit that file")
-        if ctx.listening(HOST_PORT) and trigger.get("state") == "seeded":
+            raise Refusal(f"the sample room was not registered: {trigger.get('reason')}", f"{ISSUE}; never edit that file")
+        if ctx.listening(port) and trigger.get("state") == "seeded":
             return "done"
         if ctx.clock() >= deadline:
             raise Failed(f"the switchboard did not come up with the sample room within {ctx.host_wait_s:.0f}s", "run setup again")
@@ -271,7 +289,7 @@ def room_probe(ctx):
     if room_id is None:
         return "done"
     code, text = ctx.run_here([ctx.python, "-m", "room.room_tasks", "status", room_id])
-    unreadable = Failed(f"room.room_tasks status gave no readable answer for {room_id} (exit {code})", "run setup again; if it repeats show the Desk")
+    unreadable = Failed(f"room.room_tasks status gave no readable answer for {room_id} (exit {code})", f"run setup again; if it repeats {ISSUE}")
     try:
         state = json.loads(text.splitlines()[-1])
         up, error, occupied, task = state["up"], state.get("error"), state.get("occupied"), state.get("task_state")
@@ -280,11 +298,11 @@ def room_probe(ctx):
     if code or type(up) is not bool:
         raise unreadable
     if error:
-        raise Failed(f"room {room_id} cannot be told apart from a stopped one: {str(error)[:300]}", "show the Desk; setup changed nothing about the room")
+        raise Failed(f"room {room_id} cannot be told apart from a stopped one: {str(error)[:300]}", f"{ISSUE}; setup changed nothing about the room")
     if up:
         return "todo"
     if occupied or task == "Running":
-        raise Failed(f"room {room_id} is not answering but its port is held or its task is Running", "show the Desk; setup changed nothing about the room")
+        raise Failed(f"room {room_id} is not answering but its port is held or its task is Running", f"{ISSUE}; setup changed nothing about the room")
     return "done"
 
 
@@ -308,7 +326,7 @@ def cli_probe(ctx, provider):
 
 
 def cli_act(ctx, provider):
-    """The provider's CLI at its pinned version, for a hand run or the Desk's diagnosis; the app calls the same install_step itself."""
+    """The provider's CLI at its pinned version, for a hand run or a diagnosis; the app calls the same install_step itself."""
     ctx.install(provider, ctx)
 
 
@@ -320,7 +338,7 @@ def pin_probe(ctx, provider):
     if not pin:
         return "todo"
     if exe is None or os.path.normcase(os.path.normpath(pin.get("exe", ""))) != os.path.normcase(os.path.normpath(str(exe))):
-        raise Refusal(f"{provider} is already pinned to a different build ({pin.get('exe')})", "setup never replaces a pin; show the Desk")
+        raise Refusal(f"{provider} is already pinned to a different build ({pin.get('exe')})", f"setup never replaces a pin; {ISSUE}")
     return "done"
 
 
@@ -332,7 +350,7 @@ def pin_act(ctx, provider):
         raise Failed(f"{provider}'s command line is not installed, so it cannot be pinned", "run setup again")
     code, text = ctx.run_here([ctx.python, "-m", "room.pin_codex", "--exe", str(exe)])
     if code:
-        raise Failed(f"room.pin_codex did not pin {provider} (exit {code}): {text[-300:]}", "nothing else was changed; run setup again, and if it repeats show the Desk")
+        raise Failed(f"room.pin_codex did not pin {provider} (exit {code}): {text[-300:]}", f"nothing else was changed; run setup again, and if it repeats {ISSUE}")
 
 
 def auth_probe(ctx, provider):
@@ -366,7 +384,7 @@ def connect_act(ctx, provider):
     except (ValueError, KeyError, IndexError):
         raise Failed(f"room.vendor_mcp gave no readable answer (exit {code})", "run setup again") from None
     if code or outcome.startswith("refused"):
-        raise Refusal(f"{provider}: {outcome}", "nothing was overwritten; show the Desk")
+        raise Refusal(f"{provider}: {outcome}", f"nothing was overwritten; {ISSUE}")
 
 
 def stages(ctx, auth=False):
@@ -417,7 +435,7 @@ def run(ctx, only=None, auth=False):
         row = {"result": "skipped", "hint": "", "detail": ""}
         try:
             if probe(ctx) == "todo":
-                act(ctx)
+                row["detail"] = act(ctx) or ""                  # an act may return a one-line report of what it did
                 row["result"] = "done"
         except (Refusal, Failed, Waiting) as exc:
             row = {"result": {Refusal: "refused", Failed: "failed", Waiting: "waiting"}[type(exc)], "hint": exc.hint, "detail": str(exc)}
@@ -466,7 +484,7 @@ def main(argv=None):
         if missing:
             raise Refusal(f"run needs --{missing[0].replace('_', '-')}")
         if args.git != "git" and not pathlib.Path(args.git).is_file():
-            raise Refusal(f"--git {args.git} is not a file", "the Setup envelope records the git it found; show the Desk")
+            raise Refusal(f"--git {args.git} is not a file", f"the Setup envelope records the git it found; run Setup.exe again, and if it repeats {ISSUE}")
         ctx = Ctx(args.product_root, args.python, args.runtime_cache, args.universal, tuple(args.universal_docs), tuple(args.providers),
                   ref=args.ref, time_zone=args.time_zone, git=args.git)
     except (Refusal, OSError) as exc:

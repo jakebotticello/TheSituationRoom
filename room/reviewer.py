@@ -7,7 +7,8 @@ worker calls it; nothing here records anything in the room log.
         stale      the bytes on disk aren't sha; no model ran
         failed     detail says why; nothing is written
 
-The prompt is a normal adversarial bug review [owner room:47790]. An answer with no ```findings index is a model turn
+A source file gets a normal adversarial bug review [owner room:47790], a .md a review for the defects of a document (orch
+room:1600161); everything after that task is one prompt. An answer with no ```findings index is a model turn
 that ended early (room:139631), so it is failed and never written. A review already on file for these bytes is returned
 with no model call, so a restart between the review and its outcome event never pays twice.
 """
@@ -39,10 +40,18 @@ TOOLS = "Read,Grep,Glob"       # --safe-mode keeps the built-in tools; only --to
 # quota wall, so the review fails closed and no unrestricted attempt follows.
 RESTRICT = ("--restricted", "--permission-prompts", "none")
 
-PROMPT = """You are reviewing one source file adversarially, for defects: bugs, wrong logic, unhandled failure paths,
+CODE_TASK = """You are reviewing one source file adversarially, for defects: bugs, wrong logic, unhandled failure paths,
 races, resource leaks, security holes, and comments or docstrings that contradict the code. Report what you find; do
 not fix it, and do not comment on style, naming or formatting. For each finding, quote the line, say what input or
-state triggers it, and say what goes wrong. The whole file is below. Your tools are read-only: write, edit or run
+state triggers it, and say what goes wrong."""
+# engi3#14 (orch room:1600161): a .md is rules and records people and agents act on, so it has its own defects.
+DOC_TASK = """You are reviewing one Markdown document adversarially, for defects a reader acting on it would hit:
+contradictions within it or with the files it cites, unclear authority or procedure (who may do what, in what order, on
+what condition), and statements of fact that don't match the repository. Report what you find; do not fix it, and do not
+comment on style, wording or formatting. For each finding, quote the line, say what a reader would do on it, and say what
+goes wrong."""
+
+PROMPT = """{task} The whole file is below. Your tools are read-only: write, edit or run
 nothing. If you find nothing, say so plainly and stop: padding a review to look thorough is the failure mode.
 
 {focus}LAST, after your prose, emit an index of your findings, exactly like this and nothing else in it:
@@ -201,7 +210,7 @@ def review(path, sha, focus, run, folder, receipt=None):
     full = os.path.abspath(path)
     cwd, found = work_root(full)
     where = f"Your working directory is {cwd}." if found else f"No git root holds this file, so your working directory is its folder, {cwd}."
-    prompt = PROMPT.format(name=full, where=where, body=body,
+    prompt = PROMPT.format(task=DOC_TASK if full.lower().endswith(".md") else CODE_TASK, name=full, where=where, body=body,
                            focus=f"The approver asks you to look especially at: {focus}\n\n" if focus else "")
     model, text = call_model(prompt, run, time.monotonic() + config.FABLE_CEILING_S, receipt, sha[:12], cwd)
     if model is None:

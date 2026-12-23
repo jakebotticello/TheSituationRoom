@@ -4,7 +4,12 @@
     python -m room.install [<ref>] --restart <room-id>    select it, then accept a verified activation
     python -m room.install --status   what is selected, and what is installed
     python -m room.install [<ref>] --start-host    install and select it, then ensure and start a stopped or absent Steward task
-    ... --runtime-cache <dir>         the Code Map runtime's downloads (default %LOCALAPPDATA%\\TSaR\\cache\\codeboard-runtime)
+    ... --runtime-cache <dir>         the Code Map runtime's downloads, used as given and never fetched into (default
+                                      %LOCALAPPDATA%\\TSaR\\cache\\codeboard-runtime, which the install fills itself)
+    python -m room.install --reclaim --keep <rollback sha> [--keep ...] [--max N] [--pre-launcher] [--execute]    report (dry run), or
+                                      with --execute remove, old installed releases; see reclaim() for what is kept and the one accepted residual
+    A successful plain install or accepted --restart then runs that reclaim itself (_reclaim_after, P23-268), keeping the new and the
+    previously selected version; a refusal or failure of it is reported in the result's "reclaim" and never fails the install.
 
 Layout under %LOCALAPPDATA%\\TSaR\\app\\:
     <sha>\\        one complete version: the tracked PAYLOAD of that commit plus an INSTALLED_REF file (room.coderef reads it)
@@ -18,10 +23,13 @@ Layout under %LOCALAPPDATA%\\TSaR\\app\\:
     run_room.vbs, restart_room.vbs, run_switchboard.vbs, restart_switchboard.vbs  the pre-exe launchers: published only for a target that
                       has no launcher_src (a rollback below the exe line); a newer install leaves the ones already here for live legacy tasks
     canon_stdio.py  the canon forwarder's stable launcher (room/canon_stdio_launch.py), published the same way; client entries name it
+    guest_stdio.py  the guest connector's stable launcher (room/guest_launch.py, P23-270), published the same way; an installed room's
+                      connector entry names it instead of a release folder
 
 A version is extracted beside the target, checked against git's own file list, then renamed into place, so <sha>\\ either
 exists complete or not at all. current.txt flips only after that. Only a commit on main installs. An older version is never
-deleted or rewritten. Installing a version that already exists changes nothing but the selection.
+rewritten, and only a reclaim with execute (`--reclaim --execute`, or the one the CLI runs after an install) ever deletes one. Installing a version that already exists changes nothing but the
+selection. Every install and every reclaim holds one byte lock beside the app folder, so they never overlap.
 
 The Code Map's two built folders, the page bundle (web/codeboard/assets) and the semantic worker (codeboard-runtime/
 semantic), are each committed with a stamp naming the codeboard/ tree they were built from and the git blob id of every
@@ -32,11 +40,14 @@ installed version that already holds such a folder is refused, never edited.
 
 A commit that ships the semantic worker also ships the runtime manifest and gets node and the language servers beside it,
 staged from the verified cache (room.codeboard_runtime_cache) before the version is renamed into place; a missing or
-different download installs and selects nothing. Selecting an installed version needs no cache: its built folders are
+different download installs and selects nothing. The default cache is filled by the install itself (prepare: it fetches only
+what is absent or different, so a complete cache needs no network, and a download that cannot complete is a named refusal);
+a cache handed in with --runtime-cache is used as given, offline. Selecting an installed version needs no cache: its built folders are
 compared with the commit's files, byte for byte (a new version too, before its rename), and node and the language servers
 with its own manifest, as far as check_staged() goes (accidental change, not a rewritten record).
 """
 import argparse
+import contextlib
 import hashlib
 import io
 import json
@@ -44,17 +55,19 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 
-from . import codeboard_language_catalog, codeboard_runtime_cache, coderef, room_tasks, switchboard_ctl
+from . import codeboard_language_catalog, codeboard_runtime_cache, coderef, fence, room_tasks, switchboard_ctl
 
-PAYLOAD = ("room", "web", "pushbroker", "canon/project", "canon/steward", "canon/anchors")
-# pushbroker: room.push_client imports it at boot; canon/steward: room.host's boot assets (service.REQUIRED);
-# canon/anchors: reviewed per-room anchor cards, including the installed Steward's.
+PAYLOAD = ("room", "web", "pushbroker", "canon/project", "canon/steward", "canon/anchors", "canon/manual", "vendor/tzdata")
+# pushbroker: room.push_client imports it at boot;
+# canon/steward: room.host's boot assets (service.REQUIRED); canon/anchors: reviewed per-room anchor cards, including the installed Steward's;
+# canon/manual: the instruction manual's entries (P57-2), read by room.manual from the installed copy for every room.
 MARKER = "INSTALLED_REF"
 POINTER = "current.txt"
 PYTHON_FILE = "python.txt"
@@ -65,6 +78,8 @@ EXE_SOURCE = "launcher_src/TsarLaunch.cs"       # its presence in a version mean
 CSC = ("Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
 STDIO_SOURCE = "canon_stdio_launch.py"
 STDIO_LAUNCHER = "canon_stdio.py"
+GUEST_SOURCE = "guest_launch.py"
+GUEST_LAUNCHER = "guest_stdio.py"
 TIMEOUT_S = 120
 SHA = coderef.SHA
 BUNDLE = "web/codeboard/assets"
@@ -75,6 +90,15 @@ STAMP = f"{BUNDLE}/{STAMP_NAME}"
 RUNTIME_DIR = "codeboard-runtime"
 RUNTIME_MANIFEST = "codeboard/runtime-manifest.json"
 RUNTIME_PAYLOAD = (SEMANTIC, RUNTIME_MANIFEST, "codeboard/THIRD_PARTY_NOTICES.md")   # only from a commit that ships SEMANTIC
+GONE = ".gone-"                          # reclaim's rename-away prefix: .gone-<sha>.<pid>
+RECENT_DAYS = 7                          # reclaim keeps a release installed within this many days ...
+RECENT_KEEP = 5                          # ... and the newest this many, whatever their age
+RECLAIM_MAX = 25                         # releases one reclaim run may remove
+PRE_LAUNCHER = ("installed before the guest launcher: a guest connector pasted from it names this folder, and the room cannot see an app's "
+                "config (--pre-launcher lifts this for one run, after every room's re-paste is recorded)")
+RESIDUAL = ("The canon forwarders show no release, so a process started from an older one is protected only by the "
+            "recency floor: after its release is removed it may hit an import failure, and restarting its session recovers it "
+            "(an accepted, restart-recoverable availability residual; not every live consumer is protected)")
 
 
 class InstallError(RuntimeError):
@@ -216,14 +240,22 @@ def _check_whole(version, sha, expected):
     _check_built(version, expected)
 
 
-def _runtime(version, cache=None):
+def _runtime(version, cache=None, fetch=False):
     """With `cache`, stage node and the language servers into a version still being built; then, and for an installed
-    version without it, check them against that version's own manifest."""
+    version without it, check them against that version's own manifest. `fetch` first fills the cache: prepare() downloads
+    only what is absent or different, so a complete cache needs no network."""
     try:
         manifest = codeboard_language_catalog.read_manifest(version / RUNTIME_MANIFEST)
         if cache is not None:
+            if fetch:
+                print("install: preparing the Code Map runtime cache (a missing download needs internet)", file=sys.stderr)
+                codeboard_runtime_cache.prepare(manifest, cache)
             codeboard_runtime_cache.stage(manifest, cache, version / RUNTIME_DIR)
         codeboard_runtime_cache.check_staged(manifest, version / RUNTIME_DIR)
+    except codeboard_runtime_cache.FetchError as exc:             # before CacheError, its parent
+        raise InstallError(f"Code Map runtime from the cache {cache}: {exc}; nothing was judged against its pin; not installed or "
+                           "selected. Connect to the internet and run the install again (it fetches only what is missing), "
+                           "or pass --runtime-cache <dir> holding the downloads") from exc
     except (codeboard_runtime_cache.CacheError, codeboard_language_catalog.Unavailable) as exc:
         where = f"installed {version}" if cache is None else f"from the cache {cache}"
         raise InstallError(f"Code Map runtime {where}: {exc}; not selected") from exc
@@ -344,7 +376,28 @@ def _publish_launcher(version, root, exe_temp=None):
             _publish(version / "room" / switchboard_ctl.HELPER, root, switchboard_ctl.HELPER)
     if (version / "room" / STDIO_SOURCE).is_file():                  # the canon forwarder's stable launcher; an older target keeps the published one
         _publish(version / "room" / STDIO_SOURCE, root, STDIO_LAUNCHER)
+    if (version / "room" / GUEST_SOURCE).is_file():                  # the guest connector's stable launcher (P23-270); an older target keeps the published one
+        _publish(version / "room" / GUEST_SOURCE, root, GUEST_LAUNCHER)
     return left
+
+
+def _check_timezone(version, python, sha):
+    """P56-10: before anything is stopped, published or selected, the interpreter that will run the host (the one recorded in python.txt) must
+    resolve America/New_York from this version's own tree, or room.config dies at import and the host never answers. Runs the version's
+    room/tzcheck.py as a script under -I, as the account running the install (the launcher's account). A target from before the check
+    (a rollback) has no tzcheck.py and is not held to it."""
+    script = version / "room" / "tzcheck.py"
+    if not script.is_file():
+        return
+    try:
+        done = subprocess.run([str(python), "-I", str(script)], capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise InstallError(f"{sha} is installed but not selected; the time-zone check could not run under {python}: {exc}") from exc
+    if done.returncode:
+        detail = (done.stderr.strip().splitlines() or [f"exit {done.returncode}, no message"])[-1]
+        raise InstallError(f"{sha} is installed but not selected; {detail}")
+
+
 
 
 def _point(root, sha):
@@ -407,8 +460,35 @@ def current(root=None):
     return {"ref": ref, "error": None}
 
 
-def install(ref="main", repo=None, root=None, steward=None, start_host=False, runtime_cache=None, force_host=False):
-    """Install `ref` if it is not already, select it, and report the selection read back from disk.
+@contextlib.contextmanager
+def _locked(root, what):
+    """Hold the one install lock, a byte lock on a file beside the app folder (not in it: its layout is pinned), so an install and a reclaim
+    never overlap. The OS drops it when the process dies, so a crash leaves no stale lock; a second holder is refused, never waited on."""
+    import msvcrt
+    lock = root.with_name(f".{root.name}.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "ab") as held:
+        held.seek(0)
+        try:
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise InstallError(f"another install or reclaim holds {lock}; {what} refused, nothing changed") from None
+        try:
+            yield
+        finally:
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def install(ref="main", repo=None, root=None, steward=None, start_host=False, runtime_cache=None, force_host=False, ports=None):
+    """_install under the install lock: a reclaim can never remove a release while it is being selected."""
+    with _locked(pathlib.Path(root or default_root()), "install"):
+        return _install(ref, repo, root, steward, start_host, runtime_cache, force_host, ports)
+
+
+def _install(ref="main", repo=None, root=None, steward=None, start_host=False, runtime_cache=None, force_host=False, ports=None):
+    """Install `ref` if it is not already, select it, and report the selection read back from disk. `ports` is what _resolve_ports chose (the CLI
+    passes it, and the `steward` Controller was built with the same switchboard port); the result carries it.
 
     `steward` (room.switchboard_ctl.Controller; main() passes the real one, a library call and the tests none) moves a RUNNING
     Steward onto the new version: its read-only preflight runs after the version exists and BEFORE anything is published or
@@ -445,7 +525,7 @@ def install(ref="main", repo=None, root=None, steward=None, start_host=False, ru
         try:
             _extract(repo, sha, temp, expected, unproved)
             if runtime:
-                _runtime(temp, pathlib.Path(runtime_cache or default_cache()))
+                _runtime(temp, pathlib.Path(runtime_cache or default_cache()), fetch=not runtime_cache)
             os.rename(temp, version)
         except BaseException:
             shutil.rmtree(temp, ignore_errors=True)
@@ -454,6 +534,7 @@ def install(ref="main", repo=None, root=None, steward=None, start_host=False, ru
     stale = "; ".join(unproved.values())
     if stale:
         print(f"install: {stale}", file=sys.stderr)
+    _check_timezone(version, exe, sha)                     # P56-10: before the build, any stop, publish or select
     exe_temp = _build_exe(version, root)                   # NEW 1: build and selftest before anything live is touched
     try:
         if steward is not None:
@@ -478,6 +559,8 @@ def install(ref="main", repo=None, root=None, steward=None, start_host=False, ru
     result = {"action": action, "sha": sha, "current": current(root), **({"stale_bundle": stale} if stale else {})}
     if left:
         result["launcher_asides_left"] = left              # renamed-aside exes a live task still runs; the next install clears them
+    if ports is not None:
+        result["ports"] = ports
     if steward is not None:
         try:
             result["switchboard"] = steward.move(plan, version, sha)
@@ -486,13 +569,284 @@ def install(ref="main", repo=None, root=None, steward=None, start_host=False, ru
     return result
 
 
+def product_proofs():
+    """The identity proofs room.ports asks: the switchboard's /api/health names tsar-switchboard, the Steward room's /api/identity names `steward`.
+    A refusal, a wrong identity or any other error is not this product (room.ports reads it as a stranger); a TIMEOUT is ports.Unprovable, since
+    a host binds before it serves and may be the product still starting. The type comes from switchboard_ctl.HealthTimeout and the identity
+    call's own TimeoutError, never from message text."""
+    from . import local_http, ports, service
+
+    def switchboard(port):
+        try:
+            return bool(switchboard_ctl._health(port))
+        except switchboard_ctl.HealthTimeout as exc:
+            raise ports.Unprovable(f"switchboard port {port} did not answer in time, so it cannot be told from this product still starting") from exc
+
+    def steward(port):
+        try:
+            answer = local_http.identity(port, switchboard_ctl.PROBE_S)
+        except OSError as exc:
+            if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise ports.Unprovable(f"Steward port {port} did not answer in time, so it cannot be told from this product still starting") from exc
+            raise
+        return (answer or {}).get("room_id") == service.ID
+    return {"switchboard": switchboard, "steward": steward}
+
+
+def _resolve_ports():
+    """P56-2: keep the switchboard's and the Steward's ports when each is free or held by this product (identity-proven), else choose and save a
+    free one (room/ports.py); -> its report. main() runs this FIRST and hands the pair on explicitly (the Controller's port, install's `ports`,
+    the reclaim's live check): no module constant is rebound, and a stranger on 8780 never reaches a probe. A held port is reported, never stopped."""
+    from . import ports
+    try:
+        return ports.resolve(product_proofs())
+    except ports.PortsError as exc:
+        raise InstallError(f"nothing installed or selected; the host's ports: {exc}") from exc
+
+
 def status(root=None):
+    from . import ports
     root = pathlib.Path(root or default_root())
     versions = sorted(p.name for p in root.iterdir() if SHA.fullmatch(p.name)) if root.is_dir() else []
-    return {"current": current(root), "installed": versions}
+    try:
+        saved = ports.load()
+    except ports.PortsError as exc:
+        saved = {"error": str(exc)}
+    return {"current": current(root), "installed": versions, "ports": saved}
 
 
-def activate(room_id, ref="main", repo=None, root=None, steward=None, runtime_cache=None):
+def _linked(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _raise(error):
+    raise error
+
+
+def _survey(version):
+    """-> (files, bytes, linked) of one release folder by lstat, never through a link; a link or junction anywhere inside sets `linked`.
+    A folder that will not list raises OSError: a partial count never stands for the whole."""
+    files, size, linked = set(), 0, False
+    for here, dirs, names in os.walk(version, followlinks=False, onerror=_raise):
+        for name in list(dirs):
+            if _linked(os.lstat(os.path.join(here, name))):
+                linked = True
+                dirs.remove(name)
+        for name in names:
+            st = os.lstat(os.path.join(here, name))
+            if _linked(st):
+                linked = True
+                continue
+            files.add(pathlib.Path(here, name).relative_to(version).as_posix())
+            size += st.st_size
+    return files, size, linked
+
+
+def _known_extra(name, runtime):
+    """A file the installer or a run leaves in a release beyond git's payload: the marker, bytecode caches, and (for a commit that ships
+    the semantic worker) the staged node and language servers."""
+    parts = name.split("/")
+    return name == MARKER or (parts[-1].endswith(".pyc") and "__pycache__" in parts[:-1]) or (runtime and parts[0] == RUNTIME_DIR)
+
+
+def _verify_release(repo, root, sha):
+    """-> (why not, files, bytes): why is None when `root`/`sha` is a whole install of that commit whose every file is git's payload or a
+    known extra, with no link inside. Anything else, or anything that cannot be read, gives the reason and the release is kept."""
+    version = root / sha
+    try:
+        tracked = _tracked(repo, sha)
+        unproved = _unproved(repo, sha, tracked)
+        mark = os.lstat(version / MARKER)
+        if _linked(mark) or not stat.S_ISREG(mark.st_mode):                # never read through a link
+            return "its INSTALLED_REF is not a plain file", 0, 0
+        marked = (version / MARKER).read_text(encoding="ascii").strip()
+        files, size, linked = _survey(version)
+    except (InstallError, OSError, UnicodeDecodeError) as exc:
+        return f"cannot be proven an installer-made release: {exc}", 0, 0
+    expected = {name for name in tracked if not any(_under(name, folder) for folder in unproved)}
+    if marked != sha:
+        return "its INSTALLED_REF does not name it", 0, 0
+    if linked:
+        return "it holds a link or junction", 0, 0
+    if expected - files:
+        return f"incomplete: {len(expected - files)} payload files missing", 0, 0
+    extras = sorted(name for name in files - expected if not _known_extra(name, _ships_runtime(tracked)))
+    if extras:
+        return f"unrecognized extras: {extras[0]}" + (f" and {len(extras) - 1} more" if len(extras) > 1 else ""), 0, 0
+    return None, len(files), size
+
+
+def live_refs(entries=None, health=None, identity=None, ports=None):
+    """-> {sha: why} for every release a registered room (`entries`, default the registry), the Steward host (8780, its health `version`) or
+    the Steward room (8781) reports running, each asked on its own port. An answer that is missing, hung, from another room or naming no
+    full sha raises: the run is refused, never narrowed. A port that REFUSES the connection is down and runs nothing: its next launch reads
+    current.txt, which the install lock holds still. Windows reports a closed loopback port as refused only after ~2 s, so each identity probe
+    gets switchboard_ctl.PROBE_S, not local_http's 2 s default: a refusal then arrives as a refusal, and a real hang still times out and refuses.
+    (No room.switchboard import: no chair path may depend on it, and this is the CLI.)"""
+    from . import local_http, registry, service, switchboard_port
+    identify, found, failed = identity or local_http.identity, {}, []
+
+    def probe(port):
+        return identify(port, switchboard_ctl.PROBE_S)
+
+    def check(who, port, call, field, room_id=None):
+        """Ask one port; a refused one (None) runs nothing. Any other outcome that is not a full sha is recorded against `who` and its port."""
+        try:
+            answer = call(port)
+        except (OSError, ValueError, switchboard_ctl.SwitchboardError) as exc:
+            reason = getattr(exc, "reason", exc)
+            failed.append(f"{who} port {port}: " + ("timed out" if isinstance(reason, TimeoutError) else
+                                                    f"bad answer ({type(reason).__name__}: {str(reason)[:160]})"))
+            return
+        if answer is None:
+            return
+        if room_id is not None and answer.get("room_id") != room_id:
+            failed.append(f"{who} port {port}: answers as {answer.get('room_id')!r}")
+        elif not (isinstance(ref := answer.get(field), str) and SHA.fullmatch(ref)):
+            failed.append(f"{who} port {port}: is up but reports no full sha")
+        else:
+            found.setdefault(ref, f"{who} port {port} runs it")
+    try:
+        rooms = (entries or registry.load)()
+    except (OSError, ValueError, registry.RegistryError) as exc:
+        raise InstallError(f"the room registry would not read ({exc}); no room was asked, nothing reclaimed") from exc
+    for entry in rooms.values():
+        check(f"room {entry['id']}", entry["port"], probe, "code_ref", entry["id"])
+    ports = ports or {"switchboard": switchboard_port.PORT, "steward": service.PORT}      # an install that has just resolved them passes its pair
+    check("host", ports["switchboard"], health or switchboard_ctl._health, "version")
+    check("steward", ports["steward"], probe, "code_ref")
+    if failed:
+        raise InstallError(f"a running room or the host gave no usable identity ({'; '.join(failed)}); nothing reclaimed")
+    return found
+
+
+def _sweep(gone):
+    """Delete one renamed-away release folder -> None, or why it did not all go."""
+    try:
+        shutil.rmtree(gone, onexc=fence.clear_readonly)
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc.strerror or exc}"
+    return None if not gone.exists() else "still present after the delete"
+
+
+def reclaim(root=None, repo=None, keep=(), execute=False, limit=RECLAIM_MAX, live=None, now=None, pre_launcher=False, ports=None):
+    """Remove old installed releases from the app folder, under the install lock, and report what went and what was kept and why.
+    A dry run (the default) reports the same table and removes nothing. Kept, first reason wins: the selected version; every `keep` sha (the
+    rollback is NAMED by the caller, as nothing on disk records it, so none is a refusal); every release a registered room, the Steward host
+    or the Steward room reports running (`live_refs`; an unreadable answer refuses the run); the newest RECENT_KEEP and anything installed in
+    the last RECENT_DAYS; a release with no room/guest_launch.py (installed before the guest launcher, P23-270), because a guest connector
+    pasted from one names that release folder and the app config is outside the room, so nothing here can rule the pin out. `pre_launcher`
+    (--pre-launcher) lifts that one reason for ONE run: the caller confirms first that every re-paste of every room on this app folder,
+    the Steward included, is recorded and that no older release has issued a connector since. It is never implied by `execute`.
+    A release is removed only when `_verify_release` proves it a whole, exactly recognised installer-made copy. Each is
+    renamed to .gone-<sha>.<pid> first, so a launch can never read a half-deleted folder and Windows refuses a folder some process holds
+    as its cwd (kept: in use); only then is it deleted, and a delete that fails midway is `cleanup_failed`, never `removed`. current.txt
+    and the live refs are re-read before every rename; a change stops the run. At most `limit` are removed per run.
+    -> {dry_run, selected, would_remove | removed, kept, not_examined, bytes, cleanup_failed, errors, left_alone, note}."""
+    repo, root, keep = pathlib.Path(repo or coderef.ROOT), pathlib.Path(root or default_root()), list(keep)
+    if not keep or not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in keep):
+        raise InstallError("--keep takes full shas and at least one: the rollback is named by the caller, nothing on disk records it")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise InstallError("--max is a whole number from 1 to 500")
+    with _locked(root, "reclaim"):
+        selected = current(root)["ref"]
+        if selected is None:
+            raise InstallError("no readable selected version; nothing reclaimed")
+        if missing := [sha for sha in keep if not (root / sha / MARKER).is_file()]:
+            raise InstallError(f"--keep names a release that is not installed: {missing[0]}")
+        protected = {selected: "selected (current.txt)", **{sha: "named as the rollback (--keep)" for sha in keep if sha != selected}}
+        for ref, why in (live_refs(ports=ports) if live is None else live).items():
+            protected.setdefault(ref, why)
+        out = {"dry_run": not execute, "selected": selected, "kept": [], "not_examined": 0, "cleanup_failed": [], "errors": [],
+               "left_alone": [], "bytes": 0, "note": RESIDUAL}
+        plan = _plan(repo, root, protected, limit, now, out, pre_launcher)
+        if not execute:
+            return {**out, "would_remove": plan, "bytes": sum(item["bytes"] for item in plan)}
+        _execute(root, plan, selected, live, out, ports)
+        return out
+
+
+def _plan(repo, root, protected, limit, now, out, pre_launcher=False):
+    """Scan the app folder and -> the releases to remove, oldest first, at most `limit`; everything else goes into `out` (kept, left_alone,
+    not_examined) with its reason."""
+    stamps = {}
+    for entry in sorted(root.iterdir()):
+        if entry.name.startswith((".tmp-", GONE)):
+            out["left_alone"].append(entry.name)
+        elif SHA.fullmatch(entry.name):
+            try:
+                if _linked(os.lstat(entry)) or not entry.is_dir():
+                    out["kept"].append({"sha": entry.name, "reason": "not a plain folder"})
+                else:
+                    stamps[entry.name] = os.lstat(entry / MARKER).st_mtime
+            except OSError:
+                out["kept"].append({"sha": entry.name, "reason": "no INSTALLED_REF: not a release the installer made"})
+    cutoff = (time.time() if now is None else now) - RECENT_DAYS * 86400
+    newest = set(sorted(stamps, key=stamps.get, reverse=True)[:RECENT_KEEP])
+    plan = []
+    for sha in sorted(stamps, key=stamps.get):                             # oldest first
+        why = protected.get(sha) or (f"one of the newest {RECENT_KEEP}" if sha in newest else
+                                     f"installed within {RECENT_DAYS} days" if stamps[sha] >= cutoff else
+                                     None if pre_launcher or (root / sha / "room" / GUEST_SOURCE).is_file() else PRE_LAUNCHER)
+        if why:
+            out["kept"].append({"sha": sha, "reason": why})
+        elif len(plan) >= limit:
+            out["not_examined"] += 1
+        else:
+            reason, files, size = _verify_release(repo, root, sha)
+            if reason:
+                out["kept"].append({"sha": sha, "reason": reason})
+            else:
+                plan.append({"sha": sha, "files": files, "bytes": size})
+    return plan
+
+
+def _execute(root, plan, selected, live, out, ports=None):
+    """Rename each planned release away, then delete it, re-reading current.txt and the live refs before every rename; results go into `out`."""
+    out["removed"] = []
+    for item in plan:
+        sha = item["sha"]
+        try:
+            if current(root)["ref"] != selected or sha in (live_refs(ports=ports) if live is None else live):
+                raise InstallError("the selection or a running release changed")
+        except InstallError as exc:
+            out["errors"].append(f"stopped before {sha}: {exc}")
+            break
+        gone = root / f"{GONE}{sha}.{os.getpid()}"
+        try:
+            os.rename(root / sha, gone)
+        except OSError as exc:
+            out["kept"].append({"sha": sha, "reason": f"in use: the rename was refused ({exc.strerror or type(exc).__name__})"})
+            continue
+        if why := _sweep(gone):
+            out["cleanup_failed"].append({"name": gone.name, "sha": sha, "error": why})
+        else:
+            out["removed"].append(item)
+    out["bytes"] = sum(item["bytes"] for item in out["removed"])
+    if current(root)["ref"] != selected:
+        out["errors"].append("current.txt changed during the run")
+
+
+def _reclaim_after(result, previous):
+    """The CLI's cleanup after an install (P23-268): reclaim, executing, keeping the version just selected and `previous`, the one selected
+    before it (None: nothing). Defaults only: the recency floor, the live refs and the pre-launcher guard all stand, and --pre-launcher is
+    never passed here. -> a compact report that carries RESIDUAL, or {"error"} when the run was refused or failed: the install, or an
+    activation already accepted, stands either way. An accepted --restart has not finished restarting, so a room may still answer with its
+    old release (kept) or be down (runs nothing); a probe that cannot tell refuses the run."""
+    keep = [result["sha"], *([previous] if previous and previous != result["sha"] else [])]
+    try:
+        out = reclaim(keep=keep, execute=True, ports=result.get("ports"))
+    except (InstallError, OSError) as exc:
+        print(f"install: reclaim after the install refused: {exc}", file=sys.stderr)
+        return {"error": str(exc), "note": RESIDUAL}
+    reasons = {}
+    for row in out["kept"]:
+        reasons[row["reason"]] = reasons.get(row["reason"], 0) + 1
+    return {"removed": len(out["removed"]), "bytes": out["bytes"], "kept": len(out["kept"]), "kept_by_reason": reasons,
+            "not_examined": out["not_examined"], "cleanup_failed": out["cleanup_failed"], "errors": out["errors"], "note": out["note"]}
+
+
+def activate(room_id, ref="main", repo=None, root=None, steward=None, runtime_cache=None, ports=None):
     """From a source checkout, select one version and hand activation to the independent restart helper."""
     repo = pathlib.Path(repo or coderef.ROOT).resolve()
     source = _git(repo, "rev-parse", "--show-toplevel")
@@ -502,7 +856,7 @@ def activate(room_id, ref="main", repo=None, root=None, steward=None, runtime_ca
         room_tasks.activation_preflight(room_id)
     except (room_tasks.RoomTaskError, room_tasks.registry.RegistryError, OSError) as exc:
         raise InstallError(f"activation {room_id} preflight: {exc}") from exc
-    result = install(ref, repo=repo, root=root, steward=steward, runtime_cache=runtime_cache)
+    result = install(ref, repo=repo, root=root, steward=steward, runtime_cache=runtime_cache, ports=ports)
     sha = result["sha"]
     try:
         launched = room_tasks.launch_restart(room_id, expected_sha=sha)
@@ -510,7 +864,7 @@ def activate(room_id, ref="main", repo=None, root=None, steward=None, runtime_ca
         phase = room_tasks._failure_phase(room_id, str(exc))
         raise InstallError(f"selected {sha}; activation {room_id} launch failed, observed {phase}: {exc}") from exc
     return {"sha": sha, "room_id": room_id, "op_id": launched["op_id"], "state": "accepted",
-            **({"stale_bundle": result["stale_bundle"]} if "stale_bundle" in result else {})}
+            **({"stale_bundle": result["stale_bundle"]} if "stale_bundle" in result else {}), **({"ports": ports} if ports is not None else {})}
 
 
 def main(argv=None):
@@ -522,8 +876,26 @@ def main(argv=None):
                         help="also ensure and start the Steward task when it is stopped or absent (an explicit operator act)")
     parser.add_argument("--force-host", action="store_true",
                         help="also move a running Steward that already runs this version (a changed machine config applies at its next boot)")
-    parser.add_argument("--runtime-cache", metavar="DIR", help="the folder holding the Code Map runtime's downloads")
+    parser.add_argument("--runtime-cache", metavar="DIR", help="the folder holding the Code Map runtime's downloads, used as given and never fetched into "
+                        "(without it the install fills its default cache)")
+    parser.add_argument("--reclaim", action="store_true", help="report which old installed releases could be removed (a dry run); with --execute, remove them")
+    parser.add_argument("--execute", action="store_true", help="with --reclaim: really remove")
+    parser.add_argument("--keep", metavar="SHA", action="append", default=[], help="with --reclaim: a release to keep, the rollback; required, repeatable")
+    parser.add_argument("--max", metavar="N", type=int, default=RECLAIM_MAX, help=f"with --reclaim: releases removed per run (default {RECLAIM_MAX})")
+    parser.add_argument("--pre-launcher", action="store_true", help="with --reclaim: also remove releases installed before the guest launcher, for this run "
+                        "only; first confirm every room's guest re-paste is recorded (never implied by --execute)")
     args = parser.parse_args(argv)
+    if args.reclaim:
+        if args.ref != "main" or args.status or args.restart or args.start_host or args.force_host or args.runtime_cache:
+            parser.error("--reclaim takes no ref and no other action flag")
+        try:
+            print(json.dumps(reclaim(keep=args.keep, execute=args.execute, limit=args.max, pre_launcher=args.pre_launcher), sort_keys=True))
+        except (InstallError, OSError) as exc:
+            print(f"install: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.execute or args.keep or args.max != RECLAIM_MAX or args.pre_launcher:
+        parser.error("--execute, --keep, --max and --pre-launcher belong to --reclaim")
     if args.status and args.restart:
         parser.error("--status cannot be combined with --restart")
     if (args.start_host or args.force_host) and (args.status or args.restart):
@@ -531,13 +903,17 @@ def main(argv=None):
     if args.runtime_cache and args.status:
         parser.error("--status takes no --runtime-cache")
     cache = {"runtime_cache": args.runtime_cache} if args.runtime_cache else {}
+    previous = None if args.status else current()["ref"]                 # read before the install moves it: the rollback _reclaim_after keeps
     try:
-        steward = None if args.status else switchboard_ctl.Controller(default_root())      # the CLI moves a running Steward; --status touches nothing
-        result = status() if args.status else activate(args.restart, args.ref, steward=steward, **cache) if args.restart \
-            else install(args.ref, steward=steward, start_host=args.start_host, force_host=args.force_host, **cache)
+        chosen = None if args.status else _resolve_ports()      # FIRST (P56-2): before any probe, so a stranger on 8780 never refuses the install
+        steward = None if args.status else switchboard_ctl.Controller(default_root(), port=chosen["switchboard"])   # the CLI moves a running Steward; --status touches nothing
+        result = status() if args.status else activate(args.restart, args.ref, steward=steward, ports=chosen, **cache) if args.restart \
+            else install(args.ref, steward=steward, start_host=args.start_host, force_host=args.force_host, ports=chosen, **cache)
     except (InstallError, OSError) as exc:
         print(f"install: {exc}", file=sys.stderr)
         return 1
+    if not args.status:
+        result["reclaim"] = _reclaim_after(result, previous)
     print(json.dumps(result, sort_keys=True))
     return 0
 

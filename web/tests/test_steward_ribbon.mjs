@@ -3,7 +3,7 @@
 // Phase, Orders or Goals card is drawn; the cards sit in one clean row (aligned, no overlap, nothing clipped sideways) wide and mid, each 190px tall.
 // Any other window keeps its Agents, Abeyant and Agent Hours cards and shows none of the six.
 // Run through the runner against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1 --directory <worktree>
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/run_page.mjs test_steward_ribbon.mjs "http://127.0.0.1:8799/web/index.html?fixtures=1&as=steward"
 import {CDP_PORT} from "./cdp_port.mjs";
 import {isFixturesUrl} from "./fixtures_url.mjs";
@@ -62,7 +62,10 @@ try {
   }
   await open(base, 1000, 700);
   const n = await ribbon();
-  check("narrow: the six cards still sit in one non-overlapping row and none of the old cards returns", clean(n) && ids(n).join() === SIX.join() && !n.agents && !n.hours && !n.abeyant, n);
+  const apart = n.kids.every((a, i) => n.kids.every((b, j) => i === j || a.r <= b.l + 1 || b.r <= a.l + 1 || a.b <= b.t + 1 || b.b <= a.t + 1));
+  check("narrow: the six cards wrap without overlap or sideways scroll and none of the old cards returns (P53-7)",
+    apart && !n.scrolls && [...ids(n)].sort().join() === [...SIX].sort().join() && !n.agents && !n.hours && !n.abeyant, n);
+  check("narrow: the wrapped ribbon stops at 34vh, so the panes keep their height", n.h <= 240, n.h);
   await open(plain, 1920, 1080);
   const p = await ribbon();
   check("another window keeps its Agents, Abeyant and Agent Hours cards and shows none of the six Steward cards", p.agents && p.hours && p.abeyant && !ids(p).some((i) => SIX.includes(i) && i !== "buildTelemetry"), p);

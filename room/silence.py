@@ -28,7 +28,11 @@ once-per-episode dedupe with a cap: a quiet room wakes the OC again once AWAY_TI
 room must be quiet for QUIET_S again first: the cadence is the larger of the two, and a quiet_min override above 30
 stretches it. The cap is global, so it also holds a NEW episode (and a pending alarm) inside the tick after a summary; that
 shows only when quiet_min is overridden below 30, and is the intended limit on Away's wakes (QCA, room:178988).
+IDLE (orch#556): once an Away wake finds no open work, the next one waits quiet_s as usual, and each further idle wake
+doubles the gap (quiet_s * 2**min(n, BACKOFF_CAP), n = the wake's idle count, 0 at the first idle wake) while the board stays
+empty and nothing has cleared it; the OC's own reply does not clear it.
 """
+import functools
 import time
 from datetime import datetime, timezone
 
@@ -36,7 +40,7 @@ from . import board, clock, config, db, desk, jsonstore, roles, roomconfig, stew
 
 QUIET_S = 30 * 60
 AWAY_TICK_S = 30 * 60               # Away: at most one wake per this long while the room stays quiet
-BACKOFF_CAP = 3                     # Live, an unchanged owner wait: the gap after a wake is quiet_s * 2**min(n, 3), n from 0
+BACKOFF_CAP = 3                     # an unchanged owner wait (Live) or an idle board (Away): the gap is quiet_s * 2**min(n, 3), n from 0
 NOT_CHAIRS = frozenset(roomconfig.RESERVED | {"doorbell"})       # the room's own authors: never a chair's activity
 ROOM = "room"                       # the one line in `sinces`: the room's quiet
 PATH = config.STATE / "silence.json"        # The owner's cockpit override {minutes, enabled}; room.toml is the default
@@ -133,7 +137,7 @@ class Silence:
         self.seat_of = seat_of or (lambda chair: "room chair" if self.reachable(chair) else "not seated")
         self.turn_at = turn_at or (lambda chair: None)
         self.ready = ready or (lambda: True)
-        self.mode = mode or (lambda: "live")      # the room's mode (mode.py): Dormant is silent, Away re-fires every AWAY_TICK_S
+        self.mode = mode or (lambda: "live")      # the room's mode (mode.py): Dormant is silent, Away re-fires at most every AWAY_TICK_S, with idle backoff, Live once per episode
         self.default_quiet_s, self.quiet_s, self.now = quiet_s, quiet_s, now
 
     # ---- what the log says was already raised --------------------------------------------------------------------
@@ -161,8 +165,9 @@ class Silence:
         return {c for c in ({e.get("from") for e in events if e.get("from")} | set(cfg.chairs)) if cfg.arc_of(c) in (None, self.arc)}
 
     # ---- the one episode: the room gone quiet ----------------------------------------------------------------------
-    def _episode(self, events, now):
-        """({"room": since}, [the one line]) when no chair has done anything for QUIET_S, else ({}, [])."""
+    def _episode(self, events, now, items):
+        """({"room": since}, [the one line]) when no chair has done anything for QUIET_S, else ({}, []). `items`: pass_'s
+        one-fold-per-pass memo of open_items."""
         chairs = self._arc_chairs(events) - NOT_CHAIRS
         left_dormant = [clock.epoch(e.get("ts")) for e in events if e.get("from") == "room" and e.get("arc") == self.arc
                         and (e.get("meta") or {}).get("event") == "mode" and e["meta"].get("was") == "dormant"]
@@ -172,24 +177,24 @@ class Silence:
         if since is not None and now - since < self.quiet_s:
             return {}, []
         quiet = f"the room has been quiet {_mins(now - since)}" if since is not None else "no chair activity on record"
-        return {ROOM: since}, [f"{quiet}; open work: {self._work()}"]
+        return {ROOM: since}, [f"{quiet}; open work: {self._work(items)}"]
 
     def _staffed(self, chair):
         return self.reachable(chair) or self.seat_of(chair) != "not seated"
 
-    def _tell_steward(self):
+    def _tell_steward(self, items):
         """G28 S2: a recorded alarm reaches the Steward only with unstaffed work, an open item nobody claimed or one whose claimant nobody
         can reach. The alarm is durable before this runs; the send is steward_emit's, off this thread."""
-        items = open_items(self.store, self.arc)
+        items = items()
         unclaimed = sum(1 for _, _, who in items if not who)
         if unclaimed or not all(self._staffed(chair) for chair in claims(self.store, self.arc, items)):
             steward_emit.emit(self.log, self.store, self.arc, "silence", {"quiet_min": self.quiet_s // 60, "unclaimed_items": unclaimed,
                                                                            "claimed_items": len(items) - unclaimed})
 
-    def _work(self):
+    def _work(self, items):
         """Who holds open work. A claimant nobody can reach (not a live room chair, not a relay seat) reads `unstaffed`: its
         items stay on the line, and the board is never touched."""
-        items = open_items(self.store, self.arc)
+        items = items()
         held = claims(self.store, self.arc, items)
         unclaimed = sum(1 for _, _, who in items if not who)
         staffed = self._staffed
@@ -201,12 +206,10 @@ class Silence:
 
     # ---- an unchanged wait on the owner (oc#346) -------------------------------------------------------------------------
     @staticmethod
-    def _jake_wait(events, arc):
-        """The open items of this arc's Decision Desk asks, as sorted "<ask id>:<tag>": the room's explicit owner-wait
-        (desk.build_desk). Answering one item while another stays open changes it."""
-        rows, _ = desk.build_desk(events)
-        return sorted(f"{row['id']}:{it['tag']}" for row in rows if row.get("arc") == arc
-                      for it in row["items"] if it["state"] == "open")
+    def _jake_wait(pair, arc):
+        """The open items of this arc's Decision Desk asks, as sorted "<ask id>:<tag>": the room's explicit owner-wait. Answering one
+        item while another stays open changes it. `pair`: the Desk's open set, (asks, answers)."""
+        return desk.open_wait(desk.desk_rows(*pair), arc)
 
     def _last_summary(self, events):
         mine = [e for e in events if e.get("from") == "room" and e.get("arc") == self.arc
@@ -250,45 +253,55 @@ class Silence:
             return None                           # off: no summary, no pending; the recorded episodes stay as they are
         self.quiet_s = cfg["minutes"] * 60 if cfg["source"] == "state" else self.default_quiet_s
         now = self.now()
-        with self.store.lock:
+        items = functools.cache(lambda: open_items(self.store, self.arc))      # the board is folded once per pass, when first needed
+        with self.store.lock:                         # one acquisition: the wait is never of a different moment than `events`
             events = list(self.store.events.values())
+            pair = desk.fold_set(self.store)
+        if pair is None:                              # no fold, or a named desk_fold error: the log's own read, outside the lock
+            pair = desk.open_set(self.store)
         current = roomconfig.current()
         holders = list(dict.fromkeys(h for role in roles.with_behavior("owner_tools")
                                     for h in current.holders(role, self.arc)))
         target = [h for h in holders if self.reachable(h)]           # resolved now, at send time
-        wait, n = self._jake_wait(events, self.arc), 0
+        wait, n = self._jake_wait(pair, self.arc), 0
+        idle_n, idle = 0, False         # Away's own counter (orch#556), apart from `backoff`, which Live reads; idle: an empty board
         back = self._backoff(events, wait, holders) if mode == "live" and target else None
         if back:
             # oc#346: the same owner wait, nothing cleared since the last wake. The OC's own reply is not new work, so the
             # quiet clock is not reset by it: the next wake waits quiet_s * 2**min(n, BACKOFF_CAP), n from 0 at a first wake.
             last, n = back
             then = clock.epoch(last["ts"])
-            if now - then < self.quiet_s * 2 ** min(n, BACKOFF_CAP) or not self._episode(events, now)[0]:
+            if now - then < self.quiet_s * 2 ** min(n, BACKOFF_CAP) or not self._episode(events, now, items)[0]:
                 return None                       # inside the gap, or a chair (the OC too) or a Dormant exit is inside quiet_s
             sinces = (last.get("meta") or {}).get("sinces") or {ROOM: None}
             lines = [f"no new activity since the last alarm ({_mins(now - then)}); waiting on the owner: {len(wait)} open Desk "
-                     f"item{'s' if len(wait) != 1 else ''}; open work: {self._work()}"]
+                     f"item{'s' if len(wait) != 1 else ''}; open work: {self._work(items)}"]
             n += 1
         else:
-            sinces, lines = self._episode(events, now)
+            sinces, lines = self._episode(events, now, items)
             if not sinces:
                 return None                       # nothing quiet
             if mode == "away":
                 # Away (P11-5): the wake recurs while the quiet lasts. The newest delivered summary's own ts, read from the log,
                 # is the clock, so a restart can never fire a catch-up burst: at most one per AWAY_TICK_S.
-                last = max((clock.epoch(e.get("ts")) or 0 for e in events
-                            if e.get("from") == "room" and e.get("arc") == self.arc
-                            and (e.get("meta") or {}).get("event") == "silence_summary"), default=0)
-                if now - last < AWAY_TICK_S:
+                last = self._last_summary(events) or {}
+                then = clock.epoch(last.get("ts")) or 0
+                if now - then < AWAY_TICK_S:
                     return None
+                prior, idle = last.get("meta") or {}, not items()
+                if target and idle and prior.get("idle_n") is not None and not self._cleared_since(events, then, holders):
+                    idle_n = prior["idle_n"]
+                    if now - then < self.quiet_s * 2 ** min(idle_n, BACKOFF_CAP):
+                        return None
+                    idle_n += 1
             elif not self._newer(sinces, self._recorded(events, "silence_summary")) and not self._wait_moved(events, wait):
                 return None                       # this episode was already delivered, and the owner's wait has not moved since
         body = f"Silence alarm (after {self.quiet_s // 60} min quiet; at most once every {AWAY_TICK_S // 60} min in Away): " + " · ".join(lines)
-        meta = {"sinces": sinces, "lines": lines, "jake_wait": wait, "backoff": n}
+        meta = {"sinces": sinces, "lines": lines, "jake_wait": wait, "backoff": n, "idle_n": idle_n if idle else None}
         if target:
             ev = db.record(self.log, self.store, frm="room", to=target, kind="say", arc=self.arc,
                            body=body + ". Rouse whoever you need.", meta=dict(meta, event="silence_summary"))
-            self._tell_steward()
+            self._tell_steward(items)
             return ev
         # No room-reachable OC: PENDING. Say so once per episode state; the delivery key is not spent (cxc2 room:11566).
         if not self._newer(sinces, self._recorded(events, "silence_pending")):
@@ -297,5 +310,5 @@ class Silence:
         ev = db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=self.arc,
                        body=f"{body}. NOT DELIVERED: no room-reachable OC to wake ({who}); it goes to the next "
                             f"seated OC.", meta=dict(meta, event="silence_pending", oc=holders))
-        self._tell_steward()
+        self._tell_steward(items)
         return ev

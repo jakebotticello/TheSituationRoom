@@ -22,15 +22,14 @@ any read via counts, so a chair that has read an order is never handed it again.
 only paths that resolve UNDER it. The store can hold relay events with live paths (a replayed log, a
 scanner on another root), so the guard is on every file operation, not on what fills the store.
 """
-import functools
 import os
 import pathlib
 import re
 import threading
 import time
-from datetime import datetime, timezone
 
-from . import config, db, projections, roles, roomconfig, second_read, writes
+from . import config, db, projections, roles, roomconfig, scanprobe, second_read, writes
+from .clock import stamp_epoch as _epoch_of_ts          # projections files the mail by the same parse
 from .desk import answer_relay_files, delivered_elsewhere
 from .relay import FILE_RE
 from .spawn import chair_of                  # the chair an address names has one owner
@@ -140,22 +139,6 @@ def mark_read(ev, chair, relay_root):
     except FileNotFoundError:
         return "already read"
     return "moved"
-
-
-@functools.lru_cache(maxsize=8192)
-def _epoch_of_ts(ts):
-    try:
-        text = ts or ""
-        # fromisoformat is far cheaper than strptime but reads more than the room's stamp (ISO weeks, offsets, a naive
-        # time as local), so only the canonical shape takes it; hour 24 stays strptime's to refuse.
-        if len(text) == 20 and text[4::3] == "--T::Z" and text[11:13] != "24":
-            try:
-                return datetime.fromisoformat(text).timestamp()
-            except ValueError:
-                pass                                        # strptime has the last word: it reads non-ASCII digits too
-        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-    except (TypeError, ValueError):
-        return None
 
 
 def epoch_of(ev):
@@ -345,14 +328,14 @@ def wake_text(n, body=None):
     return line
 
 
-def unconfirmed(store, chair):
+def unconfirmed(store, chair, probe=None):
     """{id: sent_at} for mail a native batch was submitted with (`batch_settled`) that no read has confirmed: DELIVERY
     UNKNOWN. It is not read, so the chair's own inbox still lists it (flagged), but the room never makes it into another
-    batch. Read from the log, so it survives a restart and a successor; any generation's read clears it."""
-    with store.lock:
-        sent = projections.settled(store, chair)
-        read = projections.delivered(store, chair, READ_VIAS)
-        return {i: sent_at for i, sent_at in sent.items() if i not in read}
+    batch. Read from the log, so it survives a restart and a successor; any generation's read clears it.
+    A call walks only the ids still unread (projections.unread_settled): O(pending), a named residual, not O(change).
+    A probe (room/scanprobe.py) times the wait for the lock apart from the work under it."""
+    with scanprobe.held(store.lock, probe, "unconfirmed", "work", chair):
+        return projections.unread_settled(store, chair, projections.delivered(store, chair, READ_VIAS))
 
 
 def confirm_inbox(store, log, chair, arc, response_id, generation=None):
@@ -367,17 +350,18 @@ def confirm_inbox(store, log, chair, arc, response_id, generation=None):
     return deliver(store, log, chair, arc, _m(resp).get("ids") or [], "inbox", generation=generation)
 
 
-def _mail_for(store, chair, names, keep=None):
+def _mail_for(store, chair, names, keep=None, floor=None):
     """The room mail that can be addressed to `chair`, in log order: what the (address, arc) groups of the mail projection
     name as the chair, one of its labels, `room`, or a role it holds. A superset the caller's own predicate narrows, so a
-    pass reads the chair's mail and not the whole log's (oc#175). `keep`: which evicted ones to read (mail_where)."""
+    pass reads the chair's mail and not the whole log's (oc#175). `keep`: which evicted ones to read; `floor`: how far back
+    each group is walked (mail_where)."""
     cfg = roomconfig.current()
 
     def pick(address, arc):
         if _same(address, chair) or address == "room" or address in names:
             return True
         return address_holds(cfg, chair, address, arc or config.ROOM_ARC)
-    return projections.mail_where(store, pick, keep)
+    return projections.mail_where(store, pick, keep, floor)
 
 
 def unread(store, chair, since, generation=None, waiting=False):
@@ -404,17 +388,17 @@ def unread(store, chair, since, generation=None, waiting=False):
     named, names = named_since(store, chair, since), roomconfig.address_names(chair)
     # An open carry holds the mail trim (eviction), so none of its mail is cold: reading every evicted row is the safe superset.
     keep = None if carry else _keep_for(chair, since, named, done)
-    evs = [e for e in _mail_for(store, chair, names, keep)          # room events that are not system lines
+    floor = None if carry else _floor_for(chair, since, named)      # a carry is owed mail from below the floor
+    evs = [e for e in _mail_for(store, chair, names, keep, floor)   # room events that are not system lines
            if not _same(e.get("from"), chair) and e["id"] not in done
            and (is_mail_for(e, chair, since, named) or (carry and logical_origin(e, twins=twins) in owned))
            and (_addressed_to(e, chair, names) or "room" in (e.get("to") or [])) and not delivered_elsewhere(e)]   # cheap tests first
     # oc#111 item 3: a boot ack that released its fence (occupancy.boot_ack's `booted` event names it) is the room's
     # record, not anyone's mail. It stays in the log, and a refused ack has no `booted` event, so it still goes out.
-    # That bucket grows with every boot, so it is read only when an ack is actually waiting here.
     acks = {e["id"] for e in evs if e.get("to") == ["room"] and (e.get("body") or "").strip().startswith("booted ")}
     if acks:
-        hidden = acks & {_m(e).get("ack") for e in store.bucket(("event", "booted")) if _is_room(e)}
-        evs = [e for e in evs if e["id"] not in hidden]
+        seen = projections.booted(store)
+        evs = [e for e in evs if not (e["id"] in acks and seen.acked(e["id"]))]
     if waiting:
         held = unconfirmed(store, chair)
         evs = [e for e in evs if e["id"] not in held]
@@ -644,16 +628,23 @@ def _mail_for_at(when, num, direct, since, named_from):
 
 
 def _keep_for(chair, since, named, done, below=False):
-    """mail_where's pre-filter for an evicted (address, id, ts): not delivered, and inside (or, `below`, outside) the floor
+    """mail_where's pre-filter for an evicted (address, id, epoch): not delivered, and inside (or, `below`, outside) the floor
     window `is_mail_for` applies. A group's address is a literal stored `to` entry, so the named window is the bare chair's
     group only, never a role's or `room`'s."""
-    def keep(address, eid, ts):
+    def keep(address, eid, when):
         if eid in done:
             return False
-        inside = _mail_for_at(_epoch_of_ts(ts) if ts is None or isinstance(ts, str) else None, _num({"id": eid}),
-                              lambda: _same(address, chair), since, named)
+        inside = _mail_for_at(when, _num({"id": eid}), lambda: _same(address, chair), since, named)
         return inside != below
     return keep
+
+
+def _floor_for(chair, since, named):
+    """mail_where's floor per group for `is_mail_for`'s window: the chair's mail floor, and for the bare chair's own group
+    the earlier `named` when there is one (`named_since` gives one only below `since`). None when unseated."""
+    if not since:
+        return None
+    return lambda address: named if named is not None and _same(address, chair) else since
 
 
 def settle(store, log, chair, arc, seated_at):
@@ -1131,7 +1122,7 @@ class Waker:
         # never announces the same mail twice.
         woken = projections.woken(store, chair)
         with self._lock:
-            new = set(mail) - self._announced.setdefault(chair, set()) - woken
+            new = {i for i in set(mail) - self._announced.setdefault(chair, set()) if i not in woken}
             if not new:
                 self._checked[chair] = (token, cfg, None)
                 self.outcome[chair] = "no_new_mail"

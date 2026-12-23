@@ -1,8 +1,10 @@
 """room/runner_poll.py: one allowlisted system event per nonce, deduped, with a timed no_result."""
 import pathlib
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 from room import db, runner, runner_poll
 from room.store import Store
@@ -78,6 +80,104 @@ class RunnerPoll(unittest.TestCase):
         self.assertEqual(len(self.result_events("runner_no_result")), 1)
         self.assertEqual(self.result_events(), [])
         self.assertIn("outbox unreadable", self.store.errors.get("runner_poll", {}).get("detail", ""))
+
+
+    def test_owed_is_a_copy_and_later_reads_fetch_only_new_events(self):
+        self.submit("a")
+        self.submit("b")
+        self.log.append(frm="room", to=["room"], kind="system", arc="T_arc",
+                        meta={"event": "runner_result", "nonce": "a"})
+        self.log.append(frm="room", to=["room"], kind="system", arc="other",
+                        meta={"event": "runner_submit", "nonce": "foreign"})
+        owed = self.poll.owed()
+        self.assertEqual(owed, ["b"])
+        owed.clear()
+        real, fetched = self.log.by_kind, []
+
+        def read(kind, **kw):
+            rows = real(kind, **kw)
+            fetched.append(len(rows))
+            return rows
+
+        with mock.patch.object(self.log, "by_kind", side_effect=read):
+            self.assertEqual(self.poll.owed(), ["b"])
+            self.assertEqual(sum(fetched), 0)
+            self.log.append(frm="room", to=["room"], kind="system", arc="T_arc",
+                            meta={"event": "runner_no_result", "nonce": "b"})
+            self.submit("c")
+            self.assertEqual(self.poll.owed(), ["c"])
+            self.assertEqual(sum(fetched), 2)
+        self.assertEqual(runner_poll.RunnerPoll(self.log, self.store, "T_arc").owed(), ["c"])
+
+    def test_failed_sync_retries_without_advancing_any_kind(self):
+        self.submit("a")
+        self.assertEqual(self.poll.owed(), ["a"])
+        self.submit("b")
+        self.log.append(frm="room", to=["room"], kind="system", arc="T_arc",
+                        meta={"event": "runner_result", "nonce": "a"})
+        real, failed, retried = self.log.by_kind, {}, {}
+
+        def fail(kind, **kw):
+            failed[kind] = kw.get("floor_rowid", 0)
+            if kind == "runner_no_result":
+                raise OSError("fixture read unavailable")
+            return real(kind, **kw)
+
+        def retry(kind, **kw):
+            retried[kind] = kw.get("floor_rowid", 0)
+            return real(kind, **kw)
+
+        with mock.patch.object(self.log, "by_kind", side_effect=fail):
+            with self.assertRaisesRegex(OSError, "fixture read unavailable"):
+                self.poll.owed()
+        with mock.patch.object(self.log, "by_kind", side_effect=retry):
+            self.assertEqual(self.poll.owed(), ["b"])
+        self.assertEqual(failed, retried)
+
+    def test_a_close_before_a_later_submit_is_still_terminal(self):
+        self.log.append(frm="room", to=["room"], kind="system", arc="T_arc",
+                        meta={"event": "runner_result", "nonce": "a"})
+        self.assertEqual(self.poll.owed(), [])
+        self.submit("a")
+        self.assertEqual(self.poll.owed(), [])
+
+    def test_owed_waits_for_another_sync_on_the_same_instance(self):
+        self.submit("a")
+        entered, release, second_done = threading.Event(), threading.Event(), threading.Event()
+        real, answers, errors = self.log.by_kind, [], []
+
+        def read(kind, **kw):
+            if threading.current_thread().name == "runner-first" and not entered.is_set():
+                entered.set()
+                if not release.wait(3):
+                    raise RuntimeError("fixture release timed out")
+            return real(kind, **kw)
+
+        def worker(done=None):
+            try:
+                answers.append(self.poll.owed())
+            except Exception as error:
+                errors.append(error)
+            finally:
+                if done is not None:
+                    done.set()
+
+        first = threading.Thread(target=worker, name="runner-first")
+        second = threading.Thread(target=worker, args=(second_done,))
+        with mock.patch.object(self.log, "by_kind", side_effect=read):
+            first.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                second.start()
+                self.assertFalse(second_done.wait(0.2))
+            finally:
+                release.set()
+                first.join(3)
+                if second.ident is not None:
+                    second.join(3)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(answers, [["a"], ["a"]])
 
 
 if __name__ == "__main__":

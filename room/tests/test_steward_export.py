@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from room import board, db, mcp, roomconfig, steward_export as ex
+from room import board, db, deskfold, mcp, roomconfig, steward_export as ex
 from room.store import Store
 
 ARC = "T_arc"
@@ -205,6 +205,45 @@ class Brief(Base):
             out = ex.brief(self.store, ARC, "r", phases=lambda: big)
         self.assertEqual(out["phases"], {"unknown": "phases was over the 2500 byte cap"})
         self.assertLessEqual(len(json.dumps(out).encode()), 2500)
+
+
+class AskSet(Base):
+    """P55-10 e1: the brief's asks come from the Desk's open set (the fold, else the log), never the hot desk rows."""
+    def setUp(self):
+        super().setUp()
+        self.fold = self.store.register_fold("desk", ("desk",), deskfold.DeskFold)
+
+    def ask(self, body="- D1: pick", arc=ARC, **meta):
+        return db.record(self.log, self.store, frm="oc", to=["jake"], kind="ask", arc=arc, body=body, meta=meta)["id"]
+
+    def served(self):
+        return [r["id"] for r in ex.brief(self.store, ARC, "r")["asks_to_jake"]]
+
+    def test_the_folds_asks_come_through_truncation_other_arcs_answers_and_a_hidden_ask(self):
+        part = self.ask("- D2: a\n- D3: b")                  # first, so the Desk's (written_at, id) order keeps it in the 20
+        db.record(self.log, self.store, frm="jake", to=["oc"], kind="answer", arc=ARC, body="ok", refs=[part],
+                  meta={"tag": "D2", "disposition": "done"})
+        push = self.ask("- A1: push", push_approval=True)
+        self.ask("- D1: elsewhere", arc="Other_arc")
+        for n in range(4, 26):
+            self.ask(f"- D{n}: q")
+        served = self.served()
+        self.assertEqual((len(served), served[0]), (20, part))
+        self.assertNotIn(push, served)
+        self.assertNotIn("desk_fold", self.store.errors)
+
+    def test_the_fold_is_the_source_even_when_the_hot_events_differ(self):
+        self.ask()
+        self.fold.asks.clear()
+        self.assertEqual(self.served(), [])
+
+    def test_a_named_desk_fold_error_moves_the_brief_to_the_logs_own_read(self):
+        ask = self.ask()
+        self.fold.asks.clear()
+        self.store.cold = self.log
+        self.store.set_error("desk_fold", "named")
+        del self.store.events[ask]                              # and the hot set has lost the ask
+        self.assertEqual(self.served(), [ask])
 
 
 class State(Base):

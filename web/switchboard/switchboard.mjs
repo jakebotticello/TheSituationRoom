@@ -1,4 +1,4 @@
-// The switchboard's Projects page (P21-2): list, create, hide, configure, unregister, start, stop and restart a room, as the
+// switchboard.mjs v1.2 — the Projects page: list, create, hide, configure, unregister, start, stop, park and restart a room, as the
 // machine administrator. It holds no token: it loads in the cockpit frame, and the switchboard judges each request by the frame
 // that owns its connection and this page's exact Origin (P21-60/62). Every write is judged by its echo and a fresh list, never by
 // a status code. Theme and the room's own name stay in that room's cockpit (arc identity is the room's).
@@ -31,6 +31,21 @@ export function stopControl(r, armed) {
   return armed ? {label: "Confirm stop", warn: `Stop ${r.display_name || r.id}? Every seat in it stops, and the room stays down until Start.`}
                : {label: "Stop", warn: ""};
 }
+
+// P55-9 S3: Park, like Stop, only on a room that is up. The page does not guess who may be parked: the room's own gate refuses by name.
+export function parkControl(r, armed) {
+  if (!r.up) return null;
+  return armed ? {label: "Confirm park", warn: `Park ${r.display_name || r.id}? Every seat stops and the room's process ends. It stays down, with no seats, until Wake. A turn that starts after the check is stopped like any Stop.`}
+               : {label: "Park", warn: ""};
+}
+
+// A parked row's time, in Eastern like the cockpit (steward.mjs exports one too, but importing that file boots its page).
+const ET = {timeZone: "America/New_York", month: "2-digit", day: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"};
+const etStamp = (epochSeconds) => new Date(epochSeconds * 1000).toLocaleString("en-US", ET).replace(",", "");
+
+// What a row says and what its Start button reads. A down room with a park marker is parked, and Start IS Wake on the switchboard.
+export const parkedView = (r) => !r.up && r.parked ? {state: `parked since ${etStamp(r.parked.since)}`, start: "Wake"}
+  : {state: r.up ? "up" : "down", start: "Start"};
 
 // F10: an armed restart reads "Confirm restart" on every paint, so a repaint inside the 5 s can never leave one click as the whole confirmation.
 export const restartControl = (armed) => ({label: armed ? "Confirm restart" : "Restart"});
@@ -86,11 +101,16 @@ export function echoSummary(echo) {
   return pairs.join(" · ");
 }
 
+// P54-5: the plain words the server sends with each step (title, one line, how long a waiting step has waited and what it waits on). A record from a
+// server without them prints as before: the step name and its raw reason.
+export const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+export const waitLine = (s) => s.hint ? `${Number.isFinite(s.elapsed_s) ? `${clock(s.elapsed_s)} so far. ` : ""}${s.hint}` : null;
+
 // The banner: the server's outcome in words, never a client-side verdict (green only when the switchboard says green).
 export function createBanner(view) {
   const steps = view.steps || [];                          // a discarded create's receipt carries no steps
   const open = steps.find((s) => s.state === "failed") || steps.find((s) => s.state === "waiting");
-  const why = open ? `${open.step}: ${open.reason || open.state}.` : "", prompt = open?.prompt ? ` (${open.prompt})` : "";
+  const name = open ? open.title || open.step : "", why = open ? `${name}: ${open.reason || open.state}.` : "", prompt = open?.prompt ? ` (${open.prompt})` : "";
   if (view.discarding === true) return {tone: "warn", text: `Discard stopped part-way${view.discard?.blocked ? `: ${view.discard.blocked}` : ""}. Discard again to finish.`};
   switch (view.outcome) {
     case "discarded": return view.undone?.room === "unregistered"
@@ -100,7 +120,7 @@ export function createBanner(view) {
     case "discarded_interrupted": return {tone: "warn", text: "Discard was interrupted after the room's row went; its tasks, credentials and link are unconfirmed (listed below)."};
     case "green": return {tone: "ok", text: "Room ready: every step finished."};
     case "failed": return {tone: "warn", text: `Stopped. ${why} Nothing after it ran.`};
-    case "waiting": return {tone: "", text: `Waiting. ${why}${prompt}`};
+    case "waiting": return {tone: "", text: `Waiting. ${open && waitLine(open) ? `${name}: ${waitLine(open)}` : why}${prompt}`};
     case "paused": return {tone: "warn", text: `Paused. ${why}${prompt} Resume to continue.`};      // the server pauses at once on a named prompt: it is still the thing to answer
     default: return {tone: "", text: "Working…"};
   }
@@ -197,12 +217,24 @@ export function makeClient({fetchFn, base = ""}) {
       "configuration"),
     unregister: (id) => write("/api/rooms/unregister", {id},
       (out) => out.room?.id === id, (rows) => !row(rows, id), "unregister",
-      (out) => ["revoked", "absent"].includes(out.credential) ? null
-        : `${out.room.display_name} is unregistered, but its token file is not confirmed removed: ${out.credential}`),
+      (out) => {
+        const warnings = [];
+        if (!["revoked", "absent"].includes(out.credential)) warnings.push(`credential: its token file is not confirmed removed: ${out.credential}`);
+        for (const [task, result] of Object.entries(out.tasks || {}))
+          if (task !== "id" && !["removed", "absent"].includes(result)) warnings.push(`tasks.${task}: ${result}`);
+        if (out.steward_link?.left?.length) warnings.push(`steward_link.left: ${out.steward_link.left.join(", ")}`);
+        if (out.created?.refused) warnings.push(`created.refused: ${out.created.refused}`);
+        return warnings.length ? `${out.room.display_name} is unregistered, but ${warnings.join("; ")}${out.note ? `. ${out.note}` : ""}` : null;
+      }),
     start: (id) => write("/api/rooms/start", {id}, (out) => out.room?.id === id, (rows) => row(rows, id)?.up === true, "start"),
     // P45-9: stopped is claimed only from the echo (this room, stopped:true, the proof text) AND a fresh list that says the room is down.
     stop: (id) => write("/api/rooms/stop", {id}, (out) => out.room?.id === id && out.stopped === true && Boolean(out.proof),
       (rows) => row(rows, id)?.up === false, "stop"),
+    // P55-9 S3: parked is claimed only from the echo (this room, its marker as read back, stopped:true, the proof) AND a fresh list that
+    // says the room is down and parked. The echo's `note` names a partial result (retry records left behind).
+    park: (id) => write("/api/rooms/park", {id},
+      (out) => out.room?.id === id && Boolean(out.parked) && out.stopped === true && Boolean(out.proof),
+      (rows) => row(rows, id)?.up === false && Boolean(row(rows, id).parked), "park", (out) => out.note || null),
     async restart(id, onStatus = () => {}, {pollMs = POLL_MS, limitMs = POLL_LIMIT_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms))} = {}) {
       const out = await call("POST", "/api/rooms/restart", {id});
       if (out.room?.id !== id || out.restarting !== true || !out.op_id) throw new Error("the switchboard returned no matching restart echo");
@@ -223,197 +255,363 @@ export function makeClient({fetchFn, base = ""}) {
   };
 }
 
+import {startAppearance} from "./appearance.mjs";
+export {themeParam, appearanceSnapshot, initialAppearance, parentOriginFor, appearanceFromMessage, applyAppearance, startAppearance} from "./appearance.mjs";
+
 // ---- the page (browser only; the tests above run without a document) ---------------------------------------------------
 if (typeof document !== "undefined") {
-  const $ = (id) => document.getElementById(id);
+  const $ = (id) => document.getElementById(id), form = $("create-form");
+  startAppearance(window);
   const esc = (text) => String(text ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const client = makeClient({fetchFn: (...a) => fetch(...a)});
-  const messages = new Map(), armed = new Set();
-  let rows = [], busy = false;
-
+  const messages = new Map(), nodes = new Map(), armed = new Map();
+  let rows = [], busy = false, registryState = "loading", registryError = "", registryRead = 0;
+  const pageMessage = (tone, text) => { $("page-error").className = "msg " + tone; $("page-error").textContent = text; };
   const say = (id, tone, text) => { messages.set(id, {tone, text}); paint(); };
+  const label = (act) => ({open: "Open", start: "Start", stop: "Stop", park: "Park", restart: "Restart", hide: "Hide", unregister: "Unregister"})[act];
+  const button = (act, id) => `<button type="button" data-act="${act}" data-id="${esc(id)}">${label(act)}</button>`;
 
-  function paint() {
-    $("rows").innerHTML = rows.map((r) => {
-      const m = messages.get(r.id), unregisterArmed = armed.has(r.id), stop = stopControl(r, armed.has(`s:${r.id}`));
-      return `<tr data-id="${esc(r.id)}"><td><b>${esc(r.display_name)}</b><br><span class="dim">${esc(r.id)} · port ${esc(r.port)} · ${esc(r.arc)}</span>`
-        + `${r.hidden ? ' <span class="tag">hidden</span>' : ""}</td>`
-        + `<td><span class="${r.up ? "up" : "down"}">${r.up ? "up" : "down"}</span><br><span class="dim">${esc(r.code_ref || "")}${r.error ? " · " + esc(r.error) : ""}</span>${bootFailureLine(r) ? `<br><span class="dim">${esc(bootFailureLine(r))}</span>` : ""}</td>`
-        + `<td><form data-configure="${esc(r.id)}"><input name="display_name" value="${esc(r.display_name)}" aria-label="name">`
-        + `<input name="canon_foundation" value="${esc(r.canon_foundation || "")}" placeholder="canon foundation (absolute path)" aria-label="canon foundation">`
-        + `<button>Save</button></form></td>`
-        + `<td class="actions">${r.up ? `<button data-act="open" data-id="${esc(r.id)}">Open</button>` : ""}<button data-act="start" data-id="${esc(r.id)}">Start</button>`
-        + `${stop ? `<button data-act="stop" data-id="${esc(r.id)}">${stop.label}</button>` : ""}<button data-act="restart" data-id="${esc(r.id)}">${restartControl(armed.has(`r:${r.id}`)).label}</button><button data-act="hide" data-id="${esc(r.id)}">${r.hidden ? "Show" : "Hide"}</button>`
-        + `<button data-act="unregister" data-id="${esc(r.id)}">${unregisterArmed ? "Confirm unregister" : "Unregister"}</button>`
-        + `<div class="msg ${m ? esc(m.tone) : stop?.warn ? "warn" : ""}">${m ? esc(m.text) : stop?.warn ? esc(stop.warn) : ""}</div></td></tr>`;
-    }).join("");
+  function makeRow(r) {
+    const li = document.createElement("li"); li.className = "project-item"; li.dataset.id = r.id;
+    li.innerHTML = `<div class="project-row"><div class="project-identity"><strong data-name></strong><p class="dim" data-meta></p></div>`
+      + `<div class="project-status"><span class="project-state"></span><p class="dim" data-park-time></p><p class="project-bad" data-error></p><p class="dim" data-boot-failure></p></div>`
+      + `<div class="project-version"><code></code></div><div class="project-buttons project-actions">${button("open", r.id)}${button("start", r.id)}`
+      + `<button type="button" data-act="manage" data-id="${esc(r.id)}" aria-expanded="false">Manage</button></div></div>`
+      + `<div class="project-details" hidden><h3></h3><form data-configure="${esc(r.id)}"><div class="fields">`
+      + `<label class="field"><span>Display name</span><input name="display_name" required></label>`
+      + `<label class="field"><span>Canon foundation</span><input name="canon_foundation"></label></div><button>Save</button></form>`
+      + `<div class="project-buttons">${button("start-more", r.id)}${["stop", "park", "restart", "hide", "unregister"].map((act) => button(act, r.id)).join("")}</div>`
+      + `<div class="project-confirm" hidden role="status"><p></p><div class="project-buttons"><button type="button" data-act="confirm" data-id="${esc(r.id)}"></button>`
+      + `<button type="button" data-act="cancel" data-id="${esc(r.id)}">Cancel</button></div></div></div>`
+      + `<div class="msg project-result" role="status"></div>`;
+    const q = (s) => li.querySelector(s), controls = Object.fromEntries([...li.querySelectorAll("[data-act]")].map((b) => [b.dataset.act, b]));
+    controls["start-more"].textContent = "Start";
+    const details = q(".project-details"), manage = controls.manage;
+    details.id = "project-manage-" + r.id; manage.setAttribute("aria-controls", details.id);
+    return {li, q, controls, details, dirty: false};
   }
 
-  async function refresh() { rows = await client.list(); paint(); }
+  function paint() {
+    const list = $("rows"), active = document.activeElement;
+    $("rooms-card").hidden = rows.length === 0;
+    $("room-counts").textContent = registryState === "ready"
+      ? `${rows.length} rooms · ${rows.filter((r) => r.up).length} running · ${rows.filter((r) => !r.up && r.parked).length} parked`
+      : rows.length ? "Registry unavailable · showing the last returned rooms" : "Registry status unavailable";
+    const note = $("registry-note");
+    note.textContent = registryState === "loading" ? "Reading registered rooms…" : registryState === "refused"
+      ? `Room management requires the authorized cockpit window. ${registryError}` : registryState === "error"
+      ? `The room registry could not be read. ${registryError}${rows.length ? " The rows shown are the last returned." : ""}`
+      : rows.length ? "" : "No rooms are registered.";
+    note.hidden = !note.textContent;
+    note.className = "project-note" + (["error", "refused"].includes(registryState) ? " project-bad" : "");
+    const ids = new Set(rows.map((r) => r.id));
+    for (const [id, node] of nodes) if (!ids.has(id)) {
+      if (node.li.contains(active)) $("rooms-heading").focus({preventScroll: true});
+      node.li.remove(); nodes.delete(id); armed.delete(id);
+    }
+    rows.forEach((r, index) => {
+      let node = nodes.get(r.id);
+      if (!node) { node = makeRow(r); nodes.set(r.id, node); }
+      const {li, q, controls} = node, view = parkedView(r), intent = armed.get(r.id);
+      q("[data-name]").textContent = r.display_name || r.id;
+      q("[data-meta]").textContent = `${r.id} · port ${r.port} · ${r.arc || ""}${r.hidden ? " · Hidden" : ""}`;
+      q(".project-state").textContent = r.up ? "Running" : r.parked ? "Parked" : "Down";
+      q(".project-state").className = "project-state " + (r.up ? "project-ok" : r.parked ? "project-warn" : "");
+      q("[data-park-time]").textContent = !r.up && r.parked ? view.state : "";
+      q("[data-error]").textContent = r.error || "";
+      q("[data-boot-failure]").textContent = bootFailureLine(r);
+      q(".project-version code").textContent = r.code_ref || "Unknown";
+      q("h3").textContent = `Manage ${r.display_name || r.id}`;
+      controls.manage.setAttribute("aria-label", `Manage ${r.display_name || r.id}`);
+      if (!node.dirty) for (const name of ["display_name", "canon_foundation"]) {
+        const input = q(`[name="${name}"]`), value = r[name] || "";
+        if (input.value !== value) input.value = value;
+      }
+      controls.open.hidden = !r.up; controls.open.className = "project-primary";
+      controls.start.hidden = !!r.up; controls.start.textContent = view.start; controls.start.className = "project-primary";
+      controls["start-more"].hidden = !r.up;
+      controls.stop.hidden = !stopControl(r, false); controls.park.hidden = !parkControl(r, false);
+      controls.hide.textContent = r.hidden ? "Show" : "Hide";
+      const confirmation = q(".project-confirm");
+      confirmation.hidden = !intent;
+      if (intent) {
+        q(".project-confirm p").textContent = intent.act === "stop" ? stopControl({...r, up: true}, true).warn
+          : intent.act === "park" ? parkControl({...r, up: true}, true).warn
+          : intent.act === "restart" ? `Restart ${r.display_name || r.id}? The room and its seats restart.`
+          : `Unregister ${r.display_name || r.id}? This removes its registration. If this page created the room, its project folder may move to the Steward's trash with a deletion request. The result will report what happened.`;
+        controls.confirm.textContent = `Confirm ${intent.act}`;
+      }
+      for (const b of li.querySelectorAll("button")) b.disabled = busy && b !== controls.manage;
+      const m = messages.get(r.id), result = q(".project-result");
+      result.className = "msg project-result " + (m?.tone || ""); result.textContent = m?.text || "";
+      if (list.children[index] !== li) {
+        const focused = li.contains(document.activeElement) ? document.activeElement : null;
+        list.insertBefore(li, list.children[index] || null); focused?.focus({preventScroll: true});
+      }
+      if (li.contains(active) && (active.hidden || active.closest("[hidden]"))) controls.manage.focus({preventScroll: true});
+    });
+    syncCreate();
+    paintCreates();
+  }
 
-  // One guarded action: a refusal or any other error is shown against its row (or the page).
-  async function run(id, label, action) {
-    if (busy) { $("page-error").textContent = "Another action is still running; try again when it finishes."; return; }
-    busy = true; if (id) say(id, "", label);
+  function acceptRows(value) { ++registryRead; rows = value; registryState = "ready"; registryError = ""; paint(); }
+  async function refresh() {
+    const read = ++registryRead;
+    try { const value = await client.list(); if (read === registryRead) acceptRows(value); }
+    catch (e) {
+      if (read === registryRead) { registryState = e instanceof Refused ? "refused" : "error"; registryError = e.message; paint(); }
+      throw e;
+    }
+  }
+
+  async function run(id, doing, action, success = "") {
+    if (busy) { pageMessage("warn", "Another action is still running; try again when it finishes."); return; }
+    busy = true; if (id) say(id, "", doing); else paint();
     try {
       const result = await action();
-      if (result?.rows) rows = result.rows;
-      if (id && !result?.keepMessage) messages.delete(id);
-      if (result?.warning) {                                           // a partial result is shown by name, never as success
-        const target = id || result.out?.room?.id;
-        if (target && rows.some((r) => r.id === target)) say(target, "warn", result.warning);
-        else $("page-error").textContent = result.warning;
+      if (result?.rows) acceptRows(result.rows);
+      const target = id || result?.out?.room?.id, text = result?.warning || result?.message || success;
+      if (text) {
+        const tone = result?.warning ? "warn" : "ok";
+        if (target && rows.some((r) => r.id === target)) say(target, tone, text);
+        else { pageMessage(tone, text); if (id) $("rooms-heading").focus({preventScroll: true}); }
       }
-    }
-    catch (e) {
-      if (id) say(id, "warn", e.message); else $("page-error").textContent = e.message;
+    } catch (e) {
+      if (id && rows.some((r) => r.id === id)) say(id, "warn", e.message);
+      else pageMessage("warn", e.message);
     } finally { busy = false; paint(); }
   }
 
-  // P46-5: the GitHub account the form shows (one read-only G2) and the creates this page is following (their ids survive a reload).
-  let account = null, bundledId = null, preview = null, previewLib = null, previewClient = null, previewTimer = null, previewBusy = false, previewAuto = false;
-  const created = JSON.parse(localStorage.getItem("tsar.creates") || "[]"), views = new Map(), timers = new Map(), adoptArmed = new Set(), discardArmed = new Set();
-  const keep = () => localStorage.setItem("tsar.creates", JSON.stringify(created.slice(-CREATE_KEEP)));
-  const wantsGitHub = () => $("create-form").querySelector('input[name="remote_mode"]:checked')?.value === "github";
-  const syncCreateButton = () => {
-    $("create-form").querySelector("button:not([type])").disabled = wantsGitHub() && (!account || !$("account-pick").value);
-  };
-  async function checkAccount() {
+  // P46-5: the GitHub account the form shows (one read-only G2); the creates this page follows (their ids survive a reload) are declared below.
+  let account = null, accounts = null, accountRead = 0;
+  let bundledId = null, preview = null, previewLib = null, previewClient = null, previewTimer = null, previewBusy = false, previewAuto = false;
+  const wantsGitHub = () => form.querySelector('input[name="remote_mode"]:checked')?.value === "github";
+  function syncCreate() {
+    const picked = $("account-pick").selectedOptions[0];
+    form.querySelector("button:not([type])").disabled = busy || registryState !== "ready"
+      || (wantsGitHub() && (!account || !accounts || !picked?.value || !picked.dataset.owner?.trim()));
+    $("gh-recheck").disabled = busy;
+  }
+  async function checkAccount(read) {
     const line = $("gh-account");
-    account = null; syncCreateButton(); line.className = "msg"; line.textContent = "Checking the GitHub account…";
+    account = null; line.className = "msg"; line.textContent = "Checking the GitHub account…"; syncCreate();
     try {
-      account = await client.ghAccount(); line.className = "msg ok";
+      const got = await client.ghAccount(); if (read !== accountRead) return;
+      account = got; line.className = "msg ok";
       line.textContent = `GitHub account ${account.login} (gh credential: ${account.credential}). Clicking Create confirms it for the new PRIVATE repo.`;
-    } catch (e) { line.className = "msg warn"; line.textContent = `GitHub creation is off until the GitHub account reads: ${e.message}`; }
-    finally { syncCreateButton(); }
+    } catch (e) { if (read === accountRead) { line.className = "msg warn"; line.textContent = `GitHub creation is off until the GitHub account reads: ${e.message}`; } }
+    if (read === accountRead) syncCreate();
   }
-
-  // orch 990315: the push account is a choice from the broker's enrolled list ("label (owner)"); picking one sets the owner. An unreadable list leaves
-  // nothing to pick, so Create cannot go (and the server rechecks the label against the owner's current enrollment before anything is sent).
-  async function loadAccounts() {
-    const pick = $("account-pick"), note = $("account-note");
-    pick.replaceChildren(new Option("Loading accounts…", "")); note.className = "msg"; note.textContent = "";
+  async function loadAccounts(read) {
+    const pick = $("account-pick"), note = $("account-note"), prior = pick.selectedOptions[0];
+    const selected = prior && {label: prior.value, owner: prior.dataset.owner};
+    accounts = null; pick.disabled = true; note.className = "msg"; note.textContent = "Reading broker push accounts…"; syncCreate();
     try {
-      const list = await client.accounts();
-      pick.replaceChildren(new Option(list.length ? "Pick the push account…" : "No accounts are enrolled", ""), ...list.map((a) => { const o = new Option(`${a.label} (${a.owner})`, a.label); o.dataset.owner = a.owner; return o; }));
-    } catch (e) { pick.replaceChildren(new Option("Accounts unavailable", "")); note.className = "msg warn"; note.textContent = `GitHub creation is off until the broker's accounts read: ${e.message}`; }
-    finally { syncCreateButton(); }
+      const list = await client.accounts(); if (read !== accountRead) return;
+      accounts = list;
+      pick.replaceChildren(new Option(list.length ? "Pick the push account…" : "No accounts are enrolled", ""),
+        ...list.map((a) => { const o = new Option(`${a.label} (${a.owner})`, a.label); o.dataset.owner = a.owner; return o; }));
+      const retained = selected?.label && list.some((a) => a.label === selected.label && a.owner === selected.owner && a.owner.trim());
+      if (retained) pick.value = selected.label;
+      note.textContent = !list.length ? "No broker accounts are enrolled. Enroll a push account before Create."
+        : selected?.label && !retained ? "The selected account or owner changed. Select a push account again." : "The selected label and owner will be used for the push.";
+    } catch (e) {
+      if (read !== accountRead) return;
+      pick.replaceChildren(new Option("Accounts unavailable", "")); note.className = "msg warn";
+      note.textContent = `GitHub creation is off until the broker's accounts read: ${e.message}`;
+    }
+    if (read === accountRead) { pick.disabled = false; syncCreate(); }
   }
-
+  function checkAccounts() { const read = ++accountRead; checkAccount(read); loadAccounts(read); }
   const syncForm = () => {
-    const form = $("create-form"), picked = form.querySelector('input[name="repo_mode"]:checked'), mode = picked ? picked.value : "existing";
+    const picked = form.querySelector('input[name="repo_mode"]:checked'), mode = picked ? picked.value : "existing";
     $("mode-note").textContent = MODE_HINTS[mode]; $("folder-label").textContent = MODE_LABELS[mode]; $("canon-field").hidden = mode === "new";
     $("github-fields").hidden = $("github-fields").disabled = !wantsGitHub();
-    syncCreateButton();
     const desk = form.querySelector('input[name="roster"][value="DESK"]').checked;                // no DESK, no grants to give: the boxes go grey
     for (const box of form.querySelectorAll('input[name="desk_grants"]')) box.disabled = !desk;
+    syncCreate();
   };
-  $("create-form").addEventListener("change", (event) => { if (["repo_mode", "remote_mode", "account", "roster"].includes(event.target.name)) syncForm(); });
-  $("create-form").addEventListener("reset", () => setTimeout(syncForm));       // reset restores the defaults after this event, so the form is read a tick later
-  $("create-form").addEventListener("submit", async (event) => {
+  $("create-toggle").addEventListener("click", () => {
+    const open = $("create-section").hidden; $("create-section").hidden = !open;
+    $("create-toggle").setAttribute("aria-expanded", String(open));
+    if (open) $("create-heading").focus({preventScroll: true});
+  });
+  form.addEventListener("change", syncForm);
+  form.addEventListener("reset", () => setTimeout(syncForm));       // reset restores the defaults after this event, so the form is read a tick later
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const data = new FormData(event.target), request = createRequest(data);
+    const data = new FormData(form), request = createRequest(data);
+    if (registryState !== "ready") return pageMessage("warn", "The room registry must read before Create.");
     if (data.get("remote_mode") === "github") {
-      if (!account) return void ($("page-error").textContent = "The GitHub account has not read; Create stays off until it does.");
+      if (!account) return pageMessage("warn", "The GitHub account has not read; Create stays off until it does.");
       const picked = $("account-pick").selectedOptions[0];
-      if (!picked?.value) return void ($("page-error").textContent = "Pick the push account; the broker's list has not read or none is chosen.");
+      if (!accounts || !picked?.value || !picked.dataset.owner?.trim())
+        return pageMessage("warn", "Pick the push account; the broker's list has not read or none is chosen.");
       request.account = picked.value; request.owner = picked.dataset.owner;      // the pick names the owner: they cannot disagree
       request.gh_confirm = {login: account.login};                // this click confirms the account the form showed, for this create's PRIVATE repo
     }
+    const draft = JSON.stringify([...data]);
     await run(null, "", async () => {
       let done;
       try { done = await client.create(request); }
-      catch (e) { if (e.createId) track(e.createId); throw e; }       // a refused or half-landed create still has a record: Resume and adopt need its id
-      event.target.reset(); $("page-error").textContent = ""; if (done.out.create_id) track(done.out.create_id); return done;
+      catch (e) { if (e.createId) track(e.createId); throw e; }
+      if (JSON.stringify([...new FormData(form)]) === draft) form.reset();
+      pageMessage("", ""); if (done.out.create_id) track(done.out.create_id); return done;
     });
   });
-  $("rows").addEventListener("submit", async (event) => {
-    const form = event.target.closest("form[data-configure]"); if (!form) return;
-    event.preventDefault();
-    const data = new FormData(form), id = form.dataset.configure;
-    await run(id, "Saving…", () => client.configure(id, String(data.get("display_name") || "").trim(), String(data.get("canon_foundation") || "").trim() || null));
+  $("registry-refresh").addEventListener("click", () => refresh().catch(() => {}));
+  $("rows").addEventListener("input", (event) => {
+    const config = event.target.closest("form[data-configure]");
+    if (config) nodes.get(config.dataset.configure).dirty = true;
   });
+  $("rows").addEventListener("submit", async (event) => {
+    const config = event.target.closest("form[data-configure]"); if (!config) return;
+    event.preventDefault();
+    const id = config.dataset.configure, data = new FormData(config), draft = JSON.stringify([...data]);
+    await run(id, "Saving…", async () => {
+      const done = await client.configure(id, String(data.get("display_name") || "").trim(), String(data.get("canon_foundation") || "").trim() || null);
+      if (JSON.stringify([...new FormData(config)]) === draft && nodes.has(id)) nodes.get(id).dirty = false;
+      return done;
+    }, "Configuration confirmed.");
+  });
+
+  function arm(id, act) {
+    const intent = {act}; armed.set(id, intent);
+    const node = nodes.get(id); node.details.hidden = false; node.controls.manage.setAttribute("aria-expanded", "true");
+    paint(); node.controls.confirm.focus({preventScroll: true});
+    setTimeout(() => {
+      if (armed.get(id) !== intent) return;
+      const focused = document.activeElement === node.controls.confirm || document.activeElement === node.controls.cancel;
+      armed.delete(id); paint(); if (focused) node.controls[act]?.focus({preventScroll: true});
+    }, 5000);
+  }
   $("rows").addEventListener("click", async (event) => {
-    const button = event.target.closest("button[data-act]"); if (!button) return;
-    const {act, id} = button.dataset, entry = rows.find((r) => r.id === id);
-    if (!entry) return;
-    if (act === "open" && (window.top !== window || location.pathname === "/console")) {   // in a room's console (D) or the empty one (F): the room replaces this window
-      const link = Object.assign(document.createElement("a"), {href: roomUrl(entry), target: "_top"});
-      document.body.append(link); link.click(); return link.remove();    // attached like the probe's measured click
+    const control = event.target.closest("button[data-act]"); if (!control) return;
+    let {act, id} = control.dataset;
+    const entry = rows.find((r) => r.id === id), node = nodes.get(id); if (!entry || !node) return;
+    if (act === "manage") {
+      const open = node.details.hidden; node.details.hidden = !open; control.setAttribute("aria-expanded", String(open)); return;
     }
-    if (act === "open") {                                                // the cockpit window opens the room as its own frame window
+    if (act === "cancel") { armed.delete(id); paint(); node.controls.manage.focus({preventScroll: true}); return; }
+    if (act === "open" && (window.top !== window || location.pathname === "/console")) {
+      const link = Object.assign(document.createElement("a"), {href: roomUrl(entry), target: "_top"});
+      document.body.append(link); link.click(); return link.remove();
+    }
+    if (act === "open") {
       const frame = window.pywebview && window.pywebview.api;
       if (!frame || !frame.popout) return say(id, "warn", "Open the cockpit window to open a room.");
       const opened = await frame.popout(roomUrl(entry));
-      return opened ? messages.delete(id) && paint() : say(id, "warn", "The cockpit window did not open this room.");
+      return say(id, opened ? "ok" : "warn", opened ? `${entry.display_name} opened.` : "The cockpit window did not open this room.");
     }
-    if (act === "unregister" && !armed.has(id)) {                       // two clicks, no browser dialog
-      armed.add(id); paint(); setTimeout(() => { armed.delete(id); paint(); }, 5000); return;
-    }
-    armed.delete(id);
-    if (act === "stop" && !armed.has(`s:${id}`)) {                      // stop is two clicks, and the armed row says what stops
-      armed.add(`s:${id}`); messages.delete(id); paint(); setTimeout(() => { armed.delete(`s:${id}`); paint(); }, 5000); return;
-    }
-    if (act === "stop") {                                                // confirmed: only while a fresh list still says the room is up
-      armed.delete(`s:${id}`);
-      await run(id, "Stopping…", async () => {
-        const fresh = (await client.list()).find((r) => r.id === id);
-        if (!fresh?.up) { await refresh(); say(id, "warn", `${entry.display_name} is not up; nothing was stopped.`); return {keepMessage: true}; }
-        const done = await client.stop(id);
-        say(id, "ok", `${entry.display_name} stopped. ${done.out.proof}`);
-        return {...done, keepMessage: true};
-      });
-      return;
-    }
-    if (act === "restart" && !armed.has(`r:${id}`)) {                    // restart is two clicks as well
-      armed.add(`r:${id}`); paint(); setTimeout(() => { armed.delete(`r:${id}`); paint(); }, 5000); return;
-    }
-    armed.delete(`r:${id}`);
-    const doing = {start: "Starting…", restart: "Asking for the restart…", hide: "Changing visibility…", unregister: "Unregistering…"}[act];
+    if (busy) return pageMessage("warn", "Another action is still running; try again when it finishes.");
+    if (act === "confirm") { const intent = armed.get(id); if (!intent) return; act = intent.act; armed.delete(id); }
+    else if (["stop", "park", "restart", "unregister"].includes(act)) return arm(id, act);
+    if (act === "start-more") act = "start";
+    const doing = {stop: "Stopping…", park: "Parking…", start: parkedView(entry).start === "Wake" ? "Waking…" : "Starting…",
+      restart: "Asking for the restart…", hide: "Changing visibility…", unregister: "Unregistering…"}[act];
     await run(id, doing, async () => {
+      if (act === "stop" || act === "park") {
+        const past = act === "stop" ? "stopped" : "parked", fresh = (await client.list()).find((r) => r.id === id);
+        if (!fresh?.up) { await refresh(); say(id, "warn", `${entry.display_name} is not up; nothing was ${past}.`); return; }
+        const done = await client[act](id);
+        return {...done, message: `${entry.display_name} ${past}. ${done.out.proof}`};
+      }
       if (act === "restart") {
         const verdict = await client.restart(id, (v) => say(id, v.tone, v.text));
-        await refresh(); say(id, verdict.tone, verdict.text);
-        return {keepMessage: true};
+        await refresh(); say(id, verdict.tone, verdict.text); return;
       }
-      return act === "hide" ? client.hide(id, !entry.hidden) : client[act](id);
-    });
+      if (act === "hide") return client.hide(id, !entry.hidden);
+      const done = await client[act](id);
+      if (act === "unregister") return {...done, message: done.out.note || `${entry.display_name || id}: registration removed.`};
+      if (done.out?.woke) return {...done, message: done.out.note || `${entry.display_name} is up after Wake.`};
+      return done;
+    }, act === "restart" || act === "stop" || act === "park" ? "" : `${entry.display_name || id}: ${act === "start" ? parkedView(entry).start : label(act)} confirmed.`);
   });
 
+  const created = JSON.parse(localStorage.getItem("tsar.creates") || "[]"), views = new Map(), timers = new Map();
+  const epochs = new Map(), createNodes = new Map(), createErrors = new Map(), createArmed = new Map();
+  $("creates").innerHTML = '<div id="creates-active"></div><details id="create-history" class="create-history" hidden><summary></summary><div id="creates-history"></div></details>';
+  const keep = () => localStorage.setItem("tsar.creates", JSON.stringify(created.slice(-CREATE_KEEP)));
   function paintCreates() {
     $("creates-card").hidden = created.length === 0;
-    $("creates").innerHTML = created.map((id) => {
-      const view = views.get(id), head = `<div class="create" data-create="${esc(id)}"><b>Create ${esc(id.slice(0, 8))}</b>`;
-      if (!view) return `${head} <span class="dim">reading…</span></div>`;
-      const banner = createBanner(view), {resume, adopt} = resumeControls(view), discard = discardControl(view);
-      const lines = receiptLines(view.discard || view).map((line) => `<li>${esc(line)}</li>`).join("");     // a receipt, or a half-done discard's nested one, names what needs someone and what stays
-      const steps = (view.steps || []).map((s) => { const echo = echoSummary(s.echo);
-        return `<li class="${esc(s.state)}"><b>${esc(s.step)}</b> ${esc(s.state)}${s.reason ? ` · ${esc(s.reason)}` : ""}${echo ? `<br><span class="dim">${esc(echo)}</span>` : ""}</li>`; }).join("");
-      return `${head}${view.room_id ? ` · room ${esc(view.room_id)}` : ""} <span class="tag">${esc(view.outcome)}</span>`
-        + `<div class="msg ${esc(banner.tone)}">${esc(banner.text)}</div>${lines ? `<ul class="steps">${lines}</ul>` : ""}<ol class="steps">${steps}</ol>`
-        + `${resume && !(id === bundledId && previewLib?.hideStart(preview)) ? `<button data-create-act="resume" data-id="${esc(id)}">${resumeLabel(id, bundledId)}</button>` : ""}`
-        + `${discard ? `<button data-create-act="discard" data-id="${esc(id)}">${discardArmed.has(id) ? "Confirm discard" : "Discard"}</button>` : ""}`
-        + `${adopt ? `<button data-create-act="adopt" data-id="${esc(id)}">${adoptArmed.has(id) ? "Confirm adopt" : "Resume and adopt"}</button>` : ""}</div>`;
-    }).join("");
+    const active = document.activeElement;
+    for (const [id, node] of createNodes) if (!created.includes(id)) {
+      if (node.contains(active)) $("rooms-heading").focus({preventScroll: true});
+      node.remove(); createNodes.delete(id);
+    }
+    for (const id of created) {
+      let node = createNodes.get(id);
+      if (!node) {
+        node = document.createElement("div"); node.className = "create"; node.dataset.create = id;
+        node.innerHTML = `<h3></h3><div class="msg" data-banner role="status"></div><div class="msg warn" data-create-error role="status"></div>`
+          + `<ul class="steps" data-receipt></ul><ol class="steps" data-steps></ol><p class="project-warn" data-intent></p><div class="project-buttons">`
+          + ["resume", "adopt", "discard"].map((act) => `<button type="button" data-create-act="${act}" data-id="${esc(id)}"></button>`).join("") + `</div>`;
+        createNodes.set(id, node);
+      }
+      const q = (s) => node.querySelector(s), view = views.get(id);
+      const target = view && !isOpen(view) ? $("creates-history") : $("creates-active");
+      if (node.parentNode !== target) {
+        target.hidden = false;
+        target.append(node);
+        if (node.contains(active)) { $("create-history").hidden = false; $("create-history").open = true; active.focus({preventScroll: true}); }
+      }
+      q("h3").textContent = `Create ${id.slice(0, 8)}${view?.room_id ? ` · Room ${view.room_id}` : ""}`;
+      const banner = view ? createBanner(view) : {tone: "", text: "Reading create progress…"};
+      q("[data-banner]").className = "msg " + banner.tone; q("[data-banner]").textContent = banner.text;
+      q("[data-create-error]").textContent = createErrors.get(id) || "";
+      q("[data-receipt]").innerHTML = view ? receiptLines(view.discard || view).map((line) => `<li>${esc(line)}</li>`).join("") : "";
+      q("[data-steps]").innerHTML = (view?.steps || []).map((s) => {
+        const echo = echoSummary(s.echo), wait = waitLine(s);
+        return `<li class="${esc(s.state)}" data-step="${esc(s.step)}"><b>${esc(s.title || s.step)}</b> ${esc(s.state)}${s.blurb ? `<br><span>${esc(s.blurb)}</span>` : ""}`
+          + `${wait ? `<br><span>${esc(wait)}</span>` : ""}${s.reason ? (s.title ? `<br><span class="dim">${esc(s.reason)}</span>` : ` · ${esc(s.reason)}`) : ""}`
+          + `${echo ? `<br><span class="dim">${esc(echo)}</span>` : ""}</li>`;
+      }).join("");
+      const controls = view ? resumeControls(view) : {}, intent = createArmed.get(id)?.act;
+      q("[data-intent]").textContent = intent ? `${intent === "discard" ? "Discard" : "Adopt"} create ${id.slice(0, 8)}? ${intent === "discard" ? "Unwind the registrations this create made; the server lists what stays." : "Use the existing repository for this create."}` : "";
+      for (const act of ["resume", "adopt", "discard"]) {
+        const b = q(`[data-create-act="${act}"]`);
+        b.hidden = act === "discard" ? !view || !discardControl(view) : !controls[act];
+        if (act === "resume" && id === bundledId && previewLib?.hideStart(preview)) b.hidden = true;      // the bundled create's Start TSaR waits behind the setup card
+        b.disabled = busy;
+        b.textContent = intent === act ? `Confirm ${act}` : act === "adopt" ? "Resume and adopt" : act === "discard" ? "Discard" : resumeLabel(id, bundledId);
+        if (b === active && b.hidden) $("rooms-heading").focus({preventScroll: true});
+      }
+    }
+    const history = $("create-history"), past = $("creates-history").children.length;
+    const warnings = created.filter((id) => views.has(id) && !isOpen(views.get(id))
+      && (createBanner(views.get(id)).tone === "warn" || createErrors.has(id))).length;
+    history.hidden = past === 0;
+    history.querySelector("summary").textContent = `Create History (${past})${warnings ? ` · ${warnings} Need Attention` : ""}`;
+    history.querySelector("summary").classList.toggle("project-warn", warnings > 0);
+    $("creates-active").hidden = $("creates-active").children.length === 0;
   }
-
-  async function follow(id) {
-    clearTimeout(timers.get(id));
+  const bump = (id) => { clearTimeout(timers.get(id)); const n = (epochs.get(id) || 0) + 1; epochs.set(id, n); return n; };
+  async function verifyCreate(id, view, epoch) {
+    if (!view.room_id) return;
     try {
-      const view = await client.createStatus(id); views.set(id, view); paintCreates();
-      if (isOpen(view)) timers.set(id, setTimeout(() => follow(id), CREATE_POLL_MS));
+      const fresh = await client.list(); if (epochs.get(id) !== epoch) return;
+      acceptRows(fresh);
+      const exists = fresh.some((r) => r.id === view.room_id), removed = view.outcome.startsWith("discarded");
+      if (removed ? exists : !exists) createErrors.set(id, removed
+        ? `The discard receipt is kept, but the registry still shows room ${view.room_id}.`
+        : `The create record is kept, but the registry does not confirm room ${view.room_id}.`);
     } catch (e) {
-      if (/no create record/.test(e.message)) { forgetCreate(created, id); keep(); return paintCreates(); }
-      $("page-error").textContent = `create ${id.slice(0, 8)}: ${e.message}`;
-      if (retryable(e)) timers.set(id, setTimeout(() => follow(id), CREATE_POLL_MS * 3));
+      if (epochs.get(id) === epoch) createErrors.set(id, `The server record is kept, but the registry could not confirm room ${view.room_id}: ${e.message}`);
     }
   }
-  // The receipt says what the server did; the Projects table is judged by a fresh list, never by that answer alone. A create that made no room has nothing to check.
-  async function confirmRemoved(receipt) {
-    if (!receipt.room_id) return;
-    const note = (text) => { $("page-error").textContent = `discard ${receipt.create_id.slice(0, 8)}: ${text}`; };
-    try { await refresh(); } catch (e) { return note(`the receipt is kept, but the room list would not read to confirm room ${receipt.room_id} is gone: ${e.message}`); }
-    if (rows.some((r) => r.id === receipt.room_id)) note(`the receipt says room ${receipt.room_id} was removed, but the list still shows it`);
+  async function follow(id) {
+    const epoch = bump(id);
+    try {
+      const view = await client.createStatus(id); if (epochs.get(id) !== epoch) return;
+      views.set(id, view); createErrors.delete(id); paintCreates();
+      await verifyCreate(id, view, epoch); if (epochs.get(id) !== epoch) return;
+      paintCreates(); if (isOpen(view)) timers.set(id, setTimeout(() => follow(id), CREATE_POLL_MS));
+    } catch (e) {
+      if (epochs.get(id) !== epoch) return;
+      if (/no create record/.test(e.message)) { forgetCreate(created, id); keep(); return paintCreates(); }
+      createErrors.set(id, `Create ${id.slice(0, 8)}: ${e.message}`); paintCreates();
+      if (retryable(e)) timers.set(id, setTimeout(() => follow(id), CREATE_POLL_MS * 3));
+    }
   }
   function track(id) { if (!created.includes(id)) created.push(id); keep(); follow(id); }
   // P49-27: the create the switchboard made for the bundled TSaR room is followed like one this page started, so its Resume shows on a fresh cockpit.
@@ -426,23 +624,33 @@ if (typeof document !== "undefined") {
   }
 
   $("creates").addEventListener("click", async (event) => {
-    const button = event.target.closest("button[data-create-act]"); if (!button) return;
-    const {createAct, id} = button.dataset;
-    if (createAct === "adopt" && !adoptArmed.has(id)) {            // adopting uses what is already there: two clicks, like Unregister
-      adoptArmed.add(id); paintCreates(); setTimeout(() => { adoptArmed.delete(id); paintCreates(); }, 5000); return;
+    const control = event.target.closest("button[data-create-act]"); if (!control) return;
+    const {createAct, id} = control.dataset;
+    if (busy) return pageMessage("warn", "Another action is still running; try again when it finishes.");
+    if (createAct !== "resume" && createArmed.get(id)?.act !== createAct) {
+      const intent = {act: createAct}; createArmed.set(id, intent); paintCreates();
+      setTimeout(() => { if (createArmed.get(id) === intent) { createArmed.delete(id); paintCreates(); } }, 5000); return;
     }
-    adoptArmed.delete(id);
-    if (createAct === "discard") {                                 // unwinding a create's registrations: two clicks, and the page prints the receipt it gets back
-      if (!discardArmed.has(id)) { discardArmed.add(id); paintCreates(); setTimeout(() => { discardArmed.delete(id); paintCreates(); }, 5000); return; }
-      discardArmed.delete(id);
-      let got;
-      try { got = await client.discard(id); views.set(id, got); paintCreates(); $("page-error").textContent = ""; }
-      catch (e) { $("page-error").textContent = `discard ${id.slice(0, 8)}: ${e.message}`; follow(id); return; }
-      await confirmRemoved(got);
-      return;
+    createArmed.delete(id);
+    const restoreFocus = document.activeElement === control;
+    await run(null, "", async () => {
+      const epoch = bump(id);
+      try {
+        const got = createAct === "discard" ? await client.discard(id) : await client.resume(id, createAct === "adopt");
+        if (epochs.get(id) !== epoch) return;
+        views.set(id, got); createErrors.delete(id); paintCreates();
+        await verifyCreate(id, got, epoch);
+        if (epochs.get(id) !== epoch) return;
+        if (isOpen(got)) timers.set(id, setTimeout(() => follow(id), CREATE_POLL_MS));
+      } catch (e) {
+        if (epochs.get(id) === epoch) createErrors.set(id, `${createAct} ${id.slice(0, 8)}: ${e.message}`);
+      } finally { paintCreates(); }
+    });
+    if (restoreFocus && document.activeElement === document.body) {
+      const target = control.hidden || !control.isConnected ? $("rooms-heading") : control;
+      const history = target.closest("details"); if (history) history.open = true;
+      target.focus({preventScroll: true});
     }
-    try { views.set(id, await client.resume(id, createAct === "adopt")); paintCreates(); follow(id); }
-    catch (e) { $("page-error").textContent = `resume ${id.slice(0, 8)}: ${e.message}`; }
   });
   // orch#480: the preview's setup card. The server owns every state (room/switchboard_preview.py); the page words it (preview.mjs), offers the one action
   // each state has and, when the room it waited for runs, opens it in this window. An install with no preview setup answers 404 and the card stays hidden.
@@ -503,9 +711,9 @@ if (typeof document !== "undefined") {
     pollPreview();
   }
 
-  $("gh-recheck").addEventListener("click", () => { checkAccount(); loadAccounts(); });
-  syncForm(); checkAccount(); loadAccounts(); created.forEach(follow); paintCreates(); loadBundled(); startPreview();       // syncForm at load: a webview that restores the radio fires no change event
+  $("gh-recheck").addEventListener("click", checkAccounts);
+  syncForm(); checkAccounts(); created.forEach(follow); paintCreates(); loadBundled(); startPreview();       // syncForm at load: a webview that restores the radio fires no change event
 
-  run(null, "", async () => { await refresh(); });
+  refresh().catch(() => {});
   document.body.dataset.stewardReady = "1";      // the frame's render check (frame/host.py PAGE_MARK_JS): last, so a page whose wiring threw never reads as rendered
 }

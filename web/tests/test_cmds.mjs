@@ -1,7 +1,7 @@
 // P23-80: the Commands tab. A command shows EXACTLY as the OC posted it, nothing in the page is markup, a failed copy says
 // "copy failed" and reads "copy" again, and a copy press makes no request at all: the card never runs a command. What
 // lands on the clipboard is SKIPPED here (see SKIPPED below). Run against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1   (in the repo or worktree root)
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_cmds.mjs http://127.0.0.1:8799/web/index.html?fixtures=1 <cdp port>
 import {CDP_PORT} from "./cdp_port.mjs";
 const base = process.argv[2] || "http://127.0.0.1:8799/web/index.html?fixtures=1", port = process.argv[3] || CDP_PORT;

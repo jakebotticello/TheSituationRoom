@@ -56,6 +56,7 @@ class Librarian:
         self.entry, self.timeout = entry, timeout
         self.proc = None
         self._lines, self._err = [], []
+        self._parsed, self._replies = 0, {}            # _lines already parsed, and the id-carrying messages among them
         self._next_id = 0
 
     # ---- process -------------------------------------------------------------------------------
@@ -123,19 +124,32 @@ class Librarian:
     def _notify(self, method, params=None):
         self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
+    def _reply(self, rid):
+        """The first message carrying id `rid`, or None yet. Each stdout line is parsed once, on the tick that first sees it
+        (P55-16 F6), and no further than the match: a line that is not JSON is skipped, a reply for another id is kept for its
+        own call, and a reply is dropped from `_replies` once its call takes it."""
+        if rid in self._replies:
+            return self._replies.pop(rid)
+        for i in range(self._parsed, len(self._lines)):
+            self._parsed = i + 1
+            try:
+                msg = json.loads(self._lines[i])
+            except ValueError:
+                continue
+            if msg.get("id") == rid:
+                return msg
+            if msg.get("id") is not None:
+                self._replies.setdefault(msg["id"], msg)
+        return None
+
     def _rpc(self, method, params, timeout=None):
         self._next_id += 1
         rid = self._next_id
         self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         end = time.monotonic() + (timeout or self.timeout)
         while time.monotonic() < end:
-            for line in list(self._lines):
-                try:
-                    msg = json.loads(line)
-                except ValueError:
-                    continue
-                if msg.get("id") != rid:
-                    continue
+            msg = self._reply(rid)
+            if msg is not None:
                 if "error" in msg:
                     raise LibrarianError(f"{method}: {msg['error']}")
                 return msg.get("result") or {}

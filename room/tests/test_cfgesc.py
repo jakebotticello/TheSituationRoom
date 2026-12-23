@@ -366,12 +366,12 @@ class ConfigLadder(LadderRig):
         _, out = self.edit(FakeTime())
         self.assertEqual((out["decision"], out["reason"]), ("deny", NO_DECIDER_DENY), out)
 
-    def test_an_ask_too_long_to_show_whole_is_denied_before_it_exists(self):
-        """occ Q3: OC approves only what it can read whole. Nothing is cut."""
-        _, out = self.edit(FakeTime(), old_string="old", new_string="n" * BODY_CAP)
-        self.assertEqual(out["decision"], "deny", out)
-        self.assertIn("too long to show", out["reason"])
-        self.assertEqual([p for p in (self.root / ARC / "inbox").iterdir()], [])
+    def test_an_ask_too_long_to_show_whole_names_the_file_holding_it(self):
+        """occ Q3: OC approves only what it can read whole. P54-17: over the cap the ask names a file holding all of it."""
+        with mock.patch.object(config, "ROOM_HOME", self.ws.parent / "room_home"):
+            _, out = self.edit(FakeTime(on_sleep=lambda: self.answer("approve")), old_string="old", new_string="n" * BODY_CAP)
+        self.assertEqual((out["decision"], out["class"]), ("allow", "config surface"), out)
+        self.assertIn("read ALL of " + (self.ws.parent / "room_home").as_posix(), self.ask_text())
 
     def patch_decide(self, a, changes, tu="patch1", generation=None):
         """A Codex patch as the adapter hands it to the ladder (codex._approve): the first check's input is the tool call, the whole
@@ -398,13 +398,18 @@ class ConfigLadder(LadderRig):
         for needle in (plain, self.cfg.as_posix(), "-one", "+two", "-old", "+PATCHED", '"type": "add"', '"type": "update"', '"move_path": null'):
             self.assertIn(needle, text)
 
-    def test_a_codex_patch_too_long_to_show_whole_is_denied_before_it_exists(self):
-        """P37-6A R11d: no truncation tail. An over-cap patch is denied by name and no ask exists."""
+    def test_a_codex_patch_too_long_to_show_whole_is_saved_with_every_change(self):
+        """P37-6A R11d: no truncation tail. P54-17: an over-cap patch is asked, and its file holds each change whole."""
         changes = [{"path": self.cfg.as_posix(), "kind": {"type": "update", "move_path": None}, "diff": "n" * BODY_CAP}]
-        out = self.patch_decide(self.approvals(FakeTime()), changes)
-        self.assertEqual(out["decision"], "deny", out)
-        self.assertIn("too long to show", out["reason"])
-        self.assertEqual([p for p in (self.root / ARC / "inbox").iterdir()], [])
+        home = self.ws.parent / "room_home"
+        with mock.patch.object(config, "ROOM_HOME", home):
+            out = self.patch_decide(self.approvals(FakeTime(on_sleep=lambda: self.answer("approve"))), changes)
+        self.assertEqual(out["decision"], "allow", out)
+        (saved,) = (home / "overcap").iterdir()
+        text = saved.read_text(encoding="utf-8")
+        for needle in ("== call.changes[0].path ==\n| " + self.cfg.as_posix(), "== call.changes[0].kind.type ==\n| update"):
+            self.assertIn(needle, text)
+        self.assertEqual(text.count("n" * 1500), BODY_CAP // 1500)
 
     def test_a_worktree_copy_is_never_asked(self):
         wt = config.PROJECT_DIR / "_scratch" / "wt" / "t1"

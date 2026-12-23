@@ -13,9 +13,9 @@ import time
 import unittest
 from unittest import mock
 
-from room import board, config, db, directives, ledger, mcp, phases, roomconfig
+from room import board, config, db, directives, eviction, ledger, mcp, phases, roomconfig
 from room.occupancy import Principal
-from room.store import Store
+from room.store import Store, StoreError
 from room.tests import legacy_ledger, test_lifecycle, test_requests
 
 ARC = "T_arc"
@@ -155,12 +155,12 @@ class Project(Base):
         fresh = Store()
         db.replay(self.log, fresh)
         self.assertEqual(ledger.project(fresh, ARC), ledger.project(self.store, ARC))
-        self.assertEqual(ledger.render(ledger.project(fresh, ARC), "oc", 5, "next"),
-                         ledger.render(ledger.project(self.store, ARC), "oc", 5, "next"))
+        self.assertEqual(ledger.render(ledger.project(fresh, ARC, own=("oc", 5)), "oc", 5, "next"),
+                         ledger.render(ledger.project(self.store, ARC, own=("oc", 5)), "oc", 5, "next"))
 
     def test_the_same_events_render_the_same_document(self):
-        a = ledger.render(ledger.project(self.store, ARC), "cc7", 5, "next")
-        self.assertEqual(a, ledger.render(ledger.project(self.store, ARC), "cc7", 5, "next"))
+        a = ledger.render(ledger.project(self.store, ARC, own=("cc7", 5)), "cc7", 5, "next")
+        self.assertEqual(a, ledger.render(ledger.project(self.store, ARC, own=("cc7", 5)), "cc7", 5, "next"))
         self.assertIn("cc7#2", a)
         self.assertIn(f"room:{ledger.project(self.store, ARC)['cursor']}", a)
 
@@ -171,7 +171,7 @@ class Bound(Base):
     alone over its quota is left out by id, and accumulated history never refuses."""
 
     def render(self, chair="cc7", g=5, nxt="next"):
-        return ledger.render(ledger.project(self.store, ARC), chair, g, nxt)
+        return ledger.render(ledger.project(self.store, ARC, own=(chair, g)), chair, g, nxt)
 
     def test_a_large_board_and_many_notes_stay_under_20_kb(self):
         for n in range(500):
@@ -574,7 +574,7 @@ class Rows(Base):
         return ids
 
     def test_a_notes_ask_matches_the_whole_log_projection_through_every_filter(self):
-        """orch#154: kind="note" reads the note bucket; kind="all" still projects. With no change rows the two must agree row for row,
+        """orch#154: kind="note" reads the note bucket; kind="all" does too (P55-16 F9). With no change rows the two must agree row for row,
         history and not, for every chair and role filter and limit (the cockpit's notes views are callers too)."""
         self.mixed()
         shown = 0
@@ -609,21 +609,28 @@ class Rows(Base):
         self.assertIn(ids["newer"], {r["id"] for r in ledger.rows_view(self.store, self.arc, kind="note", chair="e1", limit=50)["rows"]})
         self.assertEqual(got["more"], len(ledger.rows_view(self.store, self.arc, kind="note", limit=50)["rows"]) - 10)
 
-    def test_a_notes_ask_does_not_sieve_the_log_or_build_the_board_and_reviews(self):
+    def test_no_rows_ask_sieves_the_log_or_builds_the_board_and_reviews(self):
+        """P55-16 F9: kind all and change read the note bucket too, not the whole-log projection, and the notes they read are
+        the projection's own (with no upto or own, project()['notes'] IS the arc's note fold)."""
         self.mixed()
-        want = ledger.rows_view(self.store, self.arc, kind="note")
-        with mock.patch.object(ledger, "project", side_effect=AssertionError("project")), \
-                mock.patch.object(ledger.board, "build_board", side_effect=AssertionError("build_board")), \
-                mock.patch.object(ledger.reviews, "project", side_effect=AssertionError("reviews")), \
-                mock.patch.object(self.store, "all_events", side_effect=AssertionError("all_events")):
-            self.assertEqual(ledger.rows_view(self.store, self.arc, kind="note"), want)
+        self.change(Principal("e1", 5), "a change row to show")
+        self.assertEqual(ledger.project(self.store, self.arc)["notes"], ledger._arc_notes(self.store, self.arc))
+        for kind in ("all", "note", "change"):
+            with self.subTest(kind=kind):
+                want = ledger.rows_view(self.store, self.arc, kind=kind)
+                self.assertTrue(want["rows"], "the comparison walked real rows")
+                with mock.patch.object(ledger, "project", side_effect=AssertionError("project")), \
+                        mock.patch.object(ledger.board, "build_board", side_effect=AssertionError("build_board")), \
+                        mock.patch.object(ledger.reviews, "project", side_effect=AssertionError("reviews")), \
+                        mock.patch.object(self.store, "all_events", side_effect=AssertionError("all_events")):
+                    self.assertEqual(ledger.rows_view(self.store, self.arc, kind=kind), want)
 
-    def test_the_note_key_is_never_evictable_so_the_bucket_read_cannot_raise(self):
-        from room import eviction
-        store = Store()
-        eviction.register(store, self.log)
-        self.assertNotIn(("event", ledger.EVENT), store._evict)
-        store.bucket(("event", ledger.EVENT))                                                # would raise StoreError if evicted
+    def test_no_note_reader_needs_the_note_bucket_which_may_be_evicted(self):
+        self.mixed()
+        with mock.patch.object(self.store, "bucket", side_effect=AssertionError("bucket")):
+            ledger.rows_view(self.store, self.arc, kind="note")
+            ledger.noted(self.store, "e1", 5)
+            ledger.own_note_texts(self.store, "e1", 5)
 
     def test_a_change_row_is_one_line_tied_to_a_work_item_or_files_and_only_the_desk_lands_it(self):
         row = self.change(Principal("e1", 2), "Lists tab lands", files=["web/panels/lists.js"])
@@ -1017,6 +1024,30 @@ class DBAdvisory(Base):
         self.rule("amend", item_id="P16-9", fields={"description": "current state"})
         self.assertEqual(self.summary(window), "Ledger candidates: 0 since g1")
 
+    def test_window_reads_a_ruling_the_capped_store_no_longer_holds_and_none_past_its_cutoff(self):
+        from room import ledger_tools
+        row = self.keyed()
+        ledger.land(self.log, self.store, "dsk", self.arc, "abcdef1", [row["id"]])
+        before = self.log.head()                             # a handoff frozen before any ruling on the landing
+        clearing = self.rule("amend", item_id="P16-9", fields={"description": "current state"})["id"]
+        after = self.log.head()
+        self.rule("amend", item_id="P16-9", fields={"description": "later still"})     # its actor's newest: it stays hot
+        capped = Store()
+        with mock.patch.multiple(eviction, CAP=1, HYSTERESIS=0), \
+                mock.patch("room.steward.is_steward_room", return_value=False):
+            eviction.register(capped, self.log)
+        db.replay(self.log, capped)
+        eviction.settle(capped)
+        self.assertNotIn(clearing, capped.events)
+        with self.assertRaises(StoreError):
+            capped.bucket(("event", "phase_rule"))
+        for upto, listed in ((before, ["oc#333"]), (after, []), (None, [])):
+            with self.subTest(upto=upto):
+                got, want = (ledger.phase_snapshot(store, self.arc, upto=upto, phase_service=self.service,
+                                                   window=self.window(0)) for store in (capped, self.store))
+                self.assertEqual(got, want)
+                self.assertEqual([r["key"] for r in ledger_tools.pending(got)[0]], listed)
+
     def test_window_keeps_a_nonzero_file_only_count_when_no_entry_is_left(self):
         row = ledger.record_change(self.log, self.store, "e1", 1, self.arc, ["ENG"], {"line": "x", "key": "", "files": ["a.py"]})
         window = self.window()
@@ -1184,7 +1215,7 @@ class Timing(unittest.TestCase):
                                 "to": ["oc"], "kind": "say", "subject": "", "body": f"m{n}", "refs": [], "meta": {},
                                 "source": {"type": "room", "rowid": n}})
         t = time.perf_counter()
-        ledger.render(ledger.project(store, ARC), "oc", 1, "n")
+        ledger.render(ledger.project(store, ARC, own=("oc", 1)), "oc", 1, "n")
         ms = (time.perf_counter() - t) * 1000
         print(f"\n[oc#96] one render over 48,000 events: {ms:.0f} ms")
         self.assertLess(ms, 5000, "far past the 1 s trigger: a persisted projection is due")

@@ -22,6 +22,7 @@ import time
 BACKOFF = (60, 120, 240, 480, 900)      # seconds after the Nth attempt, the last repeated: a vendor limit holds, then resumes
 ALARM_AFTER = 3                         # failed attempts (refused, or died before it held) before the alarm is allowed
 STABLE_S = 600                          # continuous live reads that end an episode
+REVIVE_ATTEMPTS = 5                     # tries Revive makes (about 15 minutes of backoff) before it leaves the seat to the Steward's Grace
 
 
 class Fenced(Exception):
@@ -40,16 +41,17 @@ def resume(o, origin, oc, guard=None):
 
 
 class Heal:
-    def __init__(self, act, epoch, record, clock=time.monotonic, left_vacant=lambda oc: False):
+    def __init__(self, act, epoch, record, clock=time.monotonic, left_vacant=lambda oc: False, label="Stew self-heal"):
         """act(oc, guard) -> the echo, or raises (it passes `guard` to Occupancy); epoch(oc) -> the chair's stop epoch; record(text, meta)
         writes the room's row; left_vacant(oc) -> whether the seat is empty because the room's own recover left it so (Occupancy.own_vacancy),
-        which a restart's lost episode must not hide."""
+        which a restart's lost episode must not hide. `label` heads each row's text."""
         self.act, self.epoch, self.record, self.clock, self.left_vacant = act, epoch, record, clock, left_vacant
+        self.label = label
         self.ep = None                   # {oc, epoch, attempts, failures, next_at, started, up_since, up_told}
         self.base = {}                   # oc -> the stop epoch at its last "up" read; absent means 0, the epoch of a daemon no stop has reached
 
     def _row(self, ep, event, text, **meta):
-        self.record(f"Stew self-heal {ep['oc']}: {text}", dict(meta, event="steward_self_heal", chair=ep["oc"], outcome=event,
+        self.record(f"{self.label} {ep['oc']}: {text}", dict(meta, event="steward_self_heal", chair=ep["oc"], outcome=event,
                                                               attempts=ep["attempts"], failures=ep["failures"]))
 
     def _drop(self, why):
@@ -116,3 +118,37 @@ class Heal:
             return self._row(ep, "refused", f"resume refused: {type(failure).__name__}: {str(failure)[:160]}")
         ep["started"] = True
         self._row(ep, "started", f"resume accepted (attempt {ep['attempts']}); not yet seen up")
+
+
+class Revive:
+    """P54-44 (owner 1696209, orch 1711483, revw 1711973/1712848): a room that is not the Steward's brings its OC back once after a boot, by
+    the same Heal. The first read after the boot resume settles decides: a seat proven dead (a PC reboot kills a Claude pane the boot
+    resume leaves alone) or left empty by the room's own recover is healed; a seat that is up, or empty by anyone's stop, is left, and the
+    driver is done for this daemon's life. A death later in the run is not revived once the driver is done. While an episode is open
+    (unknown reads keep it open) the seat is retried within that episode's budget; the episode ends when the seat has stayed up STABLE_S,
+    a stop or another holder drops it, or REVIVE_ATTEMPTS tries are spent and the seat is still dead or empty (then the Steward's Grace
+    is the voice). The budget is the episode's, not the daemon's: a holder change opens a new episode (F4, deferred)."""
+
+    def __init__(self, holders, seat_state, heal, ready):
+        """holders() -> this room's OC holders; seat_state(oc) -> "vacant" | "dead" | "up" | None; ready() -> whether the boot resume has settled."""
+        self.holders, self.seat_state, self.heal, self.ready = holders, seat_state, heal, ready
+        self.done = False
+
+    def pass_(self):
+        if self.done or not self.ready():
+            return
+        oc = list(self.holders())
+        if len(oc) != 1:                 # none, or ambiguous: nothing to act on, and a later pass may see one
+            return
+        how = self.seat_state(oc[0])
+        ep = self.heal.ep
+        # The budget is checked before Heal.step could dispatch another try, and only for the episode's own holder and stop epoch: a
+        # holder or epoch that moved takes Heal.step's own drop path first.
+        if (ep is not None and ep["oc"] == oc[0] and self.heal.epoch(oc[0]) == ep["epoch"]
+                and ep["attempts"] >= REVIVE_ATTEMPTS and how in ("dead", "vacant")):
+            self.heal._drop(f"gave up after {ep['attempts']} attempts")
+            self.done = True
+            return
+        self.heal.step(oc[0], how)
+        if self.heal.ep is None:
+            self.done = how is not None  # an unknown read keeps looking; any other read with no episode means nothing to heal, or healed

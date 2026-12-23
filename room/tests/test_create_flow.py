@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from room import create_flow
+from room import create_copy, create_flow
 from room.create_flow import Step, StepError, done, skipped, waiting
 
 
@@ -219,6 +219,94 @@ class Outcome(Base):
         with self.assertRaises(StepError):
             self.store.load("../../x")
         self.assertIsNone(self.store.load("0" * 32))
+
+
+class Words(Base):
+    """P54-5: a waiting step's `since`, and the plain title, elapsed time and hint the view adds."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = [1000.0]
+        patcher = mock.patch.object(create_flow.time, "time", lambda: self.now[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def waiting_flow(self, name="boot", reason=create_copy.BOOT_NOT_ISSUED):
+        return self.flow(Probe(name, self.calls, verdict=lambda ctx, intent, applied, observed: waiting(reason)))
+
+    def step(self, record, name="boot", now=None):
+        return next(s for s in create_flow.view(record, now)["steps"] if s["step"] == name)
+
+    def test_since_is_set_on_the_first_run_kept_across_re_runs_and_started_over_by_a_resume(self):
+        flow = self.waiting_flow()
+        self.assertEqual(flow.advance()["steps"][0]["since"], 1000.0)
+        self.now[0] = 1100.0
+        self.assertEqual(flow.advance()["steps"][0]["since"], 1000.0)          # the watch re-runs a waiting step: the wait did not start over
+        self.now[0] = 1200.0
+        self.assertEqual(flow.advance(resume=True)["steps"][0]["since"], 1200.0)
+
+    def test_a_step_that_failed_starts_a_new_since_when_a_resume_runs_it_again(self):
+        outcomes = iter([create_flow.failed("no"), waiting("again")])
+        flow = self.flow(Probe("boot", self.calls, verdict=lambda *a: next(outcomes)))
+        self.assertEqual(flow.advance()["steps"][0]["since"], 1000.0)
+        self.now[0] = 1500.0
+        self.assertEqual(flow.advance(resume=True)["steps"][0]["since"], 1500.0)
+
+    def test_the_view_gives_a_waiting_boot_its_title_elapsed_seconds_and_the_usual_line_then_the_late_line_with_the_raw_reason_kept(self):
+        record = self.waiting_flow().advance()
+        young = self.step(record, now=1045.0)
+        self.assertEqual((young["title"], young["elapsed_s"]), ("Waiting for the room to wake up", 45))
+        self.assertEqual(young["hint"], "A new room usually takes several minutes.")
+        self.assertEqual(young["reason"], create_copy.BOOT_NOT_ISSUED)
+        late = self.step(record, now=1000.0 + create_copy.BOOT_LATE_S)
+        self.assertIn("Taking longer than expected", late["hint"])
+        self.assertIn("Resume", late["hint"])
+
+    def test_a_boot_that_could_not_read_or_has_a_pair_that_is_not_valid_gets_no_starting_line(self):
+        for reason in ("the link or credentials could not be read (OSError); the boot watcher is being armed",
+                       "the credential pair is not valid and matching: delivery"):
+            with self.subTest(reason=reason):
+                step = self.step(self.waiting_flow(reason=reason).advance(), now=1010.0)
+                self.assertIsNone(step["hint"])
+                self.assertEqual(step["reason"], reason)
+
+    def test_a_record_with_no_since_shows_no_elapsed_and_still_reads(self):
+        record = self.waiting_flow().advance()
+        del record["steps"][0]["since"]
+        step = self.step(record, now=5000.0)
+        self.assertIsNone(step["elapsed_s"])
+        self.assertEqual(step["hint"], "A new room usually takes several minutes.")
+
+    def test_a_step_that_is_not_waiting_has_words_but_no_elapsed_or_hint(self):
+        record = self.flow(Probe("boot", self.calls)).advance()
+        step = self.step(record, now=1500.0)
+        self.assertEqual((step["state"], step["elapsed_s"], step["hint"]), ("done", None, None))
+        self.assertTrue(step["title"] and step["blurb"])
+
+    def test_seats_card_and_verify_name_what_they_wait_on_keep_the_reason_and_call_the_30_minutes_a_window_per_watch_with_no_time_left_promised(self):
+        for name, subject in (("seats", "seats to finish booting"), ("card", "starter card"), ("verify", "final check")):
+            with self.subTest(name=name):
+                record = self.waiting_flow(name, "oc7 not booted").advance()
+                hint = self.step(record, name, 1100.0)["hint"]
+                self.assertIn(subject, hint)
+                self.assertIn("oc7 not booted", hint)                  # the step's specific reason is in the line the banner prints
+                self.assertIn("checks for up to 30 minutes at a time, and pauses sooner when it needs you", hint)
+                self.assertIn("Resume continues it", hint)
+                self.assertNotRegex(hint, r"remain|left|more minutes")
+                self.assertEqual(hint, self.step(record, name, 1000.0 + 1790)["hint"])      # reached near the end of the window: the same words, no countdown
+                record["watch"] = {"state": "ended"}
+                paused = self.step(record, name, 1100.0)["hint"]            # an early end (a step that needs a person) reads true too: no elapsed time is claimed
+                self.assertIn("watch on the whole setup has ended", paused)
+                self.assertNotIn("30", paused)
+
+    def test_guest_and_push_say_they_wait_for_the_person_only_on_a_person_wait_and_keep_the_reason(self):
+        for name, reason in (("guest", "waiting for guest g1 to join: give it the join prompt"), ("push", "approval pending: tap, then Resume")):
+            with self.subTest(name=name):
+                step = self.step(self.waiting_flow(name, reason).advance(), name, 1100.0)
+                self.assertEqual(step["hint"], f"Waiting for you: {reason}")
+        broker = "the push is submitted and the broker has not finished it; it is not resubmitted"
+        step = self.step(self.waiting_flow("push", broker).advance(), "push", 1100.0)
+        self.assertEqual((step["hint"], step["reason"]), (None, broker))      # not on the person: the raw reason stands alone
 
 
 class Watch(Base):

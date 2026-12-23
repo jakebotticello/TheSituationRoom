@@ -1,12 +1,15 @@
 // panels/roster.js — §5.7 THE ROSTER. Relay seats are display only. A ROOM chair (origin "room") also gets the controls
 // the room offers it: spawn, resume, start fresh, remove, and on an OC row Switch, Replace, hand-off, Stop and the pick.
-// One row per chair: label, seat, vendor, session id short, state, last event age, unread.
+// P53-7: each chair is one card (its own tbody) of facts with its start verb and Details, and the cards fill the pane in
+// columns. A row closed until asked holds identity, the other seat controls and permissions. Every write's result sits in
+// its own card.
 import {room, api, esc, shortId, ageLabel, fmtDateTime, chairColor, showError, errorLabel, clearError, store, FIX_Q} from "/web/room.js";
 import {rowKey} from "/web/panel.js";
 import {contextView, meterHtml} from "/web/panels/context-view.mjs";
-import {teamChip} from "/web/panels/team-chip.mjs";
+import {teamChip, teamChipText} from "/web/panels/team-chip.mjs";
 import * as guestList from "/web/panels/guests.js";
 import * as spawnWait from "/web/panels/spawnwait.js";
+import {label as roleLabel} from "/web/panels/roles.js";
 
 const MODEL_LABELS = {
   codex: {"gpt-5.6-sol": "Sol 5.6", "gpt-6-sol": "Sol 6", "gpt-6.1-sol": "Sol 6.1"},
@@ -109,29 +112,41 @@ function headroom(r) {
 }
 
 export function mount(body) {
-  // Status is the column the owner reads from across the room, so it comes early and the table never
-  // scrolls sideways to reach it. arc and cwd ride in the row's tooltip instead of a column.
   // Add a seat from the room's role and model catalog. The server assigns its identity.
-  body.innerHTML = `<div class="toolbar"><label><input type="checkbox" data-declared> declared chairs only</label><span style="flex:1"></span><span class="note"></span></div>
-    <div class="toolbar" data-seatadd><b>Add seat</b>
-      <select data-seat-role aria-label="Role"></select> <span class="quiet">Another role? Ask OC (seat roles op).</span>
-      <select data-seat-vendor aria-label="Vendor"></select>
-      <select data-seat-model aria-label="Model"></select>
-      <select data-seat-tree aria-label="Where the seat works"><option value="own">works in its own folder</option><option value="project">works in the project repo</option></select>
-      <button data-seat-add>Add</button></div>
-    <div class="note result" data-seatres hidden></div>
-    <div class="note result" data-spawnres hidden></div>
-    <div class="note result" data-renameres hidden></div>
-    <div class="scroll"><table><thead><tr>
-      <th>name</th><th>status</th><th>headroom</th><th>last</th><th>unread</th><th>seat</th><th>vendor</th><th>session</th>
-    </tr></thead><tbody></tbody></table></div>`;
-  const tbody = body.querySelector("tbody"), note = body.querySelector(".note"), onlyDeclared = body.querySelector("[data-declared]");
-  const spawnRes = body.querySelector("[data-spawnres]"), renameRes = body.querySelector("[data-renameres]");
-  const seatRes = body.querySelector("[data-seatres]"), seatAdd = body.querySelector("[data-seatadd]");
+  body.classList.add("roster-panel");
+  body.innerHTML = `<div class="scroll"><div class="toolbar roster-bar"><strong data-scope></strong><span class="note" data-count></span>
+      <label><input type="checkbox" data-declared> declared chairs only</label>
+      <button class="quiet" data-add-toggle aria-expanded="false" aria-controls="roster-add">Add seat</button></div>
+    <div class="toolbar" id="roster-add" data-seatadd hidden>
+      <label>Role <select data-seat-role></select></label>
+      <label>Vendor <select data-seat-vendor></select></label>
+      <label>Model <select data-seat-model></select></label>
+      <label>Workspace <select data-seat-tree><option value="own">works in its own folder</option><option value="project">works in the project repo</option></select></label>
+      <button data-seat-add>Add</button> <span class="quiet">Another role? Ask OC (seat roles op).</span></div>
+    <div data-add-note></div><div data-orphans></div>
+    <h3 data-chairs tabindex="-1">Chairs</h3>
+    <table class="roster-chairs"></table>
+    <h3>Guests</h3><div class="note" data-guest-note></div><table class="roster-guests"><tbody></tbody></table></div>`;
+  const $ = (sel) => body.querySelector(sel);
+  const chairs = $(".roster-chairs"), onlyDeclared = $("[data-declared]"), seatAdd = $("[data-seatadd]"), heading = $("[data-chairs]");
   let rows = [], stamped = Date.now();
   let renaming = null;
   let holdEdit = null;
   const inflight = new Set();   // chairs with a spawn POST out; survives every repaint
+  const acting = new Set();     // chairs with another write out: one at a time per seat
+  const open = new Set();       // row keys whose details are open
+  const notes = new Map();      // one result per chair name ("sid:" + session for a rename, "+add" for the form)
+  let byKey = new Map(), wantFocus = null;
+  const keyOf = (r) => `${r.arc || ""}|${r.instance || r.session_id || r.chair}`;
+  const genKeyOf = (r) => `${keyOf(r)}|${r.generation ?? ""}`;      // a hold or a Stop confirm never carries to a successor
+  // Room chair names are unique in a room, so a name's result shows on that room row alone; a relay row never inherits it.
+  function say(key, kind, cls, text) { notes.set(key, {kind, cls, text, arc: room.arc}); paint(); }
+  const noteHtml = (n, kind = n.kind) => `<div class="note result ${n.cls}" data-${kind}res role="status">${esc(n.text)}</div>`;
+  async function once(chair, fn) {
+    if (acting.has(chair)) { paint(); return; }      // the repaint puts a ticked box back
+    acting.add(chair);
+    try { await fn(); } finally { acting.delete(chair); paint(); }
+  }
   onlyDeclared.checked = store.get("roster.declaredOnly", true);
   onlyDeclared.addEventListener("change", () => {
     store.set("roster.declaredOnly", onlyDeclared.checked); paint(); room.emit("rosterFilter", onlyDeclared.checked);
@@ -145,12 +160,13 @@ export function mount(body) {
                               "starting", "resuming", "stopping"].includes(s) ? s : "unknown";
   // oc#218: a detached seat offers what the room proved it may do (r.recover, from Occupancy.recovery), never what its state
   // alone suggests. Each button sends the generation this row showed, so a click can't land on a successor.
-  function recoverButtons(r) {
+  // The row keeps one start verb; a recover offering both puts Start fresh (`more`) with the seat's details.
+  function recoverButtons(r, more = false) {
     const rec = r.recover, busy = inflight.has(r.instance);
-    if (rec.blocked) return ` <span class="note" data-recover-blocked title="the room will not release this seat">${esc(rec.blocked)}</span>`;
-    const btn = (verb, label, tip) => ` <button class="spawn" data-spawn="${esc(r.instance)}" data-verb="${verb}" data-generation="${esc(rec.generation)}" ${busy ? "disabled" : ""} title="${tip}">${busy ? label + "…" : label}</button>`;
-    return (rec.resume ? btn("resume", "Resume", "resume this seat's last session in a new pane") : "")
-      + (rec.fresh ? btn("fresh", "Start fresh", "start a new session in this seat") : "");
+    if (rec.blocked) return "";      // the status cell says why
+    const verbs = [rec.resume && ["resume", "Resume", "resume this seat's last session in a new pane"],
+                   rec.fresh && ["fresh", "Start fresh", "start a new session in this seat"]].filter(Boolean);
+    return verbs.slice(more ? 1 : 0, more ? 2 : 1).map(([verb, label, tip]) => ` <button class="spawn" data-spawn="${esc(r.instance)}" data-verb="${verb}" data-generation="${esc(rec.generation)}" ${busy ? "disabled" : ""} title="${tip}">${busy ? label + "…" : label}</button>`).join("");
   }
   // oc#246: a dead or vacant OC can change vendor in place. The click releases the dead occupant at the generation this row
   // showed (the room refuses a live one), swaps the seat, then starts it fresh: a resume never crosses vendors.
@@ -161,8 +177,12 @@ export function mount(body) {
     const label = t ? `Switch to ${other} ${t.models?.[other] || ""}`.trim() : `Switch to ${other}`;
     return ` <button class="quiet" data-oc-switch="${other}" data-oc-chair="${esc(r.chair)}" data-oc-models="${esc(JSON.stringify(t?.models || {}))}" data-generation="${esc(rec ? rec.generation : "")}" ${inflight.has(r.chair) ? "disabled" : ""} title="release this OC if it is dead, switch it to ${other}, and start it fresh (its old session stays history)">${esc(label)}</button>`;
   }
-  function spawnButton(r) {
-    return spawnVerbs(r) + ocSwitchButton(r);
+  // The start verbs the row does not carry: Start fresh beside a Resume, and remove on a vacant seat.
+  function seatExtras(r) {
+    if (r.origin !== "room") return "";
+    if (r.recover) return recoverButtons(r, true);
+    const startable = (r.can || []).includes("resume") || (r.can || []).includes("spawn");
+    return startable && stateOf(r) === "vacant" ? ` <button class="quiet" data-seat-remove="${esc(r.instance)}" title="remove this vacant seat from the room (live, no restart)">remove</button>` : "";
   }
   function spawnVerbs(r) {
     if (r.origin !== "room") return "";
@@ -171,8 +191,7 @@ export function mount(body) {
     if (!verb) return "";
     const busy = inflight.has(r.instance);
     return ` <button class="spawn" data-spawn="${esc(r.instance)}" data-verb="${verb}" ${busy ? "disabled" : ""}
-      title="${verb === "spawn" ? "start this chair in a Windows Terminal pane" : "resume this chair's last session in a new pane"}">${busy ? verb + "ing…" : verb}</button>`
-      + (stateOf(r) === "vacant" ? ` <button class="quiet" data-seat-remove="${esc(r.instance)}" title="remove this vacant seat from the room (live, no restart)">remove</button>` : "");
+      title="${verb === "spawn" ? "start this chair in a Windows Terminal pane" : "resume this chair's last session in a new pane"}">${busy ? verb.replace(/e$/, "") + "ing…" : verb}</button>`;
   }
   // oc#59: the owner's Remote Control switch for a Claude room seat. It shows the CONFIGURED value, which the seat reads at its
   // next spawn, resume or handoff; ticking it never restarts the chair, and the result line says so (cxc2 room:36470).
@@ -190,18 +209,18 @@ export function mount(body) {
       const target = h.until_turn != null ? `turn ${h.until_turn}` : `${h.until_pct}% context`;
       return ` <span class="chip" title="Expires ${esc(fmtDateTime(h.expires_at * 1000))}">Handoff held until ${esc(target)} · expires ${esc(fmtDateTime(h.expires_at * 1000))}</span> <button class="quiet" data-hold-clear="${esc(r.chair)}">Clear hold</button>`;
     }
-    if (holdEdit?.chair !== r.chair) return ` <button class="quiet" data-hold-open="${esc(r.chair)}">Hold handoff</button>`;
+    if (holdEdit?.key !== genKeyOf(r)) return ` <button class="quiet" data-hold-open="${esc(r.chair)}">Hold handoff</button>`;
     return ` <span class="hold-editor">Hold until <select data-hold-mode="${esc(r.chair)}"><option value="turn" ${holdEdit.mode === "turn" ? "selected" : ""}>turn</option><option value="pct" ${holdEdit.mode === "pct" ? "selected" : ""}>context %</option></select> <input type="number" data-hold-value="${esc(r.chair)}" min="1" max="${holdEdit.mode === "pct" ? (r.vendor === "codex" ? "84" : "89") : "999"}" value="${esc(holdEdit.value)}" aria-label="Handoff hold target"> <button data-hold-set="${esc(r.chair)}">Set (expires in 24h)</button> <button class="quiet" data-hold-dismiss="${esc(r.chair)}">×</button></span>`;
   }
   // oc#264: the owner replaces or re-models a LIVE OC. The pick is PENDING (the live OC keeps ruling) until a handoff promotes it
   // and a failed boot keeps the old OC. Stop is the fallback for a hung OC and leaves no OC until the fresh one boots.
-  let replaceEdit = null, stopAsk = null;      // each names the OC chair it belongs to, so one row's edit never shows on another
+  let replaceEdit = null, stopAsk = null;      // each is keyed to the OC row and generation it was opened on
   const LIVE_OC = ["idle", "busy", "waiting-approval", "starting", "handing-off"];
   function ocReplace(r) {
     if (r.origin !== "room" || r.role !== "OC" || !r.chair || !LIVE_OC.includes(stateOf(r))) return "";
     const t = r.oc_target, cat = room.state?.config?.catalog || {};
     if (t) return ` <span class="chip" data-oc-pending title="the live OC rules until a handoff promotes this">Next OC: ${esc(t.vendor)} ${esc(t.models?.[t.vendor] || "role default")} · pending</span> <button class="quiet" data-oc-retry data-oc-chair="${esc(r.chair)}">Ask OC to hand off</button> <button class="quiet" data-oc-clear data-oc-chair="${esc(r.chair)}">Cancel pick</button>` + stopControl(r);
-    if (replaceEdit?.chair !== r.chair) return ` <button class="quiet" data-oc-repl-open data-oc-chair="${esc(r.chair)}" title="pick the vendor and model of the next OC">Replace OC…</button>` + stopControl(r);
+    if (replaceEdit?.key !== genKeyOf(r)) return ` <button class="quiet" data-oc-repl-open data-oc-chair="${esc(r.chair)}" title="pick the vendor and model of the next OC">Replace OC…</button>` + stopControl(r);
     const ids = cat[replaceEdit.vendor]?.ids || [], opt = (v, cur) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(v)}</option>`;
     return ` <span class="hold-editor"><select data-oc-repl-vendor aria-label="Next OC vendor">${Object.keys(cat).map((v) => opt(v, replaceEdit.vendor)).join("")}</select> <select data-oc-repl-model aria-label="Next OC model"><option value="">role default</option>${ids.map((id) => opt(id, replaceEdit.model)).join("")}</select> <button data-oc-repl-set data-oc-chair="${esc(r.chair)}">Set pick</button> <button class="quiet" data-oc-repl-dismiss>×</button></span>`;
   }
@@ -214,7 +233,7 @@ export function mount(body) {
     // The stored pick against the running row: a role-default model cannot be compared, so only an explicit one or a vendor differs.
     const want = conf.models?.[conf.vendor] || "", differs = conf.vendor !== r.vendor || (want && r.model && want !== r.model);
     const chip = differs ? ` <span class="chip" data-pick-pending title="stored for this seat; the running process keeps what it launched with">next spawn: ${esc(conf.vendor)} ${esc(want || "role default")}</span>` : "";
-    if (pickEdit?.chair !== r.chair) return chip + ` <button class="quiet" data-pick-open="${esc(r.chair)}" title="pick the vendor and model this seat runs at its next spawn">Vendor/model…</button>`;
+    if (pickEdit?.key !== keyOf(r)) return chip + ` <button class="quiet" data-pick-open="${esc(r.chair)}" title="pick the vendor and model this seat runs at its next spawn">Vendor/model…</button>`;
     const rec = r.recover, vacant = rec ? !rec.blocked && rec.fresh : stateOf(r) === "vacant";
     const opt = (v, cur) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(v)}</option>`;
     const ids = cat[pickEdit.vendor]?.ids || [];
@@ -224,7 +243,7 @@ export function mount(body) {
   async function pickSeatSet() {
     const {chair, vendor, model} = pickEdit, conf = room.state?.config?.chairs?.[chair];
     const rec = rows.find((r) => r.chair === chair)?.recover, models = model ? {[vendor]: model} : {};
-    seatRes.hidden = false; seatRes.className = "note result"; seatRes.textContent = `${chair} next spawn: asking the room…`;
+    say(chair, "seat", "", `${chair} next spawn: asking the room…`);
     try {
       const change = conf?.vendor !== vendor;
       const r = await api.post("/api/seat", change ? {op: "vendor", name: chair, vendor, models, ...(rec ? {generation: Number(rec.generation)} : {})}
@@ -232,17 +251,16 @@ export function mount(body) {
       await room.refetchState();
       const now = room.state?.config?.chairs?.[chair];
       if (r?.seat !== chair || now?.vendor !== vendor || (now?.models?.[vendor] || "") !== model) {
-        seatRes.className = "note result bad";
-        seatRes.textContent = `${chair} next spawn: the room said OK, but its state reads ${now?.vendor} ${now?.models?.[now?.vendor] || "role default"}. Do not assume it changed.`;
+        say(chair, "seat", "bad", `${chair} next spawn: the room said OK, but its state reads ${now?.vendor} ${now?.models?.[now?.vendor] || "role default"}. Do not assume it changed.`);
       } else {
-        seatRes.className = `note result ${r.audit_error ? "warn" : "ok"}`;
-        seatRes.textContent = `${chair} will run ${vendor} ${model || "role default"} at its next spawn${change ? "; its old session stays history and it starts fresh" : "; the running process is unchanged"}.${r.audit_error ? " " + r.audit_error : ""}`;
+        say(chair, "seat", r.audit_error ? "warn" : "ok", `${chair} will run ${vendor} ${model || "role default"} at its next spawn${change ? "; its old session stays history and it starts fresh" : "; the running process is unchanged"}.${r.audit_error ? " " + r.audit_error : ""}`);
       }
-    } catch (e) { seatRes.className = "note result warn"; seatRes.textContent = `${chair} next spawn REFUSED: ${e.message}`; }
-    pickEdit = null; paint();
+    } catch (e) { say(chair, "seat", "warn", `${chair} next spawn REFUSED: ${e.message}`); }
+    if (pickEdit?.chair === chair) pickEdit = null;      // another seat's editor, opened meanwhile, stays open
+    paint();
   }
   function stopControl(r) {
-    if (stopAsk !== r.chair) return ` <button class="quiet" data-oc-stop data-oc-chair="${esc(r.chair)}" title="only for an OC that will not hand off">Stop OC…</button>`;
+    if (stopAsk !== genKeyOf(r)) return ` <button class="quiet" data-oc-stop data-oc-chair="${esc(r.chair)}" title="only for an OC that will not hand off">Stop OC…</button>`;
     return ` <span class="hold-editor">Stop leaves NO OC until a fresh one boots. <button data-oc-stop-go="${esc(r.generation)}" data-oc-chair="${esc(r.chair)}">Stop OC</button> <button class="quiet" data-oc-stop-no>×</button></span>`;
   }
   // oc#223: outside-app guests (GET /api/guests, not the roster state) after the chairs: a guest chip, unread and last seen,
@@ -250,59 +268,90 @@ export function mount(body) {
   let guests = [], guestsErr = null;
   function guestTrs() {
     return guestList.live(guests).map((g) => `<tr class="guest" title="${esc(guestList.line(g))}">
-        <td><span class="roster-name">${esc(g.name)}</span></td>
-        <td><span class="chip plain">guest</span></td><td></td>
-        <td class="num">${g.last_seen == null ? "—" : ageLabel(Date.now() / 1000 - g.last_seen)}</td>
-        <td class="num">${g.unread ? `<span class="unread-n">${g.unread}</span>` : "0"}</td>
-        <td colspan="3">${esc(guestList.wakeWord(g))} · ${esc(guestList.seen(g))} ${guestList.joinControl(g.name, esc)}</td></tr>`).join("");
+        <th scope="row"><span class="roster-name">${esc(g.name)}</span> <span class="chip plain">guest</span></th>
+        <td class="num" data-label="Last seen">${g.last_seen == null ? "—" : ageLabel(Date.now() / 1000 - g.last_seen)}</td>
+        <td class="num" data-label="Unread">${g.unread ? `<span class="unread-n">${g.unread}</span>` : "0"}</td>
+        <td>${esc(guestList.wakeWord(g))} · ${esc(guestList.seen(g))} ${guestList.joinControl(g.name, esc)}</td></tr>`).join("");
   }
   async function loadGuests() {
     try { guests = (await api.get("/api/guests")).guests || []; guestsErr = null; }
     catch (e) { guestsErr = e.message; }      // a daemon without guests answers 503: said in the note, not an empty list
     paint();
   }
+  const rowNotes = (r) => [r.origin === "room" && notes.get(r.chair), r.session_id && notes.get("sid:" + r.session_id)].filter(Boolean);
+  function detailHtml(r) {
+    const facts = [["Seat", r.chair || r.instance], ["Roles", (r.seat_roles?.length ? r.seat_roles : [r.role || ""]).map((k) => roleLabel(room.state?.config, k)).join(", ")], ...(r.team ? [["Team", teamChipText(r)]] : []), ["Session", r.session_id],
+                   ["Source", r.origin === "room" ? "Room chair" : "Relay"], ["Name", r.name], ["Folder", r.cwd], ["Process", r.pid],
+                   ...(r.witnesses || []).map((w) => ["Also Seen", `${w.origin} says ${w.state || "?"}${w.session_id ? " (" + shortId(w.session_id) + ")" : ""}`])];
+    const rename = !r.session_id ? "" : renaming?.sessionId === r.session_id
+      ? `<span class="inline-rename roster-rename"><input data-roster-name maxlength="40" value="${esc(renaming.value)}" aria-label="Agent display name"><button data-roster-name-save ${renaming.saving ? "disabled" : ""}>Save</button><button class="quiet" data-roster-name-cancel title="Cancel rename">×</button></span>`
+      : `<button class="quiet" data-roster-name-edit="${esc(r.session_id)}" title="Rename ${esc(r.instance)}">Rename</button>`;
+    const controls = seatExtras(r) + ocSwitchButton(r) + holdControl(r) + ocReplace(r) + seatPick(r);
+    const access = permBoxes(r) + rcBox(r);
+    return `<div class="roster-detail"><section><h4>Identity</h4><dl>${facts.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v || "—")}</dd>`).join("")}</dl>${rename}</section>`
+      + (controls ? `<section><h4>Seat Controls</h4><div class="seat-actions">${controls}</div></section>` : "")
+      + (access ? `<section><h4>Permissions</h4><div class="seat-actions">${access}</div></section>` : "") + `</div>`;
+  }
+  function chairTrs(r, drift) {
+    const key = keyOf(r), isOpen = open.has(key), id = `roster-detail-${encodeURIComponent(key)}`;
+    const age = r.last_event_age_s == null ? "no event" : `${ageLabel(r.last_event_age_s + drift)} ago`;
+    // 🔴 Key the link on session_id, not instance: three live sessions can be named `oc`, and the
+    // daemon correctly answers 409 rather than guessing which one the owner meant.
+    const href = `/web/chair.html?chair=${encodeURIComponent(rowKey(r))}&label=${encodeURIComponent(r.chair || r.instance)}${FIX_Q ? "&fixtures=1" : ""}`;
+    const label = r.display_name || r.seat_label || r.chair || r.instance;
+    const attr = `data-key="${esc(key)}"`;
+    return `<tbody><tr class="chair-row${r.declared ? "" : " undeclared"}" ${attr}>
+      <th scope="row"><a class="roster-name" data-transcript href="${href}" target="_blank" style="color:${chairColor(r.instance)}" title="${esc(label)} · look over ${esc(r.instance)}'s shoulder">${esc(label)}</a>
+        <span class="row-meta"><span class="note">${esc(roleLabel(room.state?.config, r.role || ""))}</span>${r.declared ? "" : " <span class='chip plain'>undecl</span>"}${teamChip(r)}</span></th>
+      <td data-label="Status"><span class="st ${statusClass(stateOf(r))}">${esc(stateOf(r) || "?")}</span>${r.idle_suspended ? ' <small class="note">Idle suspension · resumes on mail</small>' : ""}${handoffLabel(r) ? ` <small class="note" data-handoff="${esc(r.handoff.phase)}">${esc(handoffLabel(r))}</small>` : ""}${r.recover?.blocked ? ` <small class="note" data-recover-blocked title="the room will not release this seat: ${esc(r.recover.blocked)}">${esc(r.recover.blocked)}</small>` : ""}${r.oc_target ? ' <small class="note">Next OC pick pending</small>' : ""}</td>
+      <td data-label="Headroom">${headroom(r)}</td>
+      <td class="num" data-label="Last event">${age}</td>
+      <td class="num" data-label="Unread">${r.unread ? `<span class="unread-n">${r.unread} unread</span>` : ""}</td>
+      <td data-label="Seat and model">${modelPills(r)}<span class="note">${esc(r.seat || "")}</span></td>
+      <td class="row-actions">${spawnVerbs(r)} <button class="quiet" data-details aria-expanded="${isOpen}" aria-controls="${esc(id)}" aria-label="Details for ${esc(label)}">Details</button></td></tr>`
+      + rowNotes(r).map((n) => `<tr class="result-row" ${attr}><td colspan="7">${noteHtml(n)}</td></tr>`).join("")
+      + `<tr class="detail-row" ${attr} ${isOpen ? "" : "hidden"}><td colspan="7" id="${esc(id)}" aria-label="Details for ${esc(label)}">${detailHtml(r)}</td></tr></tbody>`;
+  }
+  const selectorOf = (el) => el.tagName.toLowerCase() + [...el.attributes].filter((a) => a.name.startsWith("data-")).map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+  // A repaint keeps focus on the same control, else that seat's Details, else the Chairs heading; never from elsewhere on the page.
+  function keepFocus(before) {
+    const [key, selector, at] = wantFocus || before || [];
+    wantFocus = null;
+    if (!key) return;
+    const trs = [...chairs.querySelectorAll("tr[data-key]")].filter((tr) => tr.dataset.key === key);
+    const find = (sel) => trs.map((tr) => tr.querySelector(sel)).find((el) => el && !el.disabled && !el.closest("[hidden]"));
+    const el = find(selector) || find("[data-details]") || heading;
+    el.focus({preventScroll: true});
+    if (at != null && el.selectionStart != null) el.setSelectionRange(at, at);
+  }
   function paint() {
+    const active = document.activeElement, held = chairs.contains(active) ? active.closest("tr[data-key]") : null;
+    const before = held ? [held.dataset.key, selectorOf(active), active.selectionStart] : null;
     const arcRows = rows.filter((r) => r.arc === room.arc && !r.removed);      // oc#222: a removed relay participant is not listed
     const shown = onlyDeclared.checked ? arcRows.filter((r) => r.declared) : arcRows;
-    const nGuests = guestList.live(guests).length;
-    const guestNote = (nGuests ? ` · ${nGuests} guest${nGuests > 1 ? "s" : ""}` : "") + (guestsErr ? ` · guests unreadable: ${guestsErr}` : "");
-    if (!shown.length) {
-      tbody.innerHTML = (arcRows.length || !nGuests ? `<tr><td colspan="8" class="empty">${arcRows.length ? "no declared chairs — untick the box to see every live session" : "no chairs on this arc"}</td></tr>` : "") + guestTrs();
-      note.textContent = (arcRows.length ? `0 of ${arcRows.length} shown` : "") + guestNote; return;
-    }
     const drift = (Date.now() - stamped) / 1000;   // ages tick locally between roster pushes
     const rank = {busy: 0, "waiting-approval": 0, idle: 1, detached: 2, vacant: 2};
     const sorted = [...shown].sort((a, b) => (rank[stateOf(a)] ?? 3) - (rank[stateOf(b)] ?? 3) || (a.chair || "").localeCompare(b.chair || ""));
-    tbody.innerHTML = sorted.map((r) => {
-      const age = r.last_event_age_s == null ? "—" : ageLabel(r.last_event_age_s + drift);
-      // 🔴 Key the link on session_id, not instance: three live sessions can be named `oc`, and the
-      // daemon correctly answers 409 rather than guessing which one the owner meant.
-      const key = rowKey(r);
-      const href = `/web/chair.html?chair=${encodeURIComponent(key)}&label=${encodeURIComponent(r.chair || r.instance)}${FIX_Q ? "&fixtures=1" : ""}`;
-      const tip = [r.seat_label ? `chair ${r.chair} · roles ${(r.seat_roles || []).join(", ")}` : "", r.arc, r.name, r.pid ? "pid " + r.pid : "", r.cwd,
-                   ...(r.witnesses || []).map((w) => `also seen: ${w.origin} says ${w.state || "?"}${w.session_id ? " (" + shortId(w.session_id) + ")" : ""}`)].filter(Boolean).join(" · ");
-      const label = r.display_name || r.seat_label || r.chair || r.instance;
-      const editing = renaming?.sessionId === r.session_id;
-      const nameCell = editing
-        ? `<span class="inline-rename roster-rename"><input data-roster-name maxlength="40" value="${esc(renaming.value)}" aria-label="Agent display name"><button data-roster-name-save ${renaming.saving ? "disabled" : ""}>Save</button><button class="quiet" data-roster-name-cancel title="Cancel rename">×</button></span>`
-        : `<span class="roster-name"><a href="${href}" target="_blank" style="color:${chairColor(r.instance)};font-weight:700;text-decoration:none" title="look over ${esc(r.instance)}'s shoulder">${esc(label)}</a>${r.session_id ? `<button class="rename-trigger" data-roster-name-edit="${esc(r.session_id)}" title="Rename ${esc(r.instance)}" aria-label="Rename ${esc(r.instance)}">✎</button>` : ""}</span>`;
-      return `<tr class="${r.declared ? "" : "undeclared"}" title="${esc(tip)}">
-        <td>${nameCell}${teamChip(r)}</td>
-        <td><span class="st ${statusClass(stateOf(r))}">${esc(stateOf(r) || "?")}</span>${handoffLabel(r) ? ` <small class="note" data-handoff="${esc(r.handoff.phase)}">${esc(handoffLabel(r))}</small>` : ""}${spawnButton(r)}${holdControl(r)}${ocReplace(r)}</td>
-        <td>${headroom(r)}</td>
-        <td class="num">${age}</td>
-        <td class="num">${r.unread ? `<span class="unread-n">${r.unread}</span>` : "0"}</td>
-        <td>${esc(r.seat || "")}${r.declared ? "" : " <span class='chip plain'>undecl</span>"}</td>
-        <td>${esc(r.vendor)}${seatPick(r)}${rcBox(r)}${permBoxes(r)}</td>
-        <td><code title="${esc(r.session_id || "")}">${esc(shortId(r.session_id)) || "—"}</code></td></tr>`;
-    }).join("") + guestTrs();
+    byKey = new Map(sorted.map((r) => [keyOf(r), r]));
+    chairs.innerHTML = sorted.map((r) => chairTrs(r, drift)).join("")
+      || `<tbody class="none"><tr><td class="empty">${arcRows.length ? "no declared chairs — untick the box to see every live session" : "no chairs on this arc"}</td></tr></tbody>`;
+    for (const cell of chairs.querySelectorAll('.chair-row > :not(.row-actions)')) cell.title = cell.textContent.replace(/\s+/g, " ").trim();
     const counts = stateCounts(shown);
-    note.textContent = `${shown.length} of ${arcRows.length} · ${counts.busy} busy · ${counts.idle} idle · ${counts.other} vacant or unknown${guestNote}`;
+    $("[data-scope]").textContent = (room.state?.arcs || []).find((a) => a.arc === room.arc)?.project_name || room.arc || "";
+    $("[data-count]").textContent = `${shown.length} of ${arcRows.length} chairs shown · ${counts.busy} busy · ${counts.idle} idle · ${counts.other} vacant or unknown`;
+    $("[data-add-note]").innerHTML = notes.has("+add") ? noteHtml(notes.get("+add"), "add") : "";
+    // A result whose seat left the roster (a confirmed remove) stays in sight, on its own project.
+    $("[data-orphans]").innerHTML = [...notes].filter(([k, n]) => k !== "+add" && !k.startsWith("sid:") && n.arc === room.arc
+      && !rows.some((r) => r.origin === "room" && r.chair === k && !r.removed)).map(([, n]) => noteHtml(n)).join("");
+    const guestRows = guestTrs();
+    $("[data-guest-note]").textContent = guestsErr ? `guests unreadable: ${guestsErr}` : guestRows ? "" : "No guests.";
+    $(".roster-guests tbody").innerHTML = guestRows;
+    keepFocus(before);
   }
   function startRename(sessionId) {
     const row = rows.find((r) => r.session_id === sessionId); if (!row) return;
     renaming = {sessionId, value: row.display_name || row.chair || row.instance || "", saving: false}; paint();
-    requestAnimationFrame(() => { const input = tbody.querySelector("[data-roster-name]"); input?.focus(); input?.select(); });
+    requestAnimationFrame(() => { const input = chairs.querySelector("[data-roster-name]"); input?.focus(); input?.select(); });
   }
   async function saveRename() {
     if (!renaming || renaming.saving) return;
@@ -315,15 +364,11 @@ export function mount(body) {
       (room.state?.roster || []).forEach((r) => { if (r.session_id === sessionId) r.display_name = out.display_name; });
       if (renaming === editor) {
         renaming = null;
-        renameRes.hidden = false; renameRes.className = "note result ok";
-        renameRes.textContent = `${oldLabel} is now shown as ${out.display_name || prior?.instance || oldLabel}.`;
+        say("sid:" + sessionId, "rename", "ok", `${oldLabel} is now shown as ${out.display_name || prior?.instance || oldLabel}.`);
       }
       room.emit("roster", room.state?.roster || rows);
     } catch (e) {
-      if (renaming === editor) {
-        renameRes.hidden = false; renameRes.className = "note result bad";
-        renameRes.textContent = `Rename ${oldLabel} REFUSED: ${e.message}`;
-      }
+      if (renaming === editor) say("sid:" + sessionId, "rename", "bad", `Rename ${oldLabel} REFUSED: ${e.message}`);
     } finally {
       if (renaming === editor) editor.saving = false;
       paint();
@@ -331,24 +376,23 @@ export function mount(body) {
   }
   // 🔴 ONE CLICK, ONE POST, AND THE RESULT EVENT IS THE ANSWER (oc#242). The POST admits the start and answers at once;
   // the outcome is one spawn_result event, read by id and again after a reload. No retry: a second spawn is a second pane.
-  function show(row) { const out = spawnWait.render(row); spawnRes.hidden = false; spawnRes.className = `note result ${out.cls}`; spawnRes.textContent = out.text; }
+  function show(row) { const out = spawnWait.render(row); say(row.chair, "spawn", out.cls, out.text); }
   async function spawn(chair, verb, generation) {
     if (inflight.has(chair)) return;
-    inflight.add(chair); paint();
-    spawnRes.hidden = false; spawnRes.className = "note result"; spawnRes.textContent = spawnWait.startingText(verb, chair);
+    inflight.add(chair);
+    say(chair, "spawn", "", spawnWait.startingText(verb, chair));
     const recovering = generation !== undefined;     // oc#218: the observed generation rides, and a failed start never falls back to the other verb
     const payload = recovering ? {chair, generation: Number(generation), action: verb} : verb === "resume" ? {chair, resume: true} : {chair};
     try {
       show(await spawnWait.startSpawn(recovering ? "/api/chair/recover" : "/api/chair/spawn", payload));
     } catch (e) {
       // A named refusal is an answer, not a crash: amber, in the daemon's own words.
-      spawnRes.className = "note result warn";
-      spawnRes.textContent = `${verb} ${chair} REFUSED: ${e.message}`;
+      say(chair, "spawn", "warn", `${verb} ${chair} REFUSED: ${e.message}`);
     } finally { inflight.delete(chair); paint(); }
   }
   async function switchOcVendor(chair, vendor, generation, models = {}) {
     if (!chair || inflight.has(chair)) return;
-    seatRes.hidden = false; seatRes.className = "note result"; seatRes.textContent = `${chair} to ${vendor}: asking the room…`;
+    say(chair, "seat", "", `${chair} to ${vendor}: asking the room…`);
     try {
       const same = room.state?.config?.chairs?.[chair]?.vendor === vendor;      // oc#264: a pending model-only pick keeps the vendor
       const r = await api.post("/api/seat", same ? {op: "models", name: chair, models}
@@ -356,10 +400,10 @@ export function mount(body) {
       await room.refetchState();
       if (r?.seat !== chair || room.state?.config?.chairs?.[chair]?.vendor !== vendor) throw new Error("the room's state does not confirm the vendor change");
     } catch (e) {
-      seatRes.className = "note result warn"; seatRes.textContent = `${chair} to ${vendor} REFUSED: ${e.message}. The seat is unchanged or vacant on its old vendor; retry.`;
+      say(chair, "seat", "warn", `${chair} to ${vendor} REFUSED: ${e.message}. The seat is unchanged or vacant on its old vendor; retry.`);
       return;
     }
-    seatRes.className = "note result ok"; seatRes.textContent = `${chair} is now ${vendor}, vacant. Starting it fresh…`;
+    say(chair, "seat", "ok", `${chair} is now ${vendor}, vacant. Starting it fresh…`);
     await ocTarget(chair, {clear: true});      // the pick is applied: its chip must not linger (a clear with none pending answers 200, cleared false)
     await spawn(chair, "spawn");
   }
@@ -371,8 +415,8 @@ export function mount(body) {
     const rowsNow = Object.values(latest);
     for (const row of rowsNow.filter((r) => r.state === "running")) {
       if (inflight.has(row.chair)) continue;
-      inflight.add(row.chair); paint();
-      spawnRes.hidden = false; spawnRes.className = "note result"; spawnRes.textContent = spawnWait.startingText(row.verb, row.chair);
+      inflight.add(row.chair);
+      say(row.chair, "spawn", "", spawnWait.startingText(row.verb, row.chair));
       spawnWait.awaitSpawn(row.chair, row.id).then(show).finally(() => { inflight.delete(row.chair); paint(); });
     }
     if (rowsNow.some((r) => r.state === "running")) return;
@@ -383,80 +427,76 @@ export function mount(body) {
   // oc#50: ONE POST, then the room's own state is re-read. The proof is that state listing the seat (or no longer
   // listing it), not the 200 alone (tsar_Project_Canon §0.4). The roster row follows on the next roster pass.
   async function seat(op, req) {
-    seatRes.hidden = false; seatRes.className = "note result"; seatRes.textContent = `${op} seat ${req.name || "(new)"}: asking the room…`;
+    const at = op === "add" ? "+add" : req.name;
+    say(at, "seat", "", `${op} seat ${req.name || "(new)"}: asking the room…`);
     try {
       const r = await api.post("/api/seat", {op, ...req});
       await room.refetchState();
       const name = op === "add" ? r?.seat : req.name;
       const stored = room.state?.config?.chairs?.[name];
       const listed = !!stored;
+      // P53-7 (REV 1632055): the stored workspace agrees with the choice (seatreg: a path for "project", null for "own"), else unconfirmed.
+      const placed = op !== "add" || (req.tree === "project" ? !!stored?.workspace : stored?.workspace === null);
       const ok = !!name && (op === "add" || r?.seat === name) && (op !== "add" || (stored?.vendor === req.vendor && stored?.roles?.[0] === req.roles?.[0]
-        && stored?.models?.[req.vendor] === req.models?.[req.vendor])) && listed === (op === "add");
-      seatRes.className = `note result ${!ok ? "bad" : r.audit_error ? "warn" : "ok"}`;
-      seatRes.textContent = !ok
+        && (!req.models || stored?.models?.[req.vendor] === req.models[req.vendor]))) && placed && listed === (op === "add");      // unsent: the room fills the role default
+      say(at, "seat", !ok ? "bad" : r.audit_error ? "warn" : "ok", !ok
         ? `${op} seat ${name || "(unnamed)"}: the room said OK, but its state does not confirm the change. Do not assume it happened.`
-        : `${op === "add" ? "Added" : "Removed"} seat ${name}${r.event ? ` (${r.event})` : ""}: the room's state ${listed ? "lists it" : "no longer lists it"}, no restart.${r.audit_error ? " " + r.audit_error : ""}`;
+        : `${op === "add" ? "Added" : "Removed"} seat ${name}${r.event ? ` (${r.event})` : ""}: the room's state ${listed ? "lists it" : "no longer lists it"}, no restart.${op === "add" && stored.workspace ? ` It works in ${stored.workspace}.` : ""}${r.audit_error ? " " + r.audit_error : ""}`);
     } catch (e) {
-      seatRes.className = "note result warn"; seatRes.textContent = `${op} seat ${req.name || "(new)"} REFUSED: ${e.message}`;
+      say(at, "seat", "warn", `${op} seat ${req.name || "(new)"} REFUSED: ${e.message}`);
     }
   }
   // oc#59: ONE POST, then the room's state is re-read, and the proof is the configured value there, not the 200.
   async function remoteControl(name, on) {
-    seatRes.hidden = false; seatRes.className = "note result"; seatRes.textContent = `Remote Control for ${name}: asking the room…`;
+    say(name, "seat", "", `Remote Control for ${name}: asking the room…`);
     try {
       const r = await api.post("/api/seat", {op: "remote_control", name, remote_control: on});
       await room.refetchState();
       const now = room.state?.config?.chairs?.[name]?.remote_control;
       const ok = r?.seat === name && now === on;
-      seatRes.className = `note result ${!ok ? "bad" : r.audit_error ? "warn" : "ok"}`;
-      seatRes.textContent = !ok
+      say(name, "seat", !ok ? "bad" : r.audit_error ? "warn" : "ok", !ok
         ? `Remote Control for ${name}: the room said OK, but its state reads ${now}. Do not assume it changed.`
-        : `Remote Control on next launch for ${name}: ${on ? "on" : "off"}${r.event ? ` (${r.event})` : ""}. It takes effect at the chair's next spawn, resume or handoff; the running process is unchanged.${r.audit_error ? " " + r.audit_error : ""}`;
+        : `Remote Control on next launch for ${name}: ${on ? "on" : "off"}${r.event ? ` (${r.event})` : ""}. It takes effect at the chair's next spawn, resume or handoff; the running process is unchanged.${r.audit_error ? " " + r.audit_error : ""}`);
     } catch (e) {
-      seatRes.className = "note result warn"; seatRes.textContent = `Remote Control for ${name} REFUSED: ${e.message}`;
+      say(name, "seat", "warn", `Remote Control for ${name} REFUSED: ${e.message}`);
     }
-    paint();
   }
   async function permission(name, perm, on) {
-    seatRes.hidden = false; seatRes.className = "note result"; seatRes.textContent = `Permission ${perm} for ${name}: asking the room…`;
+    say(name, "seat", "", `Permission ${perm} for ${name}: asking the room…`);
     const out = await grantPermission(name, perm, on);
-    seatRes.className = `note result ${out.tone}`; seatRes.textContent = out.text;
-    seatRes.hidden = out.tone === "ok";        // owner room:78632: a recorded tick needs no line; warn and bad still show
-    paint();
+    if (out.tone === "ok") notes.delete(name);      // owner room:78632: a recorded tick needs no line; warn and bad still show
+    else say(name, "seat", out.tone, out.text);
   }
   // oc#264: each POST's echo is checked, never its 200 (tsar_Project_Canon §0.4); the roster row follows on its next pass.
   async function ocTarget(chair, body) {
     if (!chair) return;
     const clear = body.clear === true;
-    seatRes.hidden = false; seatRes.className = "note result"; seatRes.textContent = `${clear ? "Cancel" : "Set"} the next-OC pick: asking the room…`;
+    say(chair, "seat", "", `${clear ? "Cancel" : "Set"} the next-OC pick: asking the room…`);
     try {
       const out = await api.post("/api/chair/target", {chair, ...body});
       if (out?.chair !== chair || (clear ? out.cleared === undefined : out.target?.vendor !== body.vendor))
         throw new Error("the room did not echo the pick");
       for (const r of room.state?.roster || []) if (r.chair === chair) r.oc_target = clear ? null : out.target;
       if (replaceEdit?.chair === chair) replaceEdit = null;      // another OC row's half-filled editor stays open
-      seatRes.className = "note result ok";
-      seatRes.textContent = clear ? "Pick cancelled." : `Pick set: ${body.vendor}. The OC was asked to hand off and keeps ruling until its successor boots.`;
+      say(chair, "seat", "ok", clear ? "Pick cancelled." : `Pick set: ${body.vendor}. The OC was asked to hand off and keeps ruling until its successor boots.`);
       room.emit("roster", room.state?.roster || rows);
-    } catch (e) { seatRes.className = "note result warn"; seatRes.textContent = `Next-OC pick REFUSED: ${e.message}`; }
+    } catch (e) { say(chair, "seat", "warn", `Next-OC pick REFUSED: ${e.message}`); }
   }
   async function ocStop(chair, generation) {
     if (!chair) return;
-    seatRes.hidden = false; seatRes.className = "note result"; seatRes.textContent = "Stop OC: asking the room…";
+    say(chair, "seat", "", "Stop OC: asking the room…");
     try {
       const out = await api.post("/api/chair/stop", {chair, generation: Number(generation)});
       if (out?.stopping !== Number(generation)) throw new Error("the room did not echo the stop");
-      stopAsk = null; seatRes.className = "note result ok";
-      seatRes.textContent = `${chair} stopping. Once its exit is proven, the card offers Switch.`;
-    } catch (e) { seatRes.className = "note result warn"; seatRes.textContent = `Stop OC REFUSED: ${e.message}`; }
-    paint();
+      stopAsk = null;
+      say(chair, "seat", "ok", `${chair} stopping. Once its exit is proven, the card offers Switch.`);
+    } catch (e) { say(chair, "seat", "warn", `Stop OC REFUSED: ${e.message}`); }
   }
   async function handoffHold(chair, clear = false) {
     const payload = clear ? {chair, clear: true} : {
       chair, [holdEdit.mode === "pct" ? "until_pct" : "until_turn"]: Number(holdEdit.value)
     };
-    seatRes.hidden = false; seatRes.className = "note result";
-    seatRes.textContent = `${clear ? "Clear" : "Set"} handoff hold for ${chair}: asking the room…`;
+    say(chair, "seat", "", `${clear ? "Clear" : "Set"} handoff hold for ${chair}: asking the room…`);
     try {
       const out = await api.post("/api/chair/handoff/hold", payload);
       const ok = clear ? out?.chair === chair && out?.cleared === true :
@@ -464,20 +504,23 @@ export function mount(body) {
       if (!ok) throw new Error("the room did not echo the hold change");
       for (const r of room.state?.roster || []) if (r.chair === chair) r.handoff_override = clear ? null : out.hold;
       holdEdit = null;
-      seatRes.className = "note result ok";
-      seatRes.textContent = clear ? `${chair}: handoff hold cleared.` :
-        `${chair}: handoff held; cancelled ${out.cancelled_requests?.join(", ") || "no pending request"}. Expires ${fmtDateTime(out.hold.expires_at * 1000)}, or earlier at its target or safety limit.`;
+      say(chair, "seat", "ok", clear ? `${chair}: handoff hold cleared.` :
+        `${chair}: handoff held; cancelled ${out.cancelled_requests?.join(", ") || "no pending request"}. Expires ${fmtDateTime(out.hold.expires_at * 1000)}, or earlier at its target or safety limit.`);
       room.emit("roster", room.state?.roster || rows);
     } catch (e) {
-      seatRes.className = "note result warn";
-      seatRes.textContent = `${chair}: handoff hold REFUSED: ${e.message}`;
+      say(chair, "seat", "warn", `${chair}: handoff hold REFUSED: ${e.message}`);
     }
   }
-  tbody.addEventListener("change", (e) => {
+  $("[data-add-toggle]").addEventListener("click", (e) => {
+    seatAdd.hidden = !seatAdd.hidden;
+    e.currentTarget.setAttribute("aria-expanded", String(!seatAdd.hidden));
+    if (!seatAdd.hidden) seatAdd.querySelector("select").focus();
+  });
+  chairs.addEventListener("change", (e) => {
     const box = e.target.closest("input[data-seat-rc]");
-    if (box) { remoteControl(box.dataset.seatRc, box.checked); return; }
+    if (box) { once(box.dataset.seatRc, () => remoteControl(box.dataset.seatRc, box.checked)); return; }
     const perm = e.target.closest("input[data-seat-perm]");
-    if (perm) permission(perm.dataset.seatPerm, perm.dataset.perm, perm.checked);
+    if (perm) once(perm.dataset.seatPerm, () => permission(perm.dataset.seatPerm, perm.dataset.perm, perm.checked));
   });
   seatAdd.querySelector("[data-seat-add]").addEventListener("click", (e) => {
     e.preventDefault();
@@ -485,66 +528,68 @@ export function mount(body) {
     const vendor = seatAdd.querySelector("[data-seat-vendor]").value;
     const model = seatAdd.querySelector("[data-seat-model]").value;
     if (!role || !vendor) return;
-    seat("add", {vendor, roles: [role], ...(model ? {models: {[vendor]: model}} : {}),
-                 tree: seatAdd.querySelector("[data-seat-tree]").value});
+    once("+add", () => seat("add", {vendor, roles: [role], ...(model ? {models: {[vendor]: model}} : {}),
+                                    tree: seatAdd.querySelector("[data-seat-tree]").value}));
   });
-  tbody.addEventListener("click", (e) => {
+  $(".roster-guests").addEventListener("click", (e) => {
     const inv = e.target.closest("button[data-invite]");      // P23-110: the guest row's Copy join prompt, same path as Settings
-    if (inv) {
-      guestList.invite(inv.dataset.invite, {post: (path, body) => api.post(path, body), clipboard: (t) => navigator.clipboard.writeText(t), changed: paint});
-      return;
-    }
+    if (inv) guestList.invite(inv.dataset.invite, {post: (path, body) => api.post(path, body), clipboard: (t) => navigator.clipboard.writeText(t), changed: paint});
+  });
+  chairs.addEventListener("click", (e) => {
+    const key = e.target.closest("tr[data-key]")?.dataset.key, row = byKey.get(key);
+    if (e.target.closest("[data-details]")) { if (!open.delete(key)) open.add(key); paint(); return; }
+    const repaint = (focusOn) => { wantFocus = [key, focusOn]; paint(); };      // an editor opens with focus in it, and closes back to its opener
     const cat = room.state?.config?.catalog || {};
     const ocChair = e.target.closest("[data-oc-chair]")?.dataset.ocChair;      // the row's own chair; never a literal
-    if (e.target.closest("[data-oc-repl-open]") && ocChair) { replaceEdit = {chair: ocChair, vendor: room.state?.config?.chairs?.[ocChair]?.vendor || Object.keys(cat)[0], model: ""}; paint(); return; }
-    if (e.target.closest("[data-oc-repl-dismiss]")) { replaceEdit = null; paint(); return; }
+    if (e.target.closest("[data-oc-repl-open]") && ocChair && row) { replaceEdit = {key: genKeyOf(row), chair: ocChair, vendor: room.state?.config?.chairs?.[ocChair]?.vendor || Object.keys(cat)[0], model: ""}; repaint("[data-oc-repl-vendor]"); return; }
+    if (e.target.closest("[data-oc-repl-dismiss]")) { replaceEdit = null; repaint("[data-oc-repl-open]"); return; }
     const pickOpen = e.target.closest("[data-pick-open]");
     if (pickOpen) {
       const chair = pickOpen.dataset.pickOpen, conf = room.state?.config?.chairs?.[chair];
-      if (conf) { pickEdit = {chair, vendor: conf.vendor, model: conf.models?.[conf.vendor] || ""}; paint(); }
+      if (conf) { pickEdit = {key, chair, vendor: conf.vendor, model: conf.models?.[conf.vendor] || ""}; repaint("select:not(:disabled)"); }
       return;
     }
-    if (e.target.closest("[data-pick-dismiss]")) { pickEdit = null; paint(); return; }
-    if (e.target.closest("[data-pick-set]") && pickEdit) { pickSeatSet(); return; }
+    if (e.target.closest("[data-pick-dismiss]")) { pickEdit = null; repaint("[data-pick-open]"); return; }
+    if (e.target.closest("[data-pick-set]") && pickEdit) { once(pickEdit.chair, pickSeatSet); return; }
     if (e.target.closest("[data-oc-repl-set]") && replaceEdit) {
-      const {chair, vendor, model} = replaceEdit; ocTarget(chair, {vendor, models: model ? {[vendor]: model} : {}}); return;
+      const {chair, vendor, model} = replaceEdit; once(chair, () => ocTarget(chair, {vendor, models: model ? {[vendor]: model} : {}})); return;
     }
     const retry = e.target.closest("[data-oc-retry]");
-    if (retry && ocChair) { const t = rows.find((r) => r.chair === ocChair)?.oc_target; if (t) ocTarget(ocChair, {vendor: t.vendor, models: t.models || {}}); return; }
-    if (e.target.closest("[data-oc-clear]") && ocChair) { ocTarget(ocChair, {clear: true}); return; }
-    if (e.target.closest("[data-oc-stop]") && ocChair) { stopAsk = ocChair; paint(); return; }
-    if (e.target.closest("[data-oc-stop-no]")) { stopAsk = null; paint(); return; }
+    if (retry && ocChair) { const t = row?.oc_target; if (t) once(ocChair, () => ocTarget(ocChair, {vendor: t.vendor, models: t.models || {}})); return; }
+    if (e.target.closest("[data-oc-clear]") && ocChair) { once(ocChair, () => ocTarget(ocChair, {clear: true})); return; }
+    if (e.target.closest("[data-oc-stop]") && ocChair && row) { stopAsk = genKeyOf(row); repaint("[data-oc-stop-no]"); return; }
+    if (e.target.closest("[data-oc-stop-no]")) { stopAsk = null; repaint("[data-oc-stop]"); return; }
     const go = e.target.closest("[data-oc-stop-go]");
-    if (go) { ocStop(go.dataset.ocChair, go.dataset.ocStopGo); return; }
+    if (go) { once(go.dataset.ocChair, () => ocStop(go.dataset.ocChair, go.dataset.ocStopGo)); return; }
     const holdOpen = e.target.closest("[data-hold-open]");
-    if (holdOpen) { holdEdit = {chair: holdOpen.dataset.holdOpen, mode: "turn", value: ""}; paint(); return; }
-    if (e.target.closest("[data-hold-dismiss]")) { holdEdit = null; paint(); return; }
+    if (holdOpen && row) { holdEdit = {key: genKeyOf(row), chair: holdOpen.dataset.holdOpen, mode: "turn", value: ""}; repaint("[data-hold-mode]"); return; }
+    if (e.target.closest("[data-hold-dismiss]")) { holdEdit = null; repaint("[data-hold-open]"); return; }
     const holdSet = e.target.closest("[data-hold-set]");
-    if (holdSet) { handoffHold(holdSet.dataset.holdSet); return; }
+    if (holdSet) { once(holdSet.dataset.holdSet, () => handoffHold(holdSet.dataset.holdSet)); return; }
     const holdClear = e.target.closest("[data-hold-clear]");
-    if (holdClear) { handoffHold(holdClear.dataset.holdClear, true); return; }
+    if (holdClear) { once(holdClear.dataset.holdClear, () => handoffHold(holdClear.dataset.holdClear, true)); return; }
     const swap = e.target.closest("button[data-oc-switch]");
-    if (swap && !swap.disabled) { e.preventDefault(); switchOcVendor(swap.dataset.ocChair, swap.dataset.ocSwitch, swap.dataset.generation, JSON.parse(swap.dataset.ocModels || "{}")); return; }
+    if (swap && !swap.disabled) { e.preventDefault(); once(swap.dataset.ocChair, () => switchOcVendor(swap.dataset.ocChair, swap.dataset.ocSwitch, swap.dataset.generation, JSON.parse(swap.dataset.ocModels || "{}"))); return; }
     const gone = e.target.closest("button[data-seat-remove]");
-    if (gone) { e.preventDefault(); seat("remove", {name: gone.dataset.seatRemove}); return; }
+    if (gone) { e.preventDefault(); once(gone.dataset.seatRemove, () => seat("remove", {name: gone.dataset.seatRemove})); return; }
     const edit = e.target.closest("[data-roster-name-edit]");
-    if (edit) { e.preventDefault(); startRename(edit.dataset.rosterNameEdit); return; }
+    if (edit) { e.preventDefault(); open.add(key); startRename(edit.dataset.rosterNameEdit); return; }
     if (e.target.closest("[data-roster-name-save]")) { e.preventDefault(); saveRename(); return; }
-    if (e.target.closest("[data-roster-name-cancel]")) { e.preventDefault(); renaming = null; paint(); return; }
+    if (e.target.closest("[data-roster-name-cancel]")) { e.preventDefault(); renaming = null; repaint("[data-roster-name-edit]"); return; }
     const b = e.target.closest("button[data-spawn]");
     if (b && !b.disabled) spawn(b.dataset.spawn, b.dataset.verb, b.dataset.generation);
   });
-  tbody.addEventListener("change", (e) => {
-    if (pickEdit && e.target.matches("[data-pick-vendor]")) { pickEdit = {chair: pickEdit.chair, vendor: e.target.value, model: ""}; paint(); return; }
+  chairs.addEventListener("change", (e) => {
+    if (pickEdit && e.target.matches("[data-pick-vendor]")) { pickEdit = {...pickEdit, vendor: e.target.value, model: ""}; paint(); return; }
     if (pickEdit && e.target.matches("[data-pick-model]")) { pickEdit.model = e.target.value; return; }
     if (!replaceEdit) return;
-    if (e.target.matches("[data-oc-repl-vendor]")) { replaceEdit = {chair: replaceEdit.chair, vendor: e.target.value, model: ""}; paint(); }
+    if (e.target.matches("[data-oc-repl-vendor]")) { replaceEdit = {...replaceEdit, vendor: e.target.value, model: ""}; paint(); }
     else if (e.target.matches("[data-oc-repl-model]")) replaceEdit.model = e.target.value;
   });
-  tbody.addEventListener("input", (e) => { if (renaming && e.target.matches("[data-roster-name]")) renaming.value = e.target.value; });
-  tbody.addEventListener("input", (e) => { if (holdEdit && e.target.matches("[data-hold-value]")) holdEdit.value = e.target.value; });
-  tbody.addEventListener("change", (e) => { if (holdEdit && e.target.matches("[data-hold-mode]")) { holdEdit.mode = e.target.value; paint(); } });
-  tbody.addEventListener("keydown", (e) => {
+  chairs.addEventListener("input", (e) => { if (renaming && e.target.matches("[data-roster-name]")) renaming.value = e.target.value; });
+  chairs.addEventListener("input", (e) => { if (holdEdit && e.target.matches("[data-hold-value]")) holdEdit.value = e.target.value; });
+  chairs.addEventListener("change", (e) => { if (holdEdit && e.target.matches("[data-hold-mode]")) { holdEdit.mode = e.target.value; paint(); } });
+  chairs.addEventListener("keydown", (e) => {
     if (!e.target.matches("[data-roster-name]")) return;
     if (e.key === "Enter") { e.preventDefault(); saveRename(); }
     if (e.key === "Escape") { e.preventDefault(); renaming = null; paint(); }
@@ -565,7 +610,7 @@ export function mount(body) {
     const vendor = seatAdd.querySelector("[data-seat-vendor]"), was = vendor.value;
     vendor.innerHTML = vendors.map((v) => `<option value="${esc(v)}"${v === was ? " selected" : ""}>${esc(v)}</option>`).join("");
     const role = seatAdd.querySelector("[data-seat-role]"), chosen = role.value;
-    role.innerHTML = roles.map((r) => `<option value="${esc(r)}"${r === chosen ? " selected" : ""}>${esc(r)}</option>`).join("");
+    role.innerHTML = roles.map((r) => `<option value="${esc(r)}"${r === chosen ? " selected" : ""}>${esc(roleLabel(cfg, r))}</option>`).join("");
     if (!roles.includes(chosen)) role.value = roles.includes("ENG") ? "ENG" : roles[0] || "";
     if (!vendorPicked) roleVendor();
     fillModels();

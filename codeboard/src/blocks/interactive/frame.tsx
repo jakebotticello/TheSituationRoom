@@ -1,7 +1,7 @@
 // The framed drawing on screen: sandboxed to scripts only, told where the player is, and heard on one subject.
 import {useEffect, useMemo, useRef, useState} from "react";
 import {useRoomTheme} from "../../app/theme.ts";
-import type {Anchor, BoardDocument, Drawing, Id} from "../../contracts/types.ts";
+import type {Anchor, BoardDocument, Drawing} from "../../contracts/types.ts";
 import {anchorNamed, stageDocument, type PlayerState, type StageMessage} from "./stage.ts";
 
 const STILL = "(prefers-reduced-motion: reduce)";
@@ -17,24 +17,17 @@ function useReducedMotion(): boolean {
   return still;
 }
 
-// Outside drawings the reader has let run, by board and block. Held for this page only.
-const enabled = new Set<string>();
-
 type FramedProps = {drawing: Drawing; anchors: Anchor[]; state: PlayerState; title: string; pick: (anchor: Anchor) => void};
 
-/** A drawing from outside this room gets no frame at all, markup and style included, until the reader enables it: what
- *  runs in one can still signal an outside host by preconnect or WebRTC, which no page policy stops. */
-export function Stage({board, block, ...framed}: FramedProps & {board: BoardDocument; block: Id}) {
-  const key = `${board.id}/${block}`;
-  const [, redraw] = useState(0);
-  if (board.origin !== "imported" || enabled.has(key)) return <Framed {...framed} />;
+/** A drawing from outside this room (an import, or any share) is never run: no frame, and none of its markup, style or
+ *  script in the page, only this fixed text. What runs in one can signal an outside host by preconnect or WebRTC, which no
+ *  page policy stops, and nothing the reader can press changes that. A drawing made in this room runs as it always did. */
+export function Stage({board, ...framed}: FramedProps & {board: BoardDocument}) {
+  if (board.origin !== "imported") return <Framed {...framed} />;
   return (
     <p className="cbi-outside">
       <span>Drawing from outside this room</span>
-      <button type="button" onClick={() => {
-        enabled.add(key);
-        redraw((count) => count + 1);
-      }}>Enable</button>
+      <span>Imported and shared drawings are not run.</span>
     </p>
   );
 }

@@ -1,9 +1,12 @@
 """Recoverable delete: any chair sweeps one named path from the room's project into the main checkout's trash/."""
 import json
+import datetime
 import os
 import pathlib
+import re
 import secrets
 import stat
+import tempfile
 import time
 
 from . import config, registry, resolve
@@ -280,6 +283,45 @@ def created_proof(trash, name):
     return created if boot_stamp(entry) == created else None
 
 
+# ---- Temp route: a Delete holder stages idle test scratch from the real %TEMP% into trash/ (stage only; the owner's op=empty frees space) ----
+TEMP_QUIET_S = 3600          # any write under the source (or, for a scratchpad, anywhere in the pad) newer than this refuses
+TEMP_PAD_LIMIT = 100000      # entries the whole-pad liveness read may count; a bigger pad refuses unread
+_TEMP_VAL = re.compile(r"val-[0-9a-f]{8,32}")
+_TEMP_SEG = re.compile(r"[a-z0-9_-]{1,64}")
+_TEMP_BT = re.compile(r"bt-[a-z0-9._-]{1,100}")
+TEMP_NOTE = ("newest_write is read before the move; the destination's own mtime is the retention stamp set at the move; "
+             "an owner idle over the quiet window may reopen the path (named residual); a scratchpad under claude/<seg>/ whose session "
+             "segment is not a session id (the s/<digits> layout) gets no held-session check, only the quiet window")
+
+
+def _temp_root(temp=None):
+    return resolve.real(str(temp or tempfile.gettempdir()))
+
+
+def temp_shape(path, temp=None):
+    """The session segment ("" for a val-* dir) when canonical `path` is exactly TEMP/val-<hex> or
+    TEMP/claude/<seg>/<session>/scratchpad/bt-<name> under the real Temp root, else None."""
+    root = _temp_root(temp)
+    if path == root or not resolve.inside(path, root):
+        return None
+    parts = path[len(root):].strip("/").split("/")
+    if len(parts) == 1 and _TEMP_VAL.fullmatch(parts[0]):
+        return ""
+    if len(parts) == 5 and parts[0] == "claude" and parts[3] == "scratchpad" and all(_TEMP_SEG.fullmatch(p) for p in parts[1:3]) \
+            and _TEMP_BT.fullmatch(parts[4]):
+        return parts[2]
+    return None
+
+
+def is_temp_source(source, project=None, temp=None):
+    """The one route test: `source` lies under the real Temp root and not inside the room's project (project first, so a project path
+    that overlaps Temp keeps move()'s rules)."""
+    if not isinstance(source, str) or not os.path.isabs(source) or resolve.local_form(source) is None:
+        return False
+    path = resolve.real(resolve.local_form(source))
+    return resolve.inside(path, _temp_root(temp)) and not resolve.inside(path, resolve.real(str(project or config.PROJECT_DIR)))
+
+
 PRUNE_DAYS = 30
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 
@@ -287,6 +329,100 @@ _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 def _plain(st, kind):
     """`st` (an lstat) is a regular file (kind "f") or a directory ("d") that is no symlink, junction or other reparse point."""
     return (stat.S_ISREG if kind == "f" else stat.S_ISDIR)(st.st_mode) and not getattr(st, "st_file_attributes", 0) & _REPARSE
+
+
+def _linked(st):
+    """`st` (an lstat) is a symlink, junction or other reparse point."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE)
+
+
+def _temp_chain(local):
+    """Refuse a link or junction on `local` or on any ancestor up to the drive root: lstat each, because resolve.same_forms compares
+    spellings, not reparse attributes."""
+    here = pathlib.Path(local)
+    for part in (here, *here.parents):
+        if _linked(_lstat(part)):
+            raise TrashError(f"a link or junction sits on the path at {part.name or part}")
+
+
+def _scan(root, limit, strict, own=True):
+    """{files, bytes, newest_ns, entries} of the folder `root`, by lstat, never through a link. `strict` (a source): a link, junction or
+    special file anywhere inside refuses; otherwise (a liveness read) one is skipped, its own mtime still counted. `own` False leaves
+    `root`'s own mtime out of newest_ns: a pad's mtime moves when a sibling is staged out of it, so only its children speak. An unreadable
+    folder, or more than `limit` entries, refuses by name: a partial count never stands for the whole."""
+    def unreadable(error):
+        raise TrashError(f"cannot inspect {error.filename}: {error.strerror}")
+    out = {"files": 0, "bytes": 0, "newest_ns": _lstat(root).st_mtime_ns if own else 0, "entries": 0}
+    for here, dirs, names in os.walk(root, followlinks=False, onerror=unreadable):
+        for name in (*dirs, *names):
+            st = _lstat(os.path.join(here, name))
+            out["newest_ns"] = max(out["newest_ns"], st.st_mtime_ns)
+            if _linked(st) or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                if strict:
+                    raise TrashError("a folder holding a link, junction or special file is not a delete source")
+                if name in dirs:
+                    dirs.remove(name)
+                continue
+            out["entries"] += 1
+            if out["entries"] > limit:
+                raise TrashError(f"more than {limit} entries: too large to inspect")
+            if stat.S_ISREG(st.st_mode):
+                out["files"] += 1
+                out["bytes"] += st.st_size
+    return out
+
+
+def move_temp(source, *, held=None, project=None, temp=None, now=None):
+    """Stage one idle test-scratch folder from the daemon's own Temp root into <project>/trash/: TEMP/val-<hex> or
+    TEMP/claude/<seg>/<session>/scratchpad/bt-<name>, nothing else. No caller sets the Temp root, the quiet window or the live sessions
+    (`held`, the room's held session ids, comes from the daemon and matches only a segment that IS a session id: the s/<digits> layout's
+    digits are not one, so those pads get the quiet window alone; `temp`, `project` and `now` are seams). Refuses, moving nothing, on: a
+    link, junction or special file on the source, any ancestor or anything inside; a .git or config surface inside; a secret root; over
+    CREATED_LIMIT entries; another volume than trash/ (a rename only, never a copy); a scratchpad whose session segment is in `held`, or
+    whose held list is unreadable; any write within TEMP_QUIET_S under the source (a val-* dir) or anywhere in its whole pad. Staging only:
+    a rename into trash/ frees no space, and the owner's op=empty is the one permanent delete. Evidence of life, not proof the owner is
+    finished: an idle owner outside this room may reopen the path, a residual the Delete holder owns. -> the receipt."""
+    local, path = _checked_source(source)
+    session = temp_shape(path, temp)
+    if session is None:
+        raise TrashError("source is not a Temp delete shape (TEMP/val-<hex> or TEMP/claude/<seg>/<session>/scratchpad/bt-<name>)")
+    project = resolve.real(str(project or config.PROJECT_DIR))
+    if resolve.inside(path, project) or resolve.inside(project, path):
+        raise TrashError("source overlaps the project: the project route judges it")
+    _temp_chain(local)
+    if not os.path.isdir(local):
+        raise TrashError("source is not a folder")
+    if _lstat(local).st_dev != _lstat(project).st_dev:
+        raise TrashError("source is on another volume than trash/: nothing is copied, nothing moved")
+    reason = reaches_protected(local, limit=CREATED_LIMIT)
+    if reason:
+        raise TrashError(reason)
+    before = _scan(local, CREATED_LIMIT, strict=True)
+    live = before
+    if session:
+        if held is None:
+            raise TrashError("the room's live sessions cannot be read; nothing moved")
+        if session in {str(s).casefold() for s in held}:
+            raise TrashError("this scratchpad belongs to a session the room holds")
+        live = _scan(os.path.dirname(local), TEMP_PAD_LIMIT, strict=False, own=False)
+    age = (time.time() if now is None else now) - live["newest_ns"] / 1e9
+    if age < TEMP_QUIET_S:
+        raise TrashError(f"something under {'the scratchpad' if session else 'it'} was written {max(int(age), 0)} s ago, inside the "
+                         f"{TEMP_QUIET_S} s quiet window: it may be in use")
+    try:                                                       # before the move: a date out of range must not leave a moved folder with no receipt
+        newest = datetime.datetime.fromtimestamp(before["newest_ns"] / 1e9).astimezone().isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        raise TrashError("the newest write time is outside the dates this machine reads; nothing moved") from None
+    target = _into_trash(local, pathlib.Path(project) / "trash")
+    receipt = {"source": path, "destination": resolve.real(str(target)), "files": before["files"], "bytes": before["bytes"],
+               "newest_write": newest, "note": TEMP_NOTE}
+    try:
+        after = _scan(target, CREATED_LIMIT, strict=False)
+        same = (after["files"], after["bytes"]) == (before["files"], before["bytes"])
+        receipt["recount"] = "match" if same else f"MISMATCH: {after['files']} files, {after['bytes']} bytes at the destination"
+    except TrashError as e:
+        receipt["recount"] = f"not re-measured: {e}"
+    return receipt
 
 
 def prune(*, project=None, days=PRUNE_DAYS, execute=False, now=None):

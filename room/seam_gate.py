@@ -24,6 +24,8 @@ PATH = config.STATE / "seam_runs.json"
 NONCE = re.compile(r"^[0-9a-f]{32}$")
 MAX_MODULES = 10
 KEEP = 200                      # reported rows kept, newest by sequence number
+GRACE_S = 1200                  # P54-9: how long a run's receipt may be missing at PostToolUse before the row closes no_receipt
+MISSING = "no readable receipt at "     # check()'s reason for an absent or unreadable file; the only one a later poll can still cure
 
 
 def receipts_dir():
@@ -32,6 +34,26 @@ def receipts_dir():
 
 def _now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+RECOVERY_FIELDS = {"chair": str, "tool_use_id": str, "via": str, "issued_at": str, "modules": list}     # what closing a row reads
+
+
+def row_problem(row):
+    """The first field `_seam_close` reads that this open or no_receipt row lacks or holds as the wrong type, named; else None.
+    open_rows checks only nonce, wt and state, which is all the park gate needs."""
+    for field, kind in RECOVERY_FIELDS.items():
+        if not isinstance(row.get(field), kind):
+            return f"row {row.get('nonce')} has no usable {field}"
+    return None
+
+
+def age_s(row):
+    """Seconds since the row was issued. An unreadable stamp is a row open forever, so it never sits in its grace."""
+    try:
+        return (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(row["issued_at"])).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return float("inf")
 
 
 def candidate(tool, tool_input, cwd, chair, held):
@@ -125,6 +147,26 @@ class Ledger:
         last = max(mine, key=lambda r: r["seq"], default=None)
         return last if last and last["state"] == "open" else None
 
+    def open_rows(self):
+        """Every row still holding a run open: state `open` (PostToolUse not seen) or `no_receipt` (ran, no valid receipt), whole ledger, strict.
+        A missing file is no run ever issued; an unreadable ledger or a row that is not a well-formed run raises, never reads as clear
+        (the park gate asks, and an unknown refuses)."""
+        try:
+            data = jsonstore.load(self.path, strict=True)
+        except FileNotFoundError:
+            return []
+        rows = data.get("rows", {})
+        if not isinstance(rows, dict):
+            raise ValueError("the seam ledger's rows are not an object")
+        out = []
+        for key, row in rows.items():
+            if (not isinstance(row, dict) or not isinstance(row.get("nonce"), str) or not isinstance(row.get("wt"), str)
+                    or row.get("state") not in ("open", "reported", "no_receipt")):
+                raise ValueError(f"seam ledger row {key!r} is not a well-formed run")
+            if row["state"] != "reported":
+                out.append(dict(row))
+        return out
+
     def take(self, tool_use_id):
         """The row this tool_use_id was issued for, once; None for any other call (the common case: a dict miss)."""
         with self._lock:
@@ -156,7 +198,7 @@ def check(row):
     try:
         receipt = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None, f"no readable receipt at {path.name}"
+        return None, f"{MISSING}{path.name}"
     if not isinstance(receipt, dict):
         return None, "the receipt is not an object"
     if receipt.get("nonce") != row["nonce"] or receipt.get("wt") != row["wt"]:

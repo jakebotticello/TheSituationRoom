@@ -137,6 +137,29 @@ class RoomRows(unittest.TestCase):
         with mock.patch.object(switchboard.local_http, "identity", side_effect=hang):
             self.assertNotIn("boot_failure", switchboard.room_row(dict(row("alpha", 8999), room_home=home)))
 
+    def test_a_port_outside_the_listening_set_is_down_without_a_probe_and_one_inside_it_is_probed(self):
+        with mock.patch.object(switchboard.local_http, "identity", return_value={"room_id": "alpha", "boot_id": "b1"}) as probe:
+            out = switchboard.room_row(row("alpha", 8999), listening={8000})
+            probe.assert_not_called()
+            self.assertEqual((out["up"], out["error"], out.get("unanswered")), (False, None, None))
+            self.assertTrue(switchboard.room_row(row("alpha", 8999), listening={8999})["up"])
+            probe.assert_called_once()
+
+    def test_rooms_skips_unlistened_ports_only_when_asked_and_probes_all_when_the_table_cannot_say(self):
+        entries = {"alpha": row("alpha", 8001), "beta": row("beta", 8002)}
+        answer = lambda port, timeout: {"room_id": "alpha" if port == 8001 else "beta", "boot_id": "b"}
+        with mock.patch.object(switchboard.registry, "load", return_value=entries), \
+                mock.patch.object(switchboard.local_http, "identity", side_effect=answer) as probe, \
+                mock.patch.object(switchboard.peer, "listening_ports", return_value={8001}):
+            self.assertEqual([r["up"] for r in switchboard.rooms()], [True, True])                     # the fleet gate probes every port
+            probe.reset_mock()
+            self.assertEqual([r["up"] for r in switchboard.rooms(skip_unlistened=True)], [True, False])
+            self.assertEqual([call.args[0] for call in probe.call_args_list], [8001])
+        with mock.patch.object(switchboard.registry, "load", return_value=entries), \
+                mock.patch.object(switchboard.local_http, "identity", side_effect=answer), \
+                mock.patch.object(switchboard.peer, "listening_ports", return_value=None):
+            self.assertEqual([r["up"] for r in switchboard.rooms(skip_unlistened=True)], [True, True])
+
     def test_a_closed_port_is_down_whether_refused_or_timed_out(self):
         out = switchboard.room_row(row("alpha", free_port()))       # Windows may time out before it refuses
         self.assertFalse(out["up"])
@@ -322,6 +345,22 @@ class Routes(unittest.TestCase):
         self.assertEqual(code, 500)
         self.assertIn("bad file", out["error"])
 
+    def test_a_machine_with_no_registry_file_lists_no_rooms(self):
+        """P56-11: the fresh-guest walk read 500 here. An absent rooms.json is zero rooms, with the install state still said once."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(registry, "PATH", pathlib.Path(tmp) / "none" / "rooms.json"):
+            code, out = self.get("/api/rooms")
+        self.assertEqual((code, out["rooms"]), (200, []))
+        self.assertEqual(set(out["installed"]), {"ref", "error"})
+
+    def test_a_registry_file_that_is_there_but_corrupt_is_still_a_named_500(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = pathlib.Path(tmp) / "rooms.json"
+            bad.write_text("{not json", encoding="utf-8")
+            with mock.patch.object(registry, "PATH", bad):
+                code, out = self.get("/api/rooms")
+        self.assertEqual(code, 500)
+        self.assertIn("will not read", out["error"])
+
     def test_every_write_method_is_refused_by_name(self):
         for method in ("POST", "PUT", "PATCH", "DELETE"):
             req = urllib.request.Request(self.url + "/api/rooms", method=method, data=b"{}")
@@ -336,9 +375,10 @@ class Routes(unittest.TestCase):
 
 
 class ProjectsPage(unittest.TestCase):
-    """The page's eight fixed files: exact paths, no credential, and nothing else is ever served from disk."""
+    """The page's fixed files: exact paths, no credential, and nothing else is ever served from disk."""
     NAMES = {"/": "index.html", "/console": "console.html", "/steward": "steward.html", "/steward.mjs": "steward.mjs",
-             "/queue.mjs": "queue.mjs", "/switchboard.mjs": "switchboard.mjs", "/preview.mjs": "preview.mjs", "/switchboard.css": "switchboard.css"}
+             "/queue.mjs": "queue.mjs", "/switchboard.mjs": "switchboard.mjs", "/preview.mjs": "preview.mjs", "/switchboard.css": "switchboard.css",
+             "/appearance.mjs": "appearance.mjs"}
     ROOMS = {"tsar": {"port": 8787}, "kestrel": {"port": 8790}}
 
     def setUp(self):
@@ -356,10 +396,10 @@ class ProjectsPage(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers), e.read()
 
-    def test_the_eight_files_are_served_byte_for_byte_with_no_token_and_safe_headers(self):
+    def test_fixed_files_are_served_byte_for_byte_with_no_token_and_safe_headers(self):
         types = {"/": "text/html", "/console": "text/html", "/steward": "text/html", "/steward.mjs": "text/javascript",
                  "/queue.mjs": "text/javascript", "/switchboard.mjs": "text/javascript", "/preview.mjs": "text/javascript",
-                 "/switchboard.css": "text/css"}
+                 "/switchboard.css": "text/css", "/appearance.mjs": "text/javascript"}
         for path, name in self.NAMES.items():
             with self.subTest(path=path), mock.patch.object(switchboard.registry, "load", return_value=self.ROOMS):
                 code, headers, data = self.fetch(path)
@@ -391,8 +431,16 @@ class ProjectsPage(unittest.TestCase):
                 self.assertEqual(self.ancestors({"side_effect": bad}), "http://127.0.0.1:8781")
             self.assertIn("frame-ancestors are the Steward's alone", "".join(call.args[0] for call in err.write.call_args_list))
 
+    def test_an_absent_registry_leaves_only_the_stewards_origin_and_says_nothing(self):
+        """P56-11: a fresh machine has no rooms.json; that is no rooms, not a registry failure to log on every page."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(registry, "PATH", pathlib.Path(tmp) / "rooms.json"), \
+                mock.patch("sys.stderr") as err:
+            policy = self.fetch("/")[1]["Content-Security-Policy"]
+        self.assertEqual(policy.partition("frame-ancestors ")[2], "http://127.0.0.1:8781")
+        self.assertNotIn("frame-ancestors are the Steward's alone", "".join(call.args[0] for call in err.write.call_args_list))
+
     def test_nothing_else_is_served_not_a_sibling_a_traversal_or_a_write(self):
-        for path in ("/index.html", "/switchboard.js", "/switchboard.mjs/", "/../room/switchboard.py", "/%2e%2e/room/switchboard.py",
+        for path in ("/index.html", "/switchboard.js", "/switchboard.mjs/", "/appearance.mjs/", "/../room/switchboard.py", "/%2e%2e/room/switchboard.py",
                      "/switchboard.mjs/../../room/switchboard.py", "/web/switchboard/index.html", "//etc/passwd"):
             with self.subTest(path=path):
                 code, _, data = self.fetch(path)

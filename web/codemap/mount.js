@@ -311,5 +311,5 @@ export function mount(body, {openFile, context, fetchGraph} = {}) {
     ctl.abort(); observer?.disconnect(); canvas.dispose();
     body.replaceChildren(); body.classList.remove("cmx");
   }
-  return {title: "Code map", setActive, dispose};
+  return {title: "Code Map", setActive, dispose};
 }

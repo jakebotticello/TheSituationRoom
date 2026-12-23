@@ -13,6 +13,8 @@ nothing. `at` is for the test rows alone, which carry a ran_at and no rowid; a r
 board poll after its ran_at, so the lower bound reaches back one poll and such a row may show twice, never not at all.
 The watermark is read FIRST and every source is cut at it, so an event that lands mid-read is in the next answer.
 """
+import time
+
 from . import config
 from .clock import epoch
 from .store import utc_now
@@ -29,22 +31,37 @@ class Bad(ValueError):
 
 
 def summary(store, log, arc, since=None, at=None):
-    """-> {arc, watermark: {rowid, at}, since, kinds}. With no marker (a first look on this device) `since` and `kinds`
-    are None: there is nothing to compare against yet, and the watermark starts the count."""
+    """-> {arc, watermark: {rowid, at}, since, kinds, timing}. With no marker (a first look on this device) `since` and `kinds`
+    are None and there is no `timing`: there is nothing to compare against yet, and the watermark starts the count.
+    P54-13b: `timing` is where this answer's own time went, whole milliseconds, for reading a slow answer: head_ms (the head and
+    watermark interval: log.head() and utc_now(), so any writer-lock wait is in it but not proven to be all of it), desk_ms, tests_ms, board and failures as {wait_ms, query_ms}
+    (the cold-read lock's wait and the two statements), total_ms. The parts need not add up to total_ms; the remainder is
+    unattributed (Python work, the GIL, the marker check). The page reads only `kinds`, `watermark` and `since`."""
     if not arc:
         raise Bad("arc is required")
     mark = _marker(since, at)
+    began = time.perf_counter()
     watermark = {"rowid": log.head(), "at": utc_now()}
     out = {"arc": arc, "watermark": watermark, "since": None, "kinds": None}
     if mark is None:
         return out
     lo, t = mark
     hi = watermark["rowid"]
+    timing = out["timing"] = {"head_ms": _ms(began), "board": {}, "failures": {}}
     out["since"] = {"rowid": lo, "at": at}
-    out["kinds"] = {"desk": _desk(store, arc, lo, hi), "tests": _tests(store, arc, t, epoch(watermark["at"])),
-                    "board": _logged(log, BOARD, arc, lo, hi, "board"),
-                    "failures": _logged(log, FAILURES, arc, lo, hi, "roster")}
+    stamp = time.perf_counter()
+    desk = _desk(store, arc, lo, hi)
+    timing["desk_ms"], stamp = _ms(stamp), time.perf_counter()
+    tests = _tests(store, arc, t, epoch(watermark["at"]))
+    timing["tests_ms"] = _ms(stamp)
+    out["kinds"] = {"desk": desk, "tests": tests, "board": _logged(log, BOARD, arc, lo, hi, "board", timing["board"]),
+                    "failures": _logged(log, FAILURES, arc, lo, hi, "roster", timing["failures"])}
+    timing["total_ms"] = _ms(began)
     return out
+
+
+def _ms(since):
+    return round((time.perf_counter() - since) * 1000)
 
 
 def _marker(since, at):
@@ -89,7 +106,9 @@ def _tests(store, arc, t, now):
         rows = store.tests_by_arc.get(arc)
         rows = list(store.tests if rows is None and arc == config.ROOM_ARC else rows or [])
     lo = t - config.INTERVALS["tests"]
-    red = sorted(((e, r) for r in rows if r.get("ok") is False
+    # P54-8: a row the Tests card shows dismissed (testboard.rows sets `dismissed` only while the dismissal's sig is the row's own,
+    # so a later run's red is never hidden) is not news for the away summary either.
+    red = sorted(((e, r) for r in rows if r.get("ok") is False and not r.get("dismissed")
                   for e in [epoch(r.get("ran_at"))] if e is not None and lo <= e <= now),
                  key=lambda p: p[0], reverse=True)
     lines = [_line(f"test:{r.get('suite')}", r.get("ran_at"),
@@ -98,7 +117,7 @@ def _tests(store, arc, t, now):
     return {"count": len(red), "lines": lines}
 
 
-def _logged(log, where, arc, lo, hi, go):
-    count, events = log.span(where, arc, lo, hi, LINES)
+def _logged(log, where, arc, lo, hi, go, timing):
+    count, events = log.span(where, arc, lo, hi, LINES, timing)
     return {"count": count, "lines": [_line(ev["id"], ev["ts"], ev.get("subject") or ev.get("body"), go)
                                       for ev in events]}

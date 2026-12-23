@@ -8,13 +8,18 @@ import secrets
 import threading
 from dataclasses import dataclass
 
-from .policy import MAIN, Refused, destination
+from .policy import MAIN, OID, Refused, destination
 
 ROOM = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 MAX_ROOMS = 100
 POLL_S = 5
 ASK_S = 1800
 GRANT_S = 86400
+# What a live grant row must carry to be restored after a restart. Bump GRANT_FORMAT with any change to what Scope holds, what
+# Scope.hash() covers, how Accounts._fp computes a credential fingerprint, or the 48 h bound: rows of another format are ended, never read.
+GRANT_FORMAT = 1
+GRANT_COLUMNS = (("fp", "TEXT"), ("request_id", "TEXT"), ("first_oid", "TEXT"), ("message_id", "INTEGER"), ("format", "INTEGER"))
+HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 MAX_PENDING = 5
 INVALID = "room registry invalid; admission refused"
 CALLBACK_REFUSALS = {
@@ -38,7 +43,7 @@ RE_REFUSALS = {
 }
 # What the phone shows when an Add 24 hours tap is refused, beside _current's own expired, revoked and bad-registry texts.
 ADD_REFUSALS = {
-    "gone": "Add time unavailable: the broker restarted and this grant ended. If a newer grant is live, use its own message; otherwise the next push files a new ask.",
+    "gone": "Add time unavailable: the broker restarted and does not know this request. If a newer grant is live, use its own message; otherwise the next push files a new ask.",
     "message": "Add time refused: tap the button on the grant's own message.",
     "ended": "That grant has ended. If a newer grant is live, use its own message; otherwise the next push files a new ask.",
     "early": "Nothing added: more than 24 hours remain. A grant holds at most 48 hours.",
@@ -136,7 +141,9 @@ class Scope:
 
 
 class Grants:
-    """Authority is memory only; the `grants` table is the record. A restart ends every live row."""
+    """Live authority is the in-memory `grants` dict; the `grants` table is the record, and a live row is only a claim. A restart restores
+    a row only when it re-proves itself against the current registry and credential (_restore); every other live row is ended by name.
+    A service stop ends nothing: the admin `revoke` ends rows in the stopped broker's audit.db and reads back zero live."""
 
     def __init__(self, store, registry, accounts, identity, refs=lambda room: ()):
         """accounts() -> {account_id: {"owner": str, "fp": str}}; identity(path) -> the workspace directory identity;
@@ -150,9 +157,73 @@ class Grants:
                     state TEXT, reason TEXT);
                 CREATE TABLE IF NOT EXISTS bindings (room_id TEXT PRIMARY KEY, owner TEXT, repo TEXT);
             """)
-            store.db.execute("UPDATE grants SET state='ended', reason='restart' WHERE state='live'")
+            have = {row["name"] for row in store.db.execute("PRAGMA table_info(grants)")}
+            for column, kind in GRANT_COLUMNS:
+                if column not in have:
+                    store.db.execute("ALTER TABLE grants ADD COLUMN " + column + " " + kind)
             self.bound = {r["room_id"]: (r["owner"], r["repo"]) for r in store.db.execute("SELECT * FROM bindings")}
+            self._restore()
             self._restart_approvals()
+
+    def _restore(self):
+        """Each live row either becomes a live grant again or is ended with `restore refused: <why>`. A row is restored only if its format
+        is this code's, its fields are well formed, it expires after it was approved and the clock is not before the approval, it has not
+        expired and holds no more than 48 h (its total age may pass 48 h through extensions),
+        the room is still bound to its owner/repo, and the scope recomputed NOW from the current valid registry and credential has the
+        stored hash and fingerprint. Lifetime is the wall clock's: downtime counts. Any failure, including an unexpected one, ends the row
+        (fail closed). The caller holds the lock and the transaction."""
+        for row in self.s.db.execute("SELECT * FROM grants WHERE state='live'").fetchall():
+            try:
+                restored = self._restore_row(row)
+            except Refused as error:
+                restored, why = None, str(error)
+            except Exception:
+                restored, why = None, "unreadable row"
+            if restored is None:
+                self.s.db.execute("UPDATE grants SET state='ended', reason=? WHERE grant_id=? AND state='live'",
+                                  ("restore refused: " + why, row["grant_id"]))
+                continue
+            grant, ask = restored
+            self.grants[grant["scope"].room_id] = grant
+            self.asks[ask["request_id"]] = ask
+
+    def _restore_row(self, row):
+        """-> (grant, consumed ask stub) for a row that re-proves itself, else raises Refused naming the failed check."""
+        if row["format"] != GRANT_FORMAT:
+            raise Refused("format")
+        grant_id, request, oid, message = row["grant_id"], row["request_id"], row["first_oid"], row["message_id"]
+        if not (isinstance(grant_id, str) and HEX32.fullmatch(grant_id) and isinstance(request, str) and HEX32.fullmatch(request)
+                and isinstance(oid, str) and OID.fullmatch(oid) and type(message) is int):
+            raise Refused("malformed fields")
+        approved, expires, fp, scope_hash = row["approved_utc"], row["expires_utc"], row["fp"], row["scope_hash"]
+        if not (all(type(v) in (int, float) and v == v and abs(v) != float("inf") for v in (approved, expires))
+                and isinstance(fp, str) and fp and fp != "missing" and isinstance(scope_hash, str) and isinstance(row["key"], str)):
+            raise Refused("malformed fields")
+        # An extension caps REMAINING life (_add), so a grant extended twice is past 48 h of total age: only the remainder is bounded.
+        if not expires > approved:
+            raise Refused("lifetime bound")
+        now = self.s.utc()
+        if now < approved:                  # a wall clock set back before the approval; a smaller rollback is the named residual
+            raise Refused("clock before approval")
+        left = expires - now
+        if left <= 0:
+            raise Refused("expired")
+        if left > 2 * GRANT_S:
+            raise Refused("lifetime bound")
+        room, _, dest = row["key"].partition(":")
+        owner, _, repo = dest.partition("/")
+        if not ROOM.fullmatch(room) or destination(owner, repo) != (owner, repo) or self.bound.get(room) != (owner, repo):
+            raise Refused("binding")
+        if room in self.grants:
+            raise Refused("second live grant for the room")
+        scope, now_fp = self._scope(room, owner, repo)
+        if scope.hash() != scope_hash or now_fp != fp:
+            raise Refused("scope or credential changed")
+        grant = dict(grant_id=grant_id, scope=scope, fp=fp, until=self.s.now() + left, approved_utc=approved, expires_utc=expires,
+                     request_id=request)
+        ask = dict(request_id=request, scope=scope, fp=fp, first_oid=oid, digest=self.registry.digest, expires=self.s.now(),
+                   message_id=message, consumed=True, failed=False, expired_shown=False, rerequested=False, grant_id=grant_id)
+        return grant, ask
 
     def _restart_approvals(self):
         """Pending display rows survive, authority never does. Cancel them before the broker serves again."""
@@ -205,6 +276,36 @@ class Grants:
             if ref != MAIN and ref not in self.refs(room):
                 raise Refused("branch not enrolled for this room")
             return self._account(owner)[0]
+
+    def fetch_scope(self, room, workspace_id):
+        """Grantless all-head read of this room's bound repo, never a caller-selected destination."""
+        from . import fetch
+        fetch.identity(workspace_id)
+        with self.s.lock:
+            self.registry.refresh(force=True)
+            registry_sha, rooms = self.registry.require()
+            bound = self.bound.get(room)
+            if bound is None:
+                raise Refused("fetch room " + room + " has no bound repo")
+            owner, repo = bound
+            label = owner + "/" + repo
+            workspace = rooms.get(room)
+            if workspace is None:
+                raise Refused("fetch room " + room + " is not registered")
+            try:
+                account, fp = self._account(owner)
+                if fp == "missing":
+                    raise Refused("missing")
+            except Refused:
+                raise Refused("fetch repo " + label + " has no enrolled credential") from None
+            try:
+                actual = list(self.identity(workspace))
+            except Exception:
+                raise Refused("fetch repo " + label + " workspace unavailable") from None
+            if actual != workspace_id:
+                raise Refused("fetch repo " + label + " workspace identity mismatch")
+            return dict(owner=owner, repo=repo, account=account, fingerprint=fp, registry=registry_sha,
+                        workspace=workspace, workspace_id=actual)
 
     # -- grants and asks -----------------------------------------------------------------------------------
 
@@ -592,9 +693,11 @@ class Grants:
         grant = dict(grant_id=secrets.token_hex(16), scope=scope, fp=fp, until=self.s.now() + GRANT_S,
                      approved_utc=self.s.utc(), expires_utc=self.s.utc() + GRANT_S, request_id=ask["request_id"])
         with self.s.db:
-            self.s.db.execute("INSERT INTO grants(grant_id,key,scope_hash,approved_utc,expires_utc,state) VALUES(?,?,?,?,?,'live')",
+            self.s.db.execute("INSERT INTO grants(grant_id,key,scope_hash,approved_utc,expires_utc,state,fp,request_id,first_oid,"
+                              "message_id,format) VALUES(?,?,?,?,?,'live',?,?,?,?,?)",
                               (grant["grant_id"], scope.room_id + ":" + scope.destination, scope.hash(),
-                               grant["approved_utc"], grant["expires_utc"]))
+                               grant["approved_utc"], grant["expires_utc"], fp, ask["request_id"], ask["first_oid"],
+                               ask["message_id"], GRANT_FORMAT))
             self.s.db.execute("INSERT OR REPLACE INTO bindings(room_id,owner,repo) VALUES(?,?,?)",
                               (scope.room_id, scope.owner, scope.repo))
             self._decided(ask, "approved", "approved for 24 hours")
@@ -644,11 +747,6 @@ class Grants:
                         pending=pending[:MAX_PENDING])
 
     # -- revocation ----------------------------------------------------------------------------------------
-
-    def stop(self):
-        """Service stop: authority ends with the process."""
-        self.revoke(reason="service stop")
-
 
     def revoke(self, grant_id=None, reason="admin revoke"):
         """Admin revoke: one grant, or every live grant."""

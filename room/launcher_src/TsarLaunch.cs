@@ -16,7 +16,7 @@
 // and the child's PATH gets them in front. No file, no change to the child's environment.
 // tsar's daemon gets PYTHONMALLOC=malloc (G98 B pilot: shared by every installed room, so only tsar). Every launch appends START and
 // EXIT lines to the log: "run_room <stamp> <id> START" for run-room, "<verb> <stamp> [<id>] START" for the rest, never argv or
-// config. A call with the wrong argument count has no log path: it exits 2 unlogged, and a log that cannot be opened is skipped,
+// config, except that an exit 4 first logs the interpreter path python.txt named ("REFUSED INTERPRETER [<path>]"). A call with the wrong argument count has no log path: it exits 2 unlogged, and a log that cannot be opened is skipped,
 // never a reason to fail the launch. The in-box csc is C# 5: no interpolation, no ?., no expression bodies.
 using System;
 using System.Diagnostics;
@@ -55,7 +55,11 @@ public static class TsarLaunch
         versionDir = root + "\\" + sha;
         if (!File.Exists(versionDir + "\\INSTALLED_REF")) return Finish(3);
         python = FirstLine(root + "\\python.txt");
-        if (!Regex.IsMatch(python, "^[A-Za-z]:\\\\[^\"]+$") || !File.Exists(python)) return Finish(4);
+        if (!Regex.IsMatch(python, "^[A-Za-z]:\\\\[^\"]+$") || !File.Exists(python))
+        {
+            Log("REFUSED INTERPRETER [" + python + "]");
+            return Finish(4);
+        }
         string extraPath = null;
         if (File.Exists(root + "\\path.txt"))
         {

@@ -1,8 +1,10 @@
 """room/steward_watch.py: the Steward's resource watch (P36-15)."""
+import json
 import pathlib
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 from room import db, disk_watch, steward_watch, telegram
 from room.steward_watch import Check, Reading, Watch
@@ -195,15 +197,22 @@ class ProbeAndRead(Rig):
         self.assertTrue(all(not t.startswith("PROBE") for t in self.sent))
 
 
+CHAIR_CMD = "claude.EXE --session-id ab -n ENGI2-cc.g56.tsar --model x"
+
+
+def row(pid, name, cmd, ws=GIB, ppid=0, created=100):
+    return {"pid": pid, "ppid": ppid, "name": name, "cmd": cmd, "ws": ws, "created": created}
+
+
 class MemoryCheck(unittest.TestCase):
-    ROWS = [{"pid": 1, "name": "python.exe", "cmd": '"python.exe"  -u -m room --room tsar', "ws": 2 * GIB},
-            {"pid": 2, "name": "python.exe", "cmd": '"python.exe" -m room.host', "ws": 1 * GIB},
-            {"pid": 3, "name": "claude.exe", "cmd": "claude.EXE --session-id ab -n ENGI2-cc.g56.tsar --model x", "ws": 1 * GIB},
-            {"pid": 4, "name": "claude.exe", "cmd": "claude.EXE --resume ab", "ws": 3 * GIB},               # The owner's own
-            {"pid": 5, "name": "chrome.exe", "cmd": 'chrome.exe --headless=new --user-data-dir="C:\\p\\tsar\\_scratch\\wt\\x\\prof"', "ws": 1 * GIB},
-            {"pid": 6, "name": "brave.exe", "cmd": "brave.exe", "ws": 4 * GIB},
-            {"pid": 7, "name": "codex.exe", "cmd": "D:\\Programs\\codex-room\\0.164.0\\codex.exe app-server --stdio", "ws": 1 * GIB},
-            {"pid": 8, "name": "x.exe", "cmd": None, "ws": 1 * GIB}]
+    ROWS = [row(1, "python.exe", '"python.exe"  -u -m room --room tsar', 2 * GIB),
+            row(2, "python.exe", '"python.exe" -m room.host'),
+            row(3, "claude.exe", CHAIR_CMD),
+            row(4, "claude.exe", "claude.EXE --resume ab", 3 * GIB),                    # The owner's own
+            row(5, "chrome.exe", 'chrome.exe --headless=new --user-data-dir="C:\\p\\tsar\\_scratch\\wt\\x\\prof"'),
+            row(6, "brave.exe", "brave.exe", 4 * GIB),
+            row(7, "codex.exe", "D:\\Programs\\codex-room\\0.164.0\\codex.exe app-server --stdio"),
+            row(8, "x.exe", None)]
 
     def test_the_total_counts_marked_processes_only_and_the_text_names_the_top_five_of_all(self):
         run = steward_watch.memory_check(lambda: self.ROWS, lambda: 5 * GIB, lambda: (CEIL, FLOOR))
@@ -230,6 +239,42 @@ class MemoryCheck(unittest.TestCase):
         zoom = '"msedgewebview2.exe" --webview-exe-name=Zoom.exe --user-data-dir="C:\\Users\\someone\\AppData\\Local\\Zoom\\EBWebView"'
         self.assertTrue(steward_watch.is_tsar(frame))
         self.assertFalse(steward_watch.is_tsar(zoom))
+
+
+class Owned(unittest.TestCase):
+    def test_unmarked_descendants_of_a_chair_are_in_the_total_and_not_called_foreign(self):
+        rows = [row(3, "claude.exe", CHAIR_CMD), row(10, "conhost.exe", None, 5 * GIB, ppid=3),
+                row(11, "cmd.exe", "cmd /c x", ppid=3), row(12, "pythonw.exe", "pythonw.exe canon_stdio.py", ppid=11)]
+        ws, _ = steward_watch.memory_check(lambda: rows, lambda: 5 * GIB, lambda: (CEIL, FLOOR))()
+        self.assertEqual(ws.value, 8 * GIB)
+        self.assertNotIn("not TSaR", ws.text)
+
+    def test_a_child_older_than_its_parent_is_on_a_reused_pid_and_stays_out_with_its_own_children(self):
+        rows = [row(3, "claude.exe", CHAIR_CMD, created=500), row(10, "ngrok.exe", "ngrok", ppid=3, created=100),
+                row(11, "conhost.exe", None, ppid=10, created=600)]
+        self.assertEqual(steward_watch.owned(rows), {3})
+
+    def test_a_browser_never_inherits_and_a_marked_one_still_counts(self):
+        rows = [row(3, "claude.exe", CHAIR_CMD), row(10, "Brave.exe", "brave.exe", ppid=3),
+                row(11, "brave.exe", "brave.exe --type=renderer", ppid=10),
+                row(12, "chrome.exe", 'chrome.exe --user-data-dir="C:\\p\\tsar\\_scratch\\prof"', ppid=3)]
+        self.assertEqual(steward_watch.owned(rows), {3, 12})
+
+    def test_an_unknown_creation_time_on_either_side_blocks_inheritance_only(self):
+        rows = [row(3, "claude.exe", CHAIR_CMD, created=None), row(10, "conhost.exe", None, ppid=3),
+                row(4, "claude.exe", CHAIR_CMD), row(11, "conhost.exe", None, ppid=4, created=None)]
+        self.assertEqual(steward_watch.owned(rows), {3, 4})
+
+    def test_the_owners_own_claude_and_its_children_stay_out(self):
+        rows = [row(4, "claude.exe", "claude.EXE --resume ab"), row(10, "conhost.exe", None, ppid=4)]
+        self.assertEqual(steward_watch.owned(rows), set())
+
+    def test_the_read_carries_parent_and_creation_time_takes_a_lone_object_and_drops_a_row_with_no_working_set(self):
+        full = {"ProcessId": 10, "ParentProcessId": 3, "Name": "conhost.exe", "CommandLine": None, "WorkingSetSize": 7, "Created": 100}
+        with mock.patch.object(steward_watch.chrome_sweep, "_ps", return_value=json.dumps(full)):
+            self.assertEqual(steward_watch.processes(), [row(10, "conhost.exe", None, 7, ppid=3)])
+        with mock.patch.object(steward_watch.chrome_sweep, "_ps", return_value=json.dumps([{**full, "WorkingSetSize": None}])):
+            self.assertEqual(steward_watch.processes(), [])
 
 
 class Receipt(Rig):

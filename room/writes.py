@@ -10,6 +10,7 @@ claimed with os.open(O_CREAT | O_EXCL) and written whole in one call; a collisio
 next number, up to WRITE_RETRIES. The clock is read at write time. Nothing else is written
 anywhere in the relay tree: no markers, no cursor, no log.
 """
+import contextlib
 import os
 import re
 
@@ -67,23 +68,36 @@ def jake_files(d):
     return author_files(d, "jake")
 
 
-def annotate_arcs(arcs, root):
+def _supersede_targets(d, writable):
+    """-> (supersede_target, supersede_targets) for one arc folder, read from disk."""
+    files = jake_files(d) if writable else []                    # each arc's folders read ONCE per pass
+    targets = {}
+    for _, _, rcpt in files:
+        if rcpt not in targets:
+            targets[rcpt] = supersede_target(d, rcpt, files)
+    return (targets.get("all") if writable else None), targets
+
+
+def annotate_arcs(arcs, root, lock=None):
     """Stamp each /api/state arcs[] row with `supersede_target` (for `all`) and `supersede_targets`
     ({recipient: file}), by the SAME resolver the write uses.
 
     The page shows these as the preview of what a supersede will retire, `broadcast()` resolves it
     again at write time, and because both call supersede_target() they cannot disagree. An arc with
     no inbox cannot take a write, so it has no targets.
+
+    With a `lock` (the relay pass passes the Store's), the disk is read with it NOT held: the lock covers only the snapshot of
+    each row's inputs (arc, writable) and, at the end, setting both fields of every row together, so /api/state never shows
+    half a row. A row replaced or dropped meanwhile takes a harmless write to a dict nobody holds, and one added meanwhile has
+    no preview until the next pass; a raise in the disk step leaves every row as it was. With none, the call is as it always was.
     """
-    for row in arcs:
-        d = os.path.join(str(root), row["arc"])
-        files = jake_files(d) if row.get("writable") else []      # each arc's folders read ONCE per pass
-        targets = {}
-        for _, _, rcpt in files:
-            if rcpt not in targets:
-                targets[rcpt] = supersede_target(d, rcpt, files)
-        row["supersede_target"] = targets.get("all") if row.get("writable") else None
-        row["supersede_targets"] = targets
+    held = lock if lock is not None else contextlib.nullcontext()
+    with held:
+        rows = [(row, row["arc"], bool(row.get("writable"))) for row in arcs]
+    found = [(row, *_supersede_targets(os.path.join(str(root), arc), writable)) for row, arc, writable in rows]
+    with held:
+        for row, target, targets in found:
+            row["supersede_target"], row["supersede_targets"] = target, targets
     return arcs
 
 
@@ -279,8 +293,7 @@ def desk_answer(payload, store, log):
     relay answer file, written FIRST so a failed write records nothing, and named by every answer event."""
     _only_keys(payload, ("ask", "answers"), "/api/desk/answer")
     ask_id, answers = payload.get("ask"), payload.get("answers")
-    with store.lock:
-        ask = store.events.get(ask_id) if isinstance(ask_id, str) else None
+    ask = store.get(ask_id) if isinstance(ask_id, str) else None       # no outer store.lock: an evicted ask is read from SQLite
     prior = log.answers_of(ask_id) if isinstance(ask_id, str) else []
     if ask and any((ask.get("meta") or {}).get(key) for key in ("push_approval",)):
         raise RoomError(400, "push approvals require the dedicated cockpit handler")

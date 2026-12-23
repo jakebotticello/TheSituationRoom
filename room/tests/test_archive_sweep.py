@@ -12,6 +12,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 from room import codex
 from room.occupancy import Occupancy
@@ -174,6 +175,21 @@ class ActiveAndFallback(unittest.TestCase):
         self.fleet.archive_terminal("revw", "stopped-thread")
         self.assertIn(("thread/archive", {"threadId": "stopped-thread"}), self.calls)
 
+    def test_a_proven_stop_drops_the_chair_and_an_unproven_one_keeps_it(self):
+        def chair(tid, code):
+            """A started chair whose app-server polls `code` (None: still running)."""
+            rpc = types.SimpleNamespace(proc=types.SimpleNamespace(poll=lambda: code, pid=1))
+            return types.SimpleNamespace(thread_id=tid, rpc=rpc, stop=lambda: None)
+        live, stopped, stuck = chair("live", None), chair("stopped", 0), chair("stuck", None)
+        self.fleet.started = [live, stopped, stuck]
+        adapter = codex.CodexAdapter("engi", self.fleet)
+        adapter.stop(stopped)
+        self.assertEqual(self.fleet.started, [live, stuck])
+        with self.assertRaises(codex.AdapterError):
+            adapter.stop(stuck)                                 # it did not exit
+        self.assertEqual(self.fleet.started, [live, stuck])
+        self.assertEqual(self.fleet.active_threads(), {"live", "stuck"})
+
     def test_with_no_live_app_server_the_archive_waits_for_the_next_start(self):
         self.fleet.archive_terminal("revw", "stopped-thread")
         self.assertEqual(self.calls, [])
@@ -227,6 +243,9 @@ class ResumeInFlight(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()          # spawn makes its workspace directory: never a real path
         self.addCleanup(self._tmp.cleanup)
         self.work = self._tmp.name
+        patch = mock.patch.object(codex, "chair_temp", lambda req: {"skipped": "test"})     # these fakes hold no chair; the hold, not the temp root, is under test
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_the_resumed_thread_is_held_from_before_start_until_the_app_server_is_recorded(self):
         fleet = codex.Fleet(("engi",), lambda chair: self.work, lambda *_: None, validate=False, model_of=lambda chair: "m")
@@ -243,10 +262,12 @@ class ResumeInFlight(unittest.TestCase):
                 seen["stopped"] = True
 
         fleet.factory = lambda *a, **kw: Chair()
+        exited = types.SimpleNamespace(proc=types.SimpleNamespace(poll=lambda: 1))
+        fleet.started = [types.SimpleNamespace(thread_id="dead", rpc=exited)]    # never stopped: the spawn drops it
         req = types.SimpleNamespace(mode="resume", resume="old", generation=3, origin="http://x", token="t")
         codex.CodexAdapter("engi", fleet).spawn(req)
         self.assertIn("old", seen["during"])
-        self.assertEqual(len(fleet.started), 1)
+        self.assertEqual([c.thread_id for c in fleet.started], ["old"])
         self.assertEqual(fleet._held_threads(), set())      # this fake has no app-server, so only the hold could have named it; it is released
 
     def test_a_failed_resume_releases_the_hold(self):

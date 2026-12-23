@@ -89,6 +89,73 @@ class Rig(unittest.TestCase):
         return out["request"], self.reqs.get(out["request"])["doc"]["sha256"]
 
 
+class ChairTempSweep(Rig):
+    """P23-269 S2b: the bridge pass starts a throttled sweep of retired chair temp roots on the stopper's thread."""
+
+    def sweeping(self, **kw):
+        patcher = mock.patch.object(requests.chair_tmp, "sweep", **kw)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def later(self):
+        self.reqs._swept -= requests.SWEEP_EVERY_S + 1
+
+    def test_one_sweep_per_window_and_the_next_window_runs_another(self):
+        sweep = self.sweeping(return_value=([], []))
+        self.reqs.pass_()
+        self.reqs.pass_()
+        self.assertEqual(sweep.call_count, 1)
+        sweep.assert_called_with(self.chairs_root)
+        self.later()
+        self.reqs.pass_()
+        self.assertEqual(sweep.call_count, 2)
+
+    def test_only_one_sweep_is_in_flight_and_it_never_runs_inside_the_pass(self):
+        sweep = self.sweeping(return_value=([], []))
+        held = []
+        self.occ.stopper = held.append
+        self.reqs.pass_()
+        self.assertEqual((len(held), sweep.call_count), (1, 0))          # queued for the stopper's thread, not run in the pass
+        self.later()
+        self.reqs.pass_()
+        self.assertEqual(len(held), 1)                                    # one still in flight: no second is queued
+        held[0]()
+        self.assertEqual(sweep.call_count, 1)
+        self.later()
+        self.reqs.pass_()
+        self.assertEqual(len(held), 2)
+
+    def test_a_sweep_that_raises_only_logs_and_frees_the_next_window(self):
+        self.sweeping(side_effect=RuntimeError("disk gone"))
+        self.reqs.pass_()                                                 # does not raise
+        logged = self.events("temp_sweep")
+        self.assertEqual((len(logged), logged[0]["meta"]["outcome"]), (1, "failed"))
+        self.assertIn("disk gone", logged[0]["meta"]["why"])
+        self.assertFalse(self.reqs._sweeping)
+
+    def test_a_stopper_that_will_not_start_a_thread_only_logs(self):
+        self.sweeping(return_value=([], []))
+
+        def refuse(fn):
+            raise RuntimeError("can't start new thread")
+        self.occ.stopper = refuse
+        self.reqs.pass_()
+        self.assertEqual([e["meta"]["outcome"] for e in self.events("temp_sweep")], ["failed"])
+        self.assertFalse(self.reqs._sweeping)
+
+    def test_removed_roots_are_logged_and_an_unchanged_kept_set_is_not_logged_twice(self):
+        gone = {"chair": "x1", "generation": 3, "bytes": 5, "files": 2}
+        odd = {"path": "p", "why": "holds 1 link(s) and 0 unreadable entr(ies); not removed"}
+        quiet = {"path": "q", "why": "retired, not yet quiet for 24 h"}
+        sweep = self.sweeping(side_effect=[([gone], [quiet]), ([], [odd, quiet]), ([], [odd, quiet]), ([], [quiet])])
+        for _ in range(4):
+            self.reqs.pass_()
+            self.later()
+        rows = [(e["meta"]["removed_count"], e["meta"]["kept_count"]) for e in self.events("temp_sweep")]
+        self.assertEqual(rows, [(1, 0), (0, 1), (0, 0)])                  # not-yet-quiet is never news; the repeat of `odd` is not logged
+        self.assertEqual(sweep.call_count, 4)
+
+
 class HandoffAlerts(Rig):
     def test_later_activated_and_acked_request_emits_one_superseded_closure_across_restart(self):
         self.busy()
@@ -136,6 +203,53 @@ class HandoffAlerts(Rig):
             self.reqs.pass_()
             evidence.assert_not_called()
             fold.assert_not_called()
+
+    def test_steward_room_never_builds_evidence_or_folds_a_failed_request_but_another_room_does(self):
+        self.busy()
+        filed = self.reqs.file("x1", "self", self.doc())
+        row = self.reqs._update(self.reqs.get(filed["request"]), oc_exchange=True)
+        self.reqs._mark(row, "failed", why="outage")
+        for steward_room, built in ((True, False), (False, True)):         # the second pass is the control: the same record folds
+            with mock.patch.object(steward, "is_steward_room", return_value=steward_room), \
+                    mock.patch.object(requests.handoff_status, "evidence", wraps=requests.handoff_status.evidence) as evidence, \
+                    mock.patch.object(requests.handoff_status, "fold", wraps=requests.handoff_status.fold) as fold, \
+                    mock.patch.object(steward_emit, "emit") as emit:
+                self.reqs.pass_()
+            self.assertEqual((evidence.called, fold.called, emit.called), (built, built, built), steward_room)
+
+    def test_the_alert_pass_asks_for_no_final_response_but_keeps_booted(self):
+        self.busy()
+        filed = self.reqs.file("x1", "self", self.doc())
+        row = self.reqs._update(self.reqs.get(filed["request"]), oc_exchange=True)
+        self.reqs._mark(row, "failed", why="outage")
+        with mock.patch.object(requests.handoff_status, "evidence", wraps=requests.handoff_status.evidence) as evidence:
+            self.reqs.pass_()
+        kinds = evidence.call_args.kwargs["kinds"]
+        self.assertEqual(("final_response" in kinds, "booted" in kinds, "spawn" in kinds), (False, True, True))
+
+    def test_the_alert_is_identical_with_and_without_final_response_rows_in_every_closure_case(self):
+        """handoff_status.fold's `alert` never reads a final_response (only its stage does), so the alert pass can drop that kind."""
+        sha = "a" * 64
+
+        def ev(rowid, name, **meta):
+            return {"id": f"room:{rowid}", "from": "room", "arc": "A", "ts": "2026-12-15T00:00:00Z", "source": {"rowid": rowid},
+                    "meta": {"event": name, "chair": "x1", **meta}}
+        request = {"id": "rq-1", "chair": "x1", "generation": 2, "successor": 3, "state": "failed", "arc": "A"}
+        failed = ev(1, "request_failed", request="rq-1", generation=2)
+        cases = {
+            "open": ([failed], "none-closed"),
+            "recovered": ([failed, ev(2, "spawn", action="resume", generation=3), ev(3, "booted", generation=3)], "recovered"),
+            "reconciled": ([failed, ev(2, "handoff_unreconciled", request="rq-1", generation=2, successor=3, reconciled=True)], "reconciled"),
+            "superseded": ([failed, ev(2, "occupant_activated", request="rq-2", generation=5, predecessor=4, sha256=sha),
+                            ev(3, "request_acked", request="rq-2", kind="handoff", generation=4, sha256=sha)], "superseded"),
+        }
+        replies = [ev(n, "final_response", generation=3) for n in (4, 5, 6)]
+        for name, (events, resolution) in cases.items():
+            with self.subTest(name):
+                full = requests.handoff_status.fold(request, events + replies)["alert"]
+                alert_only = requests.handoff_status.fold(request, events)["alert"]
+                self.assertEqual(full, alert_only)
+                self.assertEqual(full["resolution"] if full["state"] == "closed" else "none-closed", resolution)
 
     def test_unrelated_failure_does_not_build_evidence_but_an_exact_unreconciled_window_does(self):
         self.busy()

@@ -36,6 +36,7 @@ BATCH_CHARS = 4 << 20
 READ_CHARS = 48 << 20
 BUDGET_S = 60.0
 CACHED = 4
+CACHE_BYTES = 16 << 20
 _TIMED_OUT, _CANCELLED = "time budget", "cancelled"      # why a reading stopped before its end
 _PHASES = ("walk_s", "reads_s", "parse_invoke_wait_s", "place_connect_answer_s")   # a receipt's phases, none in another
 _SUMS = (*_PHASES, "fence_nested_s", "fence_in_walk_nested_s", "dirs", "reads", "parse_calls", "parse_files")
@@ -174,6 +175,7 @@ class MapIndex:
         self.budget_s, self.report = budget_s, report
         self._lock = threading.Lock()
         self._cache = collections.OrderedDict()
+        self._cached_bytes = 0
 
     def handlers(self):
         return {"map.overview": self.overview}
@@ -185,10 +187,12 @@ class MapIndex:
             rev = receipt["head"] = args.get("rev") or self.head(ctx)
             key = json.dumps([ctx.arc, rev], sort_keys=True)
             with self._lock:
-                if key in self._cache:
+                cached = self._cache.get(key)
+                if cached is not None:
                     self._cache.move_to_end(key)
-                    receipt = {"head": rev, "cache": "hit"}
-                    return self._cache[key]
+            if cached is not None:
+                receipt = {"head": rev, "cache": "hit"}
+                return json.loads(cached)
             receipt.update(dict.fromkeys(_SUMS, 0))
             return self._read(ctx, rev, key, cancel, receipt)
         finally:
@@ -205,6 +209,23 @@ class MapIndex:
                        off_main_thread=thread is not threading.main_thread())
         self.report(ctx, {name: round(value, 3) if isinstance(value, float) else value
                           for name, value in receipt.items()})
+
+    def _keep(self, key, answer):
+        """Cache `answer` as JSON bytes within CACHED and CACHE_BYTES -> False when it alone is over the byte budget."""
+        # surrogatepass: a lone surrogate in a repository's own names must not fail the reading; json.loads takes it
+        encoded = json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "surrogatepass")
+        if len(encoded) > CACHE_BYTES:
+            return False
+        with self._lock:
+            previous = self._cache.pop(key, None)
+            if previous is not None:
+                self._cached_bytes -= len(previous)
+            self._cache[key] = encoded
+            self._cached_bytes += len(encoded)
+            while len(self._cache) > CACHED or self._cached_bytes > CACHE_BYTES:
+                _, evicted = self._cache.popitem(last=False)
+                self._cached_bytes -= len(evicted)
+        return True
 
     def _read(self, ctx, rev, key, cancel, receipt):
         """-> the revision read now, kept under `key` where it is worth keeping; the receipt is filled as it goes."""
@@ -231,10 +252,7 @@ class MapIndex:
         # asking again may answer better: a cancelled or failed one, and one the time budget cut that relates nothing
         kept = not (built.failed or stopped() == _CANCELLED or (timed_out and not built.relations))
         if kept:
-            with self._lock:
-                self._cache[key] = answer
-                while len(self._cache) > CACHED:
-                    self._cache.popitem(last=False)
+            kept = self._keep(key, answer)
         receipt.update(outcome="failed" if built.failed else "cut" if cut else "ok", cut=cut,
                        listing_cut=built.listing_cut, kept=kept, files=len(files), files_cut=reasons.count(_TIMED_OUT),
                        relations=len(built.relations))

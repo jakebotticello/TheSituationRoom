@@ -1,4 +1,4 @@
-r"""Lane H: a Codex chair the daemon owns, over `codex app-server --stdio` (p5 §7.2).
+r"""codex.py v1.3: a Codex chair the daemon owns, over `codex app-server --stdio` (p5 §7.2).
 
     chair = CodexChair(chair, cwd, room_url, token, judge)
     chair.start(thread_id=None)   validate, spawn, initialize, gate, thread/start or thread/resume
@@ -46,8 +46,9 @@ import time
 import tomllib
 import urllib.parse
 
-from . import config, roles as role_table, rollout, rules, shim, stream_view
-from .adapter import BEST_EFFORT, SUPPORTED, AdapterError, Unsupported
+from . import agenthours, api_keys, auth_mode, config, roles as role_table, rollout, rules, shim, stream_view
+from .adapter import BEST_EFFORT, SUPPORTED, AdapterError, Unsupported, chair_temp
+from .spawn import TEMP_NAMES
 from .transcript import TranscriptTailer
 
 
@@ -283,8 +284,14 @@ def user_plugins(env):
 
 
 def _is_guest(server):
+    """A guest connector entry: the source-checkout form (the adjacent pair `-m room.guest`) or the installed form P23-270 hands out,
+    [<path>\\guest_stdio.py, <guest name>] (exactly those two strings; the launcher's file name is what marks it)."""
     args = server.get("args") if isinstance(server, dict) else None
-    return isinstance(args, list) and any(a == "-m" and b == "room.guest" for a, b in zip(args, args[1:]))
+    if not isinstance(args, list):
+        return False
+    if any(a == "-m" and b == "room.guest" for a, b in zip(args, args[1:])):
+        return True
+    return len(args) == 2 and all(isinstance(a, str) for a in args) and os.path.basename(args[0].replace("\\", "/")).lower() == "guest_stdio.py"
 
 
 def toml_str(s):
@@ -300,22 +307,30 @@ def room_instructions(manifest=MANIFEST):
 CHAIR_MCP = str(pathlib.Path(__file__).resolve().parent / "chair_mcp.py")      # the room's MCP for a chair: a stdio shim (S3b)
 CHAIR_MCP_VARS = ("ROOM_URL", "ROOM_ID", "ROOM_CHAIR", "ROOM_CHAIR_TOKEN")      # forwarded by NAME from the app-server's environment
 CHAIR_MCP_ENV = "[" + ", ".join(f'"{v}"' for v in CHAIR_MCP_VARS) + "]"
+# P54-47: an API-billing chair's app-server keeps its login in memory only. The room sends the key itself (_login_api_key), so a
+# default (file) store would write it, plaintext, over the shared ~/.codex/auth.json the owner's own login and every Subscription room use.
+STORE_KEY, STORE_EPHEMERAL = "cli_auth_credentials_store", "ephemeral"
+API_LOGIN_FAILED = "Codex API-key login failed"      # the one text any login failure becomes: server errors and stderr can echo a key
 
 
-def launch_argv(manifest=MANIFEST, present=None, guests=(), browser=False, plugins=()):
+def launch_argv(manifest=MANIFEST, present=None, guests=(), browser=False, plugins=(), ephemeral=False):
     """The exact argv, one config override per argument. The chair token is NOT here: it rides in the
     environment, forwarded to the room's MCP shim by name (env_vars), so it never reaches argv, a process list or a log. `present`: the server names
     the user's file defines (check_user_config). A server in it that is not in MCP_SERVERS is disabled, a bare-key name only; a
     guest is disabled when it is in `present`, or when `present` is None (a caller with no file read), which disables only guests.
     `browser` (the chair holds the Browser permission): the plugins feature is ENABLED explicitly, every plugin in `plugins` but
-    PLUGIN is switched off, and node_repl stays on in prompt mode. False is the launch every other chair gets, unchanged."""
+    PLUGIN is switched off, and node_repl stays on in prompt mode. False is the launch every other chair gets, unchanged.
+    `ephemeral` (an API-billing launch) adds the in-memory credential store; False adds nothing."""
     argv = [manifest["exe"], "app-server", "--stdio"]
     for f in FEATURES_ON + (("plugins",) if browser else ()):
         argv += ["--enable", f]
     for f in FEATURES_OFF:
         if not (browser and f == "plugins"):
             argv += ["--disable", f]
-    return argv + room_overrides(present, guests, browser, plugins)
+    argv += room_overrides(present, guests, browser, plugins)
+    if ephemeral:
+        argv += ["-c", f'{STORE_KEY}="{STORE_EPHEMERAL}"']
+    return argv
 
 
 def room_overrides(present=None, guests=(), browser=False, plugins=()):
@@ -332,6 +347,8 @@ def room_overrides(present=None, guests=(), browser=False, plugins=()):
         if present is None or name in present:
             argv += ["-c", f"mcp_servers.{name}.enabled=false"]
     argv += ["-c", 'approvals_reviewer="user"',
+             # Filter inherited credentials from tool shells without replacing the user's own exclusion lists.
+             "-c", "shell_environment_policy.ignore_default_excludes=false",
              # S3b: the room's MCP is the stdio shim, which proves the room before the bearer goes. env_vars NAMES the variables
              # the app-server forwards from its own environment (measured, P36-11 D: exactly those, nothing else); the values,
              # the token included, are never in argv.
@@ -695,6 +712,7 @@ class CodexChair:
         self.manifest, self.popen, self.validate = manifest, popen, validate
         self.present, self.guests = None, []                # the user's server names and guest connectors (oc#299), read at each start
         self.base_env = dict(os.environ if env is None else env)
+        self.auth_mode = None                             # room spawns set the launch snapshot; helper clients keep their existing path
         self.rpc, self.thread_id, self.turn_id, self.rollout = None, None, None, None
         self.state, self.failure, self.usage = "gone", None, None
         self._changes = {}                                  # fileChange item id -> complete current snapshot
@@ -724,6 +742,8 @@ class CodexChair:
             self._launch(self.launch_env())
             self.rpc.notify("initialized")
             self._gate_config()
+            self._login_api_key()
+            self._gate_account()
             params = dict(THREAD, cwd=self.cwd, developerInstructions=room_instructions(self.manifest))
             if self.model:
                 params["model"] = self.model
@@ -771,13 +791,43 @@ class CodexChair:
         return dict(self.base_env, ROOM_URL=self.room_url.removesuffix("/mcp"), ROOM_ID=config.PROJECT,
                     ROOM_CHAIR=self.chair, ROOM_CHAIR_TOKEN=self.token)
 
+    def _login_api_key(self):
+        """P54-47: an API-billing chair's login. The room reads the stored key and sends it to THIS app-server over its stdin pipe,
+        where the ephemeral store (_gate_config proved it) keeps it in memory: no env, argv, file or chair-visible surface carries
+        it, and the shared auth.json is never read or written. Every failure is one fixed text, from None: a server error or the
+        stderr tail Rpc.request appends can echo what was sent. Runs at every start, so a resume or a relaunch logs in again."""
+        if self.auth_mode != "api":
+            return
+        try:
+            key = api_keys.KeyStore().for_spawn("codex")
+            self.rpc.request("account/login/start", {"type": "apiKey", "apiKey": key}, timeout=RPC_TIMEOUT_S)
+        except api_keys.KeyStoreError as e:                     # a fixed, key-free explanation by design
+            raise CodexError(str(e)) from None
+        except Exception:                                       # noqa: BLE001 — NoReply, CodexError, OSError: all one text
+            raise CodexError(API_LOGIN_FAILED) from None
+
+    def _gate_account(self):
+        """Check the provider's mode before any thread/turn; never change shared saved auth or echo account data."""
+        if self.auth_mode is None:
+            return
+        try:
+            result = self.rpc.request("account/read", {"refreshToken": False}, timeout=RPC_TIMEOUT_S)
+        except CodexError:
+            raise CodexError("Codex provider authentication could not be checked") from None
+        account = result.get("account") if isinstance(result, dict) else None
+        kind = account.get("type") if isinstance(account, dict) else None
+        expected = {"sub": "chatgpt", "api": "apiKey"}.get(self.auth_mode)
+        if expected is None or kind != expected:
+            raise CodexError("Codex provider authentication does not match the selected billing mode; check Settings > Logins")
+
     def _launch(self, env):
         """A fresh app-server and its initialize handshake. A handshake with no reply gets ONE more app-server (cc10,
         oc g57 room:39970): at the 12:50Z restart cxc2's resume hung here and the REV seat stayed down unseen
         (room:39189). Nothing is committed before initialize answers, so the retry doubles nothing; every later step,
         thread/resume included, still fails once. The silent one is said as retrying, never as gone (g58 40065)."""
         for last in (False, True):
-            self.rpc = Rpc(launch_argv(self.manifest, self.present, self.guests, self.browser, self.plugins),
+            self.rpc = Rpc(launch_argv(self.manifest, self.present, self.guests, self.browser, self.plugins,
+                                       ephemeral=self.auth_mode == "api"),
                            env, self.cwd, self._notify, self._request,
                            popen=self.popen, on_exit=self._exited, track=self.track)
             try:
@@ -840,6 +890,10 @@ class CodexChair:
 
     def _gate_config(self):
         cfg = (self.rpc.request("config/read", {"cwd": self.cwd, "includeLayers": True}) or {}).get("config") or {}
+        if self.auth_mode == "api" and cfg.get(STORE_KEY) != STORE_EPHEMERAL:       # before any key is read or sent (P54-47)
+            got = cfg.get(STORE_KEY)
+            raise CodexError(f"effective {STORE_KEY} must be {STORE_EPHEMERAL!r} for an API-billing launch, got "
+                             f"{got if isinstance(got, str) and len(got) <= 20 else type(got).__name__!r}")
         if cfg.get("approvals_reviewer") != "user":
             raise CodexError(f"effective approvals_reviewer must be 'user', got {cfg.get('approvals_reviewer')!r}")
         features = cfg.get("features") or {}
@@ -1932,11 +1986,25 @@ class Fleet:
                     check_schema(self.manifest)
                     self._schema_ok = True
 
+    def drop_exited(self):
+        """Forget each started chair whose app-server a poll shows exited, so it and all it holds can be freed. Every reader of
+        `started` already skips an exited one. A chair still running, or with no app-server to poll, is kept."""
+        with self._lock:
+            self.started = [c for c in self.started if c.rpc is None or c.rpc.proc.poll() is None]
+
     def stop_all(self):
         with self._lock:
             started, self.started = list(self.started), []
         for c in started:
             c.stop()
+
+
+def _temp_echo(temp, chair):
+    """The spawn echo's word on the chair's temp redirect: what the app-server's own base environment carries, or why none was made."""
+    if "env" not in temp:
+        return {"skipped": temp["skipped"]}
+    env = getattr(chair, "base_env", None) or {}
+    return {"names": [name for name in TEMP_NAMES if name in env], "dir": env.get("TEMP")}
 
 
 class CodexAdapter:
@@ -1946,7 +2014,7 @@ class CodexAdapter:
     wake_busy = "steer"                       # G50: a busy, quiet chair is reached by turn/steer, never a second turn/start
     resumes_at_boot = True         # its app-server dies with the daemon that owns its stdio; its thread does not
     SPAWN_MODES = ("fresh", "resume")
-    TAILER = TranscriptTailer(rollout.compact_line)      # the tile's reader: the thread's own rollout
+    TAILER = TranscriptTailer(rollout.compact_line, raw_call_id=rollout.raw_call_id)
 
     @staticmethod
     def transcript_of(row, store, log=None):
@@ -2020,9 +2088,16 @@ class CodexAdapter:
             self._emit(chair, method, params, req.generation)
             if view is not None:
                 show_screen(view, chair, method, params, req.generation)
+        temp = chair_temp(req)                               # the app-server and every process it starts get the chair's own temp root
+        try:
+            billing, child_env = auth_mode.ModeStore().for_launch("codex", dict(os.environ, **temp.get("env", {})))
+        except (auth_mode.ModeError, api_keys.KeyStoreError) as e:
+            raise AdapterError(str(e)) from None
+        env = {"env": child_env} if billing == "api" or "env" in temp else {}
         c = f.factory(self.chair, cwd, f"{req.origin}/mcp", req.token, judge, on_event=on_event,
                       manifest=manifest, validate=False, model=model, title=self._title(req.generation),
-                      browser=bool(f.browser_of(self.chair)), **track)
+                      browser=bool(f.browser_of(self.chair)), **track, **env)
+        c.auth_mode = billing
         c.screen = view
         if f.current is not None:
             c.is_current = lambda: f.current(self.chair, req.generation)
@@ -2040,6 +2115,7 @@ class CodexAdapter:
                 if isinstance(e, CodexError):
                     raise AdapterError(str(e)) from e
                 raise
+            f.drop_exited()                                  # a dead predecessor the room vacated without a stop goes here
             with f._lock:
                 f.started.append(c)
         finally:
@@ -2052,6 +2128,7 @@ class CodexAdapter:
                  "exe": {"path": manifest["exe"],       # the binary this generation launched (vendors.py)
                          "sha256": manifest["exe_sha256"]},
                  "workspace": cwd, "pid": c.rpc.proc.pid if c.rpc else None, "rollout": c.rollout,
+                 "temp": _temp_echo(temp, c), "auth_mode": billing,
                  "at": config.wh_stamp()}, c)
 
     def _title(self, generation):
@@ -2128,6 +2205,7 @@ class CodexAdapter:
         rc = h.rpc.proc.poll() if h.rpc else None
         if h.rpc and rc is None:
             raise AdapterError(f"{self.chair}: the app-server (pid {h.rpc.proc.pid}) did not exit")
+        self.fleet.drop_exited()
         return {"stopped": h.thread_id, "pid": h.rpc.proc.pid if h.rpc else None, "rc": rc}
 
     def exited(self, handle):
@@ -2183,7 +2261,17 @@ def _item_event(chair, method, params, base, meta):
         return []
     meta = dict(meta, event="item", item=item.get("type"), item_id=item.get("id"), turn=params.get("turnId"))
     meta.update({name: item[key] for key, name in ITEM_META if item.get(key) is not None})
-    return [dict(base, kind="say", body=body(item), meta=meta)]
+    ms = agenthours._ms(item.get("durationMs"))     # P54-19: a command's or MCP call's run time, only when it is a usable one
+    if ms is not None:
+        meta["duration_ms"] = ms
+    rows = [dict(base, kind="say", body=body(item), meta=meta)]
+    # P54-19c: a long command or MCP call also gets the room's own row, which a chair can search; meta above it cannot.
+    tool = {"commandExecution": "commandExecution",
+            "mcpToolCall": f"mcp__{item.get('server')}__{item.get('tool')}"}.get(item.get("type"))
+    timed = agenthours.tool_time(chair, tool, item.get("id"), ms) if tool else None
+    if timed:
+        rows.append(dict(base, frm="room", to=["room"], kind="system", **timed))
+    return rows
 
 
 def _mediated_event(chair, method, params, base, meta):
@@ -2360,7 +2448,8 @@ def room_events(chair, method, params, generation=None):
     Only finished items, turn boundaries and the vendor's errors are logged. Streaming deltas (most of the wire), reasoning (empty on
     0.154.0), usage and MCP startup are not: they would bury the log. Status changes are the roster row's state.
     `to` is the chair itself, never `room`: the log refuses an empty `to`, and `bridge.unread` skips an event
-    from the chair, so the chair's own output is on the log and in its tile and is nobody's mail."""
+    from the chair, so the chair's own output is on the log and in its tile and is nobody's mail. The one exception is
+    the `tool_time` row (P54-19c), the room's own to `room`, as the posttool door writes it."""
     make = EVENTS.get(method)
     meta = {"vendor": "codex", "chair": chair}
     if generation is not None:

@@ -26,12 +26,18 @@ import threading
 import time
 
 from . import guests as guests_mod
+from pushbroker import fetch as broker_fetch, policy as broker_policy
 from . import steward_judge as sj
 from . import runner as runner_mod
 from . import roles as role_table
-from . import anchor, approval_overrule, arcid, batches, board, bridge, canon, cmdtab, codeboard_model, codeboard_tools, commands, config, db, dbmeasure, deletes, directives, fable, feed, hidden_seats, huddle, ledger, ledger_room, letters_out, lifecycle, lists, memory, memsize, models, phase_check, progress, prune_rules, push_bundle, receipts, registry, requests, reviews, roomconfig, roots_census, second_read, seatreg, shim, steward, steward_emit, steward_export, steward_link, steward_push, steward_seat, steward_start, steward_topbar, telegram, titles, trash, transcript, vendors, walk, worktrees
+from . import mode as room_mode      # P23-267: the tool's op=mode names the three modes by this one list
+from . import agenthours, anchor, approval_overrule, arcid, batches, board, bridge, canon, cmdtab, codeboard_model, codeboard_tools, commands, config, db, dbmeasure, deletes, directives, fable, feed, hidden_seats, hoursbackfill, hourscache, hourscodex, huddle, ledger, ledger_room, letters_out, lifecycle, lists, memory, memsize, models, phase_check, progress, prune_rules, push_bundle, receipts, registry, requests, reviews, roomconfig, roots_census, seatedhours, second_read, seatreg, shim, steward, steward_emit, steward_export, steward_link, steward_push, steward_seat, steward_start, steward_topbar, telegram, titles, trash, transcript, vendors, walk, worktrees
+from . import handoff_temp
+from . import jake_say
+from . import manual
 from .desk import ASK_LOCK, DECISION, ITEM_RE, answered, ask_type as ask_type_of, item_tags, parse_ask, retag
 from .spawn import chair_of, key, parse, prev    # the occupant formats have one owner (occ `_75` #1)
+from .store import utc_now
 
 PROTOCOL_FALLBACK = "2025-06-18"
 BODY_CAP = 2000
@@ -42,7 +48,7 @@ PREV_RE = re.compile(CHAIR + r"\.prev")              # a chair's predecessor, wh
 REVOKED = "_revoked"                                  # chair_tokens.json: tokens that grant nothing any more
 FRAME_INPUT = ("click", "type", "key")                 # the frame ops that act on a page; type and key are the Steward room's only
 FRAME_REF = re.compile(r"(?:room:)?([0-9]{1,12})")
-_RESET_LOCK = threading.Lock()        # runner op submit of broker_reset_room: checking an approval and spending it is one step
+_ADMIN_LOCK = threading.Lock()        # runner op submit of an admin verb (reset, move): checking an approval and spending it is one step
 FRAME_WHY_CAP = 300
 FRAME_AUTHORITY = "standing G90 order (owner message 879516 in tsar, G90 879949)"
 CLAIMS = "_stop_claims"                               # and the receipts of stops claimed and not yet settled (oc#23)
@@ -290,6 +296,15 @@ def _echoes(endpoint, receipt, answer, named=None):
     if endpoint == "git":                                  # S7b: the op repeated, a ran result with git's exit code, an ambiguous one with its reason
         if any(answer.get(k) != v for k, v in (named or {}).items()):
             return False
+        if answer.get("op") == "fetch":
+            if answer.get("outcome") == "unknown":
+                return isinstance(answer.get("reason"), str)
+            try:
+                held = broker_fetch.summary(answer.get("fetch"))
+            except broker_policy.Refused:
+                return False
+            if (answer.get("outcome") == "ran") != (held["import_status"] == "verified"):
+                return False
         return (answer.get("outcome") == "ran" and answer.get("exit") == 0) or (answer.get("outcome") == "ambiguous" and isinstance(answer.get("reason"), str))
     if endpoint == "say":
         return answer.get("outcome") in ("ok", "refused", "unknown") and isinstance(answer.get("detail"), str)
@@ -351,7 +366,7 @@ CREATE_ARGS = ("display_name", "project_dir", "canon_foundation", "arc", "scaffo
                "owner", "repo", "git_name", "git_email", "gh_confirm", "account", "roster", "desk_grants", "guest", "guest_thread", "oc_vendor")      # P46-13: the Create form's every field; a test pins this equal to switchboard_steward.CREATE_FIELDS
 CREATE_STRINGS = ("canon_foundation", "arc", "owner", "repo", "git_name", "git_email", "account", "guest", "guest_thread", "oc_vendor")
 CREATE_LISTS = ("roster", "desk_grants")
-REGISTRY_ARGS = {"hide": ("hidden",), "configure": ("display_name", "canon_foundation"), "move_home_undo": ("home",),
+REGISTRY_ARGS = {"hide": ("hidden",), "configure": ("display_name", "canon_foundation"), "move_home_undo": ("home",), "mode": ("mode",),
                  "create": CREATE_ARGS, "discard": ("create_id",), "resume": ("create_id",)}      # the registry ops' own fields beside the common four; resume has no adopt (the owner's own pass)
 CREATE_TARGET = "registry"      # a create names no existing room: its receipt digest and records carry this, and the echo carries the new id
 CREATE_OUTCOMES = ("failed", "running", "waiting", "paused", "green")      # create_flow.outcome's words
@@ -396,6 +411,8 @@ def _lifecycle_want(op, a):
         _create_types(want)
         return want
     want = {key: a.get(key) for key in REGISTRY_ARGS.get(op, ())}
+    if op == "mode" and want["mode"] not in room_mode.MODES:      # a value that is not one of the three (a list or null included) is refused by name, before any receipt or call
+        raise ToolError(f"room_lifecycle: mode takes mode: one of {list(room_mode.MODES)}, got {want['mode']!r}")
     if op == "hide" and type(want["hidden"]) is not bool:
         raise ToolError("room_lifecycle: hide takes hidden: true or false")
     if op == "move_home_undo" and not (isinstance(want["home"], str) and os.path.isabs(want["home"])):
@@ -437,6 +454,9 @@ def _reconcile(op):
     if op == "stop":
         return ("read rooms for the room: stopped true with its stopped_why is the fresh six-check state, which settles the room's current state only; "
                 "this receipt stays pending and is never replayed (status carries no stopped proof)")
+    if op == "mode":
+        return ("read that room's mode with room_state (its export carries the mode; lifecycle status carries none); "
+                "this receipt stays pending and is never replayed or reapplied")
     return "read status"
 
 
@@ -606,6 +626,10 @@ def _lifecycle_echoed(op, room, receipt, answer, want=None):
         return isinstance(row, dict) and row.get("id") == room and result.get("stopped") is True and isinstance(result.get("proof"), str) and bool(result["proof"])
     if op == "hide":
         return isinstance(row, dict) and row.get("id") == room and row.get("hidden") is want["hidden"]
+    if op == "mode":      # the room's own stored read-back: the mode asked for, read from its file (source state), never a default or an error read
+        stored = result.get("mode")
+        return (isinstance(row, dict) and row.get("id") == room and isinstance(stored, dict)
+                and stored.get("mode") == want["mode"] and stored.get("source") == "state")
     if op == "configure":
         return (isinstance(row, dict) and row.get("id") == room and row.get("display_name") == want["display_name"].strip()
                 and _foundation_echoed(want["canon_foundation"], row.get("canon_foundation"))
@@ -671,6 +695,13 @@ def _addresses(to, tool, sender=None):
     if bad:
         raise ToolError(f"{tool}: not an address: {bad}; use room, jake, @ROLE, a chair/instance, or <chair>.prev")
     return to
+
+
+def _refuse_unavailable(tool, to):
+    """`cinder` is an address this build does not carry: a say or ask to it is refused by name, never recorded as a message to a
+    chair nobody holds (D12). A literal here, on purpose: the refusal must not depend on a config word."""
+    if "cinder" in to:
+        raise ToolError(f"{tool}: cinder is not available")
 
 
 def qualified_targets(to, tool, guests=None, occupancy=None):
@@ -842,15 +873,18 @@ def log_page(store, a, arc=None):
         was = f"cursor from boot {boot}" if boot else "since without boot"
         raise ToolError(f"log: {was}, room is now {store.boot_id}: that cursor means nothing here. since=0 "
                         f"starts at this boot's oldest event, so narrow with q, from or kind, then page with "
-                        f"since=<cursor> and boot={store.boot_id}")
+                        f"since=<cursor> and boot={store.boot_id}; a page can be empty with more=true, so keep paging")
     if not any(k in a for k in ("since", "from", "kind", "q")):
         return _log_tail(store, limit, arc, alarms=True)      # oc U7: a bare call is "what just happened", never the whole replay
-    end = store.seq                           # read BEFORE the walk: an empty page may not skip what lands during it
-    evs = store.events_since(since, limit=limit + 1, arc=arc, frm=_resolve(_opt_str(a, "from", "log")),
-                             kind=_opt_str(a, "kind", "log"), q=_opt_str(a, "q", "log"))
-    page = _page(evs, limit, alarms=True)     # one past the limit, so `more` is known rather than guessed
-    cursor = page[-1]["seq"] if page else end
-    return {"boot_id": store.boot_id, "events": page, "cursor": cursor, "more": len(evs) > len(page)}
+    evs, scanned_to, scan_more = store.events_scan(
+        since, limit=limit + 1, arc=arc, frm=_resolve(_opt_str(a, "from", "log")), kind=_opt_str(a, "kind", "log"),
+        q=_opt_str(a, "q", "log"))
+    page = _page(evs, limit, alarms=True)     # one past the limit, so a cut page is known rather than guessed
+    if len(evs) > len(page):                  # the limit or the byte cap cut it: resume after the last match returned
+        return {"boot_id": store.boot_id, "events": page, "cursor": page[-1]["seq"], "more": True}
+    # Every match found is in the page. The scan's window is the whole read: its end is the cursor, the head read before the walk
+    # when it reached the head, so an empty complete page skips nothing that lands during it. A partial scan may be empty.
+    return {"boot_id": store.boot_id, "events": page, "cursor": scanned_to, "more": scan_more}
 
 
 def _log_tail(store, limit, arc=None, alarms=False):
@@ -885,37 +919,42 @@ def board_show(store, arc, a):
 _BOARD_ADD = threading.Lock()
 
 
-def board_write(log, store, who, arc, a, generation=None):
+def board_write(log, store, who, arc, a, generation=None, oc=False):
     """A board change, in the log (Phase 4 row 3), for a chair or a guest (oc#229): `who` is the verified principal. The
-    rules are board.check's: a defer or skip without a home and a trigger is refused by name."""
+    rules are board.check's: a defer or skip without a home and a trigger is refused by name. `oc`: that chair holds OC on
+    this arc, the only holder of a temp_blocker (P23-269 S3a); board.temp_rules judges the temp fields against the stored row.
+    A guest's caller refuses them before it gets here."""
     op, key = a.get("op"), _opt_str(a, "key", "board")
     reads = [k for k in ("owner", "last", "arc") if k in a]
     if reads:
         raise ToolError(f"board: {', '.join(reads)} belong to show; {op} does not take them")
-    wrong = [f for f in board.FIELDS if f in a and not isinstance(a[f], str)]
+    wrong = [f for f in board.FIELDS + board.TEMP_FIELDS if f in a and not isinstance(a[f], str)]
     if wrong:
         # board.check drops a non-string field, so without this the item would be recorded WITHOUT it, silently.
         raise ToolError(f"board: {', '.join(wrong)} must be text")
-    item = {f: a[f] for f in board.FIELDS if f in a}
+    item = {f: a[f] for f in board.FIELDS + board.TEMP_FIELDS if f in a}
     try:
         if op == "add":
             if key:
                 raise board.BoardError("add makes a new item: the room names its key")
+            extra = board.temp_rules(op, item, None, who, oc)
             with _BOARD_ADD:      # the count and the append are one step: two adds from one chair never share a key (P37-3 F5)
                 key = board.next_key(store, who)
-                ev = board.record(log, store, who, arc, op, key, item, owner=who, generation=generation)
+                ev = board.record(log, store, who, arc, op, key, item, owner=who, generation=generation, **extra)
         else:
             # a key whose item lives in another arc is unknown here: this arc's chair never moves another project's item (P37-3 F4).
             # The item's arc is its project AS build_board folds it (the first event's, moved only by an authoritative add or import),
             # never any one event's: a local move an old write left on a foreign key must not make it ours (revw 856668, 856962).
+            found = None
             if op in board.OPS and key:
                 found = next((it for b in board.build_board(board.events(store))["boards"] for it in b["items"] if it["key"] == key), None)
                 if found is None or found.get("project") != arc:
                     raise board.BoardError(f"{op}: unknown board key {key!r}")
-            ev = board.record(log, store, who, arc, op, key, item, owner=who, generation=generation)
+            extra = board.temp_rules(op, item, found, who, oc)
+            ev = board.record(log, store, who, arc, op, key, item, owner=who, generation=generation, **extra)
     except board.BoardError as e:
         raise ToolError(f"board: {e}") from e
-    return {"id": ev["id"], "op": op, "key": key}
+    return {"id": ev["id"], "op": op, "key": key, **extra}
 
 
 def _ask_item(item):
@@ -982,7 +1021,7 @@ def roster_view(store):
     test chair, a quiet undeclared seat) is not a chair here either, so `status` and the tiles never disagree (cc1 room:8373)."""
     roster = list(store.roster or [])
     return ([{k: r.get(k) for k in ("chair", "arc", "status", "state", "activity", "presence", "generation", "unread",
-                                    "handoff", "declared", "team", "team_label", "lead")} for r in roster if not r.get("hidden")],
+                                    "handoff", "declared", "team", "team_label", "lead", "idle_busy", "idle_suspended")} for r in roster if not r.get("hidden")],
             [{"chair": r.get("chair"), "why": r.get("hidden_why")} for r in roster if r.get("hidden")])
 
 
@@ -990,9 +1029,10 @@ class Room:
     """The tool surface. One instance per daemon; `chair` comes from the verified request."""
 
     TOOLS = {
-        "phase": {"description": "Read the DB phase ledger (show/history, optional as-of cursor). show alone takes phase_id and/or item_id and returns just that phase or item with its evidence. Only the verified current OC on this room's arc may import, add_phase, remove_phase, renumber, add_item, update, hold, cutover or render. An update takes item_id, set (any of name, description, acceptance, board_keys, phase_id, state, home, trigger), expected_row_version (the row's version from ledger_query, required, instead of expected_version) and, when it changes acceptance or phase_id on a checked or deferred row, evidence_effect invalidate|keep; ledger_update is the same op for the reconcile lease. Moving a deferred row back to open (state open) keeps the deferral in history. Mutations require expected_version (update: expected_row_version), evidence (what you checked) and authority room refs: a message of the owner's, a note on this arc (mcp__room__note returns its id) or a goals or orders directive event, as [\"room:N\"]; a refusal names the current version. request_id is optional: the room makes one and echoes it, and a given one dedupes a retry. Required per op. add_phase: phase_id (top level or inside fields), fields {name, description optional}. add_item: phase_id, item_id P<phase>-N, fields {name, description, acceptance, board_keys like orch#380}. update: item_id, set, expected_row_version. hold: phase_id, held. remove_phase: phase_id (an empty, unheld phase only). renumber: phase_id, new_phase_id (an empty, unheld phase moved to a free number; items never move with it). cutover: dispositions. An evidence_effect that does not apply is ignored and echoed as not applied. A ledger with no phases and no rulings is cut over by its first write. Until the one cutover op is done an uncut ledger refuses every phase write but the cutover (import and render are outside that rule). The cutover (dispositions: [{phase_id, action}], [] when no status changes) names exactly each phase whose status the rows change: one the rows pass that no legacy ruling did takes pass|hold; one a legacy ruling passed that the rows do not (open or no rows) takes reopen|hold. After it a phase passes by itself, as a system pass row, when it has rows and every one is checked or deferred and it is not held, and an edit that breaks that reopens it with a system row; hold (phase_id, held true|false) keeps a phase open. API.passed contains effective current passes only. The old amend, check, defer, undefer, pass and reopen ops have ended and refuse by name. Import names a reviewed scratch manifest and hash; rendering names a DB version.",
-                  "properties": {"op": {"type": "string", "enum": ["show", "history", "import", "add_phase", "remove_phase", "renumber", "add_item", "update", "hold", "cutover", "render"]},
-                                 "new_phase_id": {"type": "integer"},
+        "phase": {"description": "Read the DB phase ledger (show/history, optional as-of cursor). show alone takes phase_id and/or item_id and returns just that phase or item with its evidence. Only the verified current OC on this room's arc may import, add_phase, remove_phase, renumber, add_item, update, hold, add_milestone, close_milestone, cutover or render. An update takes item_id, set (any of name, description, acceptance, board_keys, phase_id, state, home, trigger), expected_row_version (the row's version from ledger_query, required, instead of expected_version) and, when it changes acceptance or phase_id on a checked or deferred row, evidence_effect invalidate|keep; ledger_update is the same op for the reconcile lease. Moving a deferred row back to open (state open) keeps the deferral in history. Mutations require expected_version (update: expected_row_version), evidence (what you checked) and authority room refs: a message of the owner's, a note on this arc (mcp__room__note returns its id) or a goals or orders directive event, as [\"room:N\"]; a refusal names the current version. request_id is optional: the room makes one and echoes it, and a given one dedupes a retry. Required per op. add_phase: phase_id (top level or inside fields), fields {name, description optional}. add_item: phase_id, item_id P<phase>-N, fields {name, description, acceptance, board_keys like orch#380}. update: item_id, set, expected_row_version. hold: phase_id, held. add_milestone: phase_id (the start: an existing phase after the newest milestone's start), fields {name}; the first milestone op writes out the implicit open Milestone 1 (id 1, from phase 0) and the answer echoes the whole stored list; a milestone owns the phases from its start to the next one's. close_milestone: milestone (its id), closed true|false; a closed milestone stays selectable and is never the default. remove_phase: phase_id (an empty, unheld phase only). renumber: phase_id, new_phase_id (an empty, unheld phase moved to a free number; items never move with it). cutover: dispositions. An evidence_effect that does not apply is ignored and echoed as not applied. A ledger with no phases and no rulings is cut over by its first write. Until the one cutover op is done an uncut ledger refuses every phase write but the cutover (import and render are outside that rule). The cutover (dispositions: [{phase_id, action}], [] when no status changes) names exactly each phase whose status the rows change: one the rows pass that no legacy ruling did takes pass|hold; one a legacy ruling passed that the rows do not (open or no rows) takes reopen|hold. After it a phase passes by itself, as a system pass row, when it has rows and every one is checked or deferred and it is not held, and an edit that breaks that reopens it with a system row; hold (phase_id, held true|false) keeps a phase open. API.passed contains effective current passes only. The old amend, check, defer, undefer, pass and reopen ops have ended and refuse by name. Import names a reviewed scratch manifest and hash; rendering names a DB version.",
+                  "properties": {"op": {"type": "string", "enum": ["show", "history", "import", "add_phase", "remove_phase", "renumber", "add_item", "update", "hold", "cutover", "render",
+                                                                        "add_milestone", "close_milestone"]},
+                                 "new_phase_id": {"type": "integer"}, "milestone": {"type": "integer"}, "closed": {"type": "boolean"},
                                  "cursor": {"type": "integer"}, "phase_id": {"type": "integer"},
                                  "item_id": {"type": "string"}, "fields": {"type": "object"}, "set": {"type": "object"},
                                  "evidence_effect": {"type": "string", "enum": ["invalidate", "keep"]},
@@ -1023,10 +1063,14 @@ class Room:
                                "nobody but you) | huddle (the owner and the chairs they ticked, minus you; a non-member is refused) "
                                "| a chair or relay instance | phone (the owner's Telegram chat; an OC only, alone) | desktop (a Windows toast on the owner's desktop; an OC only, alone; refused while the frame is not polling). "
                                f"A local chair or live guest also accepts name@{config.ROOM_TAG}; one name@<another room's tag> alone is "
-                               "queued as a letter through the switchboard (never delivered on the echo); @ROLE@tag is refused.",
+                               "queued as a letter through the switchboard (never delivered on the echo); @ROLE@tag is refused. "
+                               "A say to jake is refused as a routine wrap-up (SOP #1: your turn-end reply already shows in his "
+                               "Conversation pane) unless it cites a message of his to you in refs, or carries alert=true (an urgent "
+                               "alert; to jake only). A decision goes through ask.",
                 "properties": {"to": {"type": ["string", "array"]}, "body": {"type": "string"},
                                "kind": {"type": "string", "enum": list(SAY_KINDS)},
                                "refs": {"type": "array", "items": {"type": "string"}},
+                               "alert": {"type": "boolean"},
                                "command_id": {"type": "string"}},
                 "required": ["to", "body"]},
         "ask": {"description": "Ask for a decision. items: lines like 'D1: text' or 'A1: text'; an item may add one line "
@@ -1058,7 +1102,9 @@ class Room:
                                   "result, as the anchor card where its sources are unchanged and whole where a source "
                                   "changed, is unapplied, or this is every third anchor (index plus all five subject bodies). "
                                   "Each doc says card or full, its current SHA256 and "
-                                  "whether it changed since your boot manifest. A changed doc is served, not refused.",
+                                  "whether it changed since your boot manifest. A changed doc is served, not refused. "
+                                  "`manual` is your instruction-manual list (P57-3), whole and current, with the entries file's "
+                                  "sha256 in its heading; read it too and name it in your report.",
                    # A full (third) anchor is ~66 KB; Claude Code spills a tool result past its default size to a file the OC
                    # cannot read (orch#109, measured with a stub MCP, room:620944). 200000 returned it inline and whole.
                    "meta": {"anthropic/maxResultSizeChars": 200000},
@@ -1069,8 +1115,9 @@ class Room:
                                "seq of THIS boot (boot_id): to page on, pass since=<cursor> AND boot=<boot_id>. A "
                                "cursor from another boot is refused, since seq restarts at every boot. since=0 starts "
                                "at this boot's OLDEST event (the whole log is replayed first): narrow with q, from or "
-                               "kind rather than paging up from there. A page ends at whole events near 16 KB; `more` "
-                               "says there is a next page.",
+                               "kind rather than paging up from there. A call examines a bounded stretch of the log, so "
+                               "a page can be EMPTY with more=true: keep paging with the cursor. A page ends at whole "
+                               "events near 16 KB; `more` says there is a next page.",
                 "properties": {"since": {"type": "integer"}, "boot": {"type": "string"}, "from": {"type": "string"},
                                "kind": {"type": "string"}, "q": {"type": "string"},
                                "limit": {"type": "integer"}}, "required": []},
@@ -1081,14 +1128,25 @@ class Room:
                                   "key and per meta.event, the Store's arrays, each fold, a gc census, the unattributed rest); "
                                   "aggregates only, a few seconds of CPU, ask rarely. "
                                   "threads=true adds this process's live threads: name, native_id and daemon flag only, so a "
-                                  "per-thread CPU reading can be joined by native_id.",
-                   "properties": {"db": {"type": "boolean"}, "mem": {"type": "boolean"}, "threads": {"type": "boolean"}},
+                                  "per-thread CPU reading can be joined by native_id. "
+                                  "desk=true adds the Desk fold's shadow tally (desk_fold, desk_shadow), their two error lines, "
+                                  "and now and cursor to bind the sample; counters only, no ask text. "
+                                  "idle=true adds the idle watch's cached complete scan: first blocker, continuous eligibility "
+                                  "timer and stop claim (acceptance is not a proven asynchronous stop). No policy evaluation.",
+                   "properties": {"db": {"type": "boolean"}, "mem": {"type": "boolean"}, "threads": {"type": "boolean"},
+                                  "desk": {"type": "boolean"}, "idle": {"type": "boolean"}},
                    "required": []},
+        "memory_roots": {"description": "On-demand stage-1 sizing of fixed daemon data roots. Aggregates only, "
+                                        "5 seconds/250000 edges and objects, short nonblocking owner locks. "
+                                        "Lower bounds with first-root attribution; overlaps Store accounting. "
+                                        "JSON values excluded. No status/mem, GC or historical residual reconciliation.",
+                         "properties": {}, "required": []},
         "board": {"description": "The project board, in the room log. op: add (lede, summary) | done | defer | "
                                  "skip (both need home and trigger) | claim | verify, each naming the item's key but add; "
-                                 "or show, which only reads: your arc's board by section (owner, last, arc optional).",
+                                 "or show, which only reads: your arc's board by section (owner, last, arc optional). "
+                                 "temp_path (an outside path this item leaves; the OC's temp_blocker says why) keeps done and skip refused while it exists.",
                   "properties": {"op": {"type": "string", "enum": [*board.OPS, "show"]}, "key": {"type": "string"},
-                                 **{f: {"type": "string"} for f in board.FIELDS},
+                                 **{f: {"type": "string"} for f in board.FIELDS + board.TEMP_FIELDS},
                                  "owner": {"type": "string"}, "last": {"type": "integer"}, "arc": {"type": "string"}},
                   "required": ["op"]},
         "title": {"description": "Set your OWN chair's title: one line, at most 120 characters; \"\" clears it. It is the "
@@ -1097,20 +1155,22 @@ class Room:
         "wrap": {"description": "Only for a predecessor holding a handoff lease: end the lease. Your credential stops "
                                 "working and your process is stopped.",
                  "properties": {}, "required": []},
-        "review": {"description": "Record a review on the Reviews card (oc#72). op request: review_id, subject, paths "
+        "review": {"description": "Record a review request or its result (oc#72). op request: review_id, subject, paths "
                                   "[{path, sha}] (the sha256 of the bytes to be reviewed), reviewer/model optional; each "
                                   "path is then DUE. op result: the same review_id, status pass|object|declined, and the "
-                                  "paths [{path, sha}] it covers, each one the request named; ref optional (room:N).",
-                   "properties": {"op": {"type": "string", "enum": ["request", "result"]},
+                                  "paths [{path, sha}] it covers, each one the request named; ref optional (room:N). "
+                                  "op due (only op): read-only, the due rows for your arc (seat is the requester, "
+                                  "request the request's room id).",
+                   "properties": {"op": {"type": "string", "enum": ["due", "request", "result"]},
                                   "review_id": {"type": "string"}, "subject": {"type": "string"},
                                   "paths": {"type": "array", "items": {"type": "object"}},
                                   "status": {"type": "string", "enum": ["pass", "object", "declined"]},
                                   "reviewer": {"type": "string"}, "model": {"type": "string"},
                                   "ref": {"type": "string"}},
-                   "required": ["op", "review_id", "paths"]},
-        "fable": {"description": "QCA only (oc#186, oc#188): decide the Fable review queue; the room runs the reviewer, never "
-                                 "a chair. op list: the code main's moves changed that no review or decline of its current "
-                                 "bytes discharges, each with sha, seat (its author) and decided (an open decision's id). op "
+                   "required": ["op"]},
+        "fable":{"description": "QCA only (oc#186, oc#188): decide the Fable review queue; the room runs the reviewer, never "
+                                 "a chair. op list: the code and canon main's moves changed that no review or decline of its "
+                                 "current bytes discharges, each with sha, seat (its author) and decided (an open decision's id). op "
                                  "approve: path and sha as list shows them, and optionally focus (one line, at most 300 "
                                  "characters, for the reviewer); the room reviews those bytes headless and says the review "
                                  "to you and the author. op decline: path, sha and reason; the room records it. A failure, "
@@ -1158,7 +1218,9 @@ class Room:
                                 "and it takes effect at the seat's next spawn). op start: name of a vacant existing "
                                 "managed seat; launches a fresh generation. op stop: name, exact observed generation, "
                                 "optional force bool; default refuses busy/in-flight/approval-pending, force may stop "
-                                "those but never a handoff or another generation. op recover: name, exact observed generation, "
+                                "those but never a handoff or another generation. op busy: name, generation and busy bool; "
+                                "LEAD marks its own team's ENG seat exempt from idle timeout, OC may manage the mark on its arc; "
+                                "busy=false clears it. This does not change vendor state. op recover: name, exact observed generation, "
                                 "action fresh|resume (oc#218); releases a seat only on PROOF its process is gone (never on "
                                 "silence or state), then starts it; a refusal names why. op cancel_handoff: name; withdraws that seat's handoff request that has not activated, else stops its "
                                 "unactivated candidate; with neither it is a 409, and it never closes a lease. Stop is asynchronous; remove waits "
@@ -1175,11 +1237,12 @@ class Room:
                                 "(refused by name for any other seat; not an OC's own or OC-role seat). op team: name and "
                                 "team (a team id, or null to take the seat off its team); add also takes team. Only an "
                                 "ENG or LEAD seat is on a team, on its own arc, one LEAD per team.",
-                 "properties": {"op": {"type": "string", "enum": ["add", "remove", "restore", "roles", "models", "start", "stop", "recover", "cancel_handoff", "permission", "mods", "mail", "stream", "rename", "team"]},
+                 "properties": {"op": {"type": "string", "enum": ["add", "remove", "restore", "roles", "models", "start", "stop", "recover", "cancel_handoff", "permission", "mods", "mail", "stream", "rename", "team", "busy"]},
                                 "name": {"type": "string"}, "to": {"type": "string"},
                                 "generation": {"type": "integer"},
                                 "action": {"type": "string", "enum": ["fresh", "resume"]},
                                 "force": {"type": "boolean"},
+                                "busy": {"type": "boolean"},
                                 "vendor": {"type": "string", "enum": list(models.vendors())},   # registered (oc#40)
                                 "roles": {"type": "array", "items": {"type": "string"}},
                                 "tree": {"type": "string", "enum": list(seatreg.TREES)},
@@ -1199,6 +1262,49 @@ class Room:
                                 "label": {"type": "string"}, "assignment": {"type": "string"},
                                 "orch_ref": {"type": ["string", "null"]}},
                  "required": ["op"]},
+        "hours": {"description": "OC only (P54-3d slice 1): the Claude hours audit, read-only, on your own arc. op audit: the daemon "
+                                 "reads the chairs' Claude transcripts (turn_duration lines only: no message content is parsed or "
+                                 "kept) against the room's forward-credited turns and returns counts and sums: the sessions found "
+                                 "and missing, turns and hours per chair and ET day, repeats dropped, fallback-keyed turns, "
+                                 "and an audit_id (a digest of the eligible turns, the forward uuids skipped and the cut). Figures "
+                                 "are OBSERVED TRANSCRIPT TURN TIME counted on the ET day each turn ENDED; they may include "
+                                 "duplicates when fallback_keyed is above 0 and are not an exact chair-day total; a missing file "
+                                 "or chair is a gap, never zero. cut (an ISO "
+                                 "instant, default now minus 5 minutes, or the cut an unfinished scan began under) is echoed; a turn "
+                                 "after it belongs to the forward path. "
+                                 "detail true lists each session. max_seconds (1-300, default 30) is checked between files, so a call can "
+                                 "run past it while one file reads: when it is spent "
+                                 "or a file will not read, the answer is complete false, labelled PARTIAL, with no audit_id; call "
+                                 "again and it carries on, because each complete, stable file read is saved (turn fields only, no content) in one "
+                                 "derived cache file that is rebuilt if missing or unusable. scan.cache_hits, files_read, "
+                                 "bytes_read and read_seconds say how it went. A session whose file is not at its chair's seated folder "
+                                 "is looked for by exact file name in the immediate folders under the projects root (a listing, no file "
+                                 "opened); one found is read and reported relocated, and one not found is absent at known paths, other "
+                                 "locations unknown, dated by the room's first record naming it. forward lists the room's claude_turn "
+                                 "rows per chair and ET day (rows emitted, not proven card credit). Nothing is credited and the log is not written. "
+                                 "op codex (P54-3e) reads only the log: the Codex turn rows in the card's own terms (credited, "
+                                 "dropped by reason, finished with no valid duration, started and never finished) beside the "
+                                 "card's stored Codex hours; detail true adds the per-day table; it takes no cut or max_seconds. "
+                                 "op seated (P54-3 step 0) is a read-only measurement of seated minus idle from the whole room log, on "
+                                 "its own read-only connection under a deadline: per vendor and ET day, seated, active and idle hours; "
+                                 "per-signal coverage; each chair's wake-only runs; the sensitivity to the window T (t_minutes, default "
+                                 "5; shown at 2, 5, 10, 15 and 30), to the full duration of Codex turns, and to the claude_turn rows "
+                                 "from 12-11. quiet_from and quiet_to (ISO instants) add that window's active hours per T. max_seconds "
+                                 "(1-300, default 60) bounds the scan; an unfinished scan says complete false. Nothing is credited or stored.",
+                  "properties": {"op": {"type": "string", "enum": ["audit", "codex", "seated"]}, "cut": {"type": "string"}, "detail": {"type": "boolean"},
+                                 "max_seconds": {"type": "integer"}, "t_minutes": {"type": "integer"},
+                                 "quiet_from": {"type": "string"}, "quiet_to": {"type": "string"}},
+                  "required": ["op"]},
+        "claims": {"description": "OC only (P55-21): a chair's unresolved batch claims, on your own arc. An open claim blocks that chair's new "
+                                  "batches, across generations, until its bound answer settles it or a recorded decision releases it. op list: "
+                                  "chair; one row per open claim: batch_id, claim_id, stage, bound, age_s and the mail ids. op release: chair, "
+                                  "batch_id and decision, a room:N ref on this arc to a note of yours or to a say or answer from the owner; releases exactly that one "
+                                  "open claim, so its ids wait again and the next batch offers them fresh. Look at the row first: a bound "
+                                  "attempt may still answer and replay the same ids. decided_by is you, from the room's own check, never an "
+                                  "argument. The answer is released true with the batch_released event id, or the refusal by name. No sweep.",
+                   "properties": {"op": {"type": "string", "enum": ["list", "release"]}, "chair": {"type": "string"},
+                                  "batch_id": {"type": "string"}, "decision": {"type": "string"}},
+                   "required": ["op", "chair"]},
         "vendor": {"description": "OC only, the current occupant (P11-14, Codex): vendor CLI updates. op check: pinned/installed "
                                   "version, npm's latest (or unknown) and the registered candidates. op register: version "
                                   "(a side install under the machine config's codex_home) -> a candidate id. op update: candidate "
@@ -1276,7 +1382,11 @@ class Room:
         "trash": {"description": "Recoverable delete, for a seat holding the Delete permission (no other grant): move one exact path from the room's "
                                  "project (main, or your own bound worktree) into the main checkout's trash/. The reply echoes "
                                  "both paths. .git, canon/ and room/ in main (open to a Delete holder), nested repos, live "
-                                 "config files, the room's secrets and another chair's worktree are refused. With prune=true "
+                                 "config files, the room's secrets and another chair's worktree are refused. A source outside the "
+                                 "project under the Temp folder is staged only as TEMP/val-<hex> or "
+                                 "TEMP/claude/<seg>/<session>/scratchpad/bt-<name>, and only when no link sits on or in it, nothing "
+                                 "in it (or its whole scratchpad) was written in the last hour and the room holds no such session; "
+                                 "the reply carries files, bytes, newest write and a recount. With prune=true "
                                  "instead of a source: count the regular files that have sat in trash/ over 30 days (a file's "
                                  "age is its mtime, stamped when it is moved in); a dry run only, execute=true is refused. "
                                  "Links, junctions and directories are never touched. Permanent deletion "
@@ -1430,6 +1540,11 @@ class Room:
                                           "sends ONE real alert tagged PROBE (log event and phone line) and nothing else; it never fires on a read. "
                                           "check (with probe true only) names the check to probe: memory (the default) or disk (the largest tree's size).",
                            "properties": {"probe": {"type": "boolean"}, "check": {"type": "string"}}, "required": []},
+        "tsartools": {"description": "Your instruction-manual list (P57-2): the TSaR tasks you do, each with when to use it, the exact call form, the role or "
+                                     "permission it needs, what to refuse and where to escalate, cut for your roles, room and vendor from the manual's live entries "
+                                     "(canon/manual/entries.jsonl). view: tools (the catalog, the default), sop (the procedure view) or quickref (the few rules "
+                                     "that bite most); q: a substring of an entry id (IM-0018), task or when-to-use line. Read-only. An unreadable manual refuses by name.",
+                       "properties": {"view": {"type": "string", "enum": list(manual.VIEWS)}, "q": {"type": "string"}}, "required": []},
         "rooms": {"description": "The Steward room's current OC holder only (P23-4): every registered room, one row each: id, port, state "
                                  "(up | stopped | not-listening | unknown | error), boot_id, code_ref, secret_fence, error, stopped, "
                                  "stopped_why (the six-check proof or its failure), and linked (all "
@@ -1598,11 +1713,17 @@ class Room:
                                           "to %LOCALAPPDATA%\\TSaR\\rooms\\<id>: it stops the room, proves it stopped (a failed or ambiguous check "
                                           "refuses and starts it again), renames the folder, flips the row, re-points the room's two scheduled tasks "
                                           "and starts it; a partial outcome names the step. move_home_undo (home: the retired home to return to) "
-                                          "is the same stop, proof and rename in reverse; a rename-back loses nothing. The Steward itself is never a target.",
+                                          "is the same stop, proof and rename in reverse; a rename-back loses nothing. "
+                                          "mode (P23-267; room, mode: live, away or dormant, reason and an explicit receipt_id, all required) has that room set its OWN mode "
+                                          "over its steward link; the answer carries the room's stored read-back (source state). A room whose daemon is down or older refuses by name and "
+                                          "nothing changes; an unknown mode is refused by name. A mode whose result is unknown (no usable answer after the request left) stays pending "
+                                          "and is settled by reading that room's mode with room_state, never by rerunning the receipt; a same-receipt retry returns the first outcome. "
+                                          "The Steward itself is never a target.",
                            "properties": {"room": {"type": "string"}, "home": {"type": "string"},
                                           "op": {"type": "string", "enum": ["start", "restart", "stop", "hide", "configure", "unregister", "create", "discard",
-                                                                            "resume", "move_home", "move_home_undo", "status", "create_status",
+                                                                            "resume", "move_home", "move_home_undo", "mode", "status", "create_status",
                                                                             "gh_account", "accounts", "creates"]},
+                                          "mode": {"type": "string"},      # no enum: an unknown value is refused by name, with the allowed list
                                           "reason": {"type": "string"}, "receipt_id": {"type": "string"}, "op_id": {"type": "string"},
                                           "before": {"type": "string"}, "hidden": {"type": "boolean"}, "display_name": {"type": "string"},
                                           "canon_foundation": {"type": ["string", "null"]}, "project_dir": {"type": "string"},
@@ -1645,10 +1766,11 @@ class Room:
                                   "args (per that verb's own schema) -> nonce. op run: start the scheduled task that drains "
                                   "the inbox; call after submit. op read: nonce -> the checked result, or pending: true "
                                   "while the runner has not written it yet. op status: count_left, the runner's own count "
-                                  "of undrained requests. op ask_reset: room -> files one Decision Desk ask for the owner to approve "
-                                  "one broker_reset_room for that room; submit it with ref = that ask's id once they approve "
-                                  "(each approval is spent once).",
-                   "properties": {"op": {"type": "string", "enum": ["ask_reset", "submit", "run", "read", "status"]},
+                                  "of undrained requests. op ask_admin: verb broker_reset_room (with room) or broker_move_registry "
+                                  "(no room) -> files one Decision Desk ask for the owner to approve one run of that verb for that scope; "
+                                  "submit the verb with ref = that ask's id once they approve (each approval is spent once, by that "
+                                  "verb only). broker_registry_acl only reads and needs no approval.",
+                   "properties": {"op": {"type": "string", "enum": ["ask_admin", "submit", "run", "read", "status"]},
                                   "verb": {"type": "string", "enum": list(runner_mod.VERBS)},
                                   "args": {"type": "object"}, "nonce": {"type": "string"},
                                   "room": {"type": "string"}, "ref": {"type": "string"}},
@@ -1690,6 +1812,8 @@ class Room:
         self.mode = None             # set by __main__: mode.Mode, the room's Live/Away/Dormant (P11-5)
         self.phase_ledger = None     # DB authority is enabled only with the reviewed one-shot import
         self.codeboard = None        # set by runtime._boot: the Code Map's chair tool, fn(ctx, arguments) (codeboard_services)
+        self.memory_roots_reader = None  # bound only by this daemon's runtime; no caller-supplied roots
+        self.idle_reader = None          # the idle Watch's copied, complete-scan diagnostic
 
     def _codeboard(self, who, a):
         """The codeboard tool (P52-10). codeboard_tools answers and refuses; only who is asking is settled here."""
@@ -1711,7 +1835,8 @@ class Room:
                    "remove_phase": {"phase_id"}, "renumber": {"phase_id", "new_phase_id"},
                    "add_item": {"phase_id", "item_id", "fields"},
                    "update": {"item_id", "set", "evidence_effect", "expected_row_version"},
-                   "hold": {"phase_id", "held"}, "cutover": {"dispositions"}}
+                   "hold": {"phase_id", "held"}, "cutover": {"dispositions"},
+                   "add_milestone": {"phase_id", "fields"}, "close_milestone": {"milestone", "closed"}}
         if op not in allowed:
             raise ToolError("phase: unknown op")
         keys = allowed[op] | {"op"}
@@ -1763,16 +1888,20 @@ class Room:
         except (PhaseError, OSError, ValueError, KeyError, TypeError) as error:
             raise ToolError(f"{name}: {error}") from None
 
-    def _stamp(self, chair, meta):
-        """A chair's say, ask or answer carries the sender's turn when it was written (oc room:4945). An unknown turn adds
-        no key, which the contract reads as null. Never a guess."""
+    def _stamp(self, chair, meta, who=None):
+        """A chair's say, ask or answer carries the sender's turn when it was written (oc room:4945), and the generation of
+        the verified principal that sent it (`who.generation`, P54-42: the cockpit header). An unknown turn or generation
+        adds no key, which the contract reads as null. Never a guess, and never an occupancy lookup: a send at a handoff
+        keeps the generation whose credential made it."""
         turn = None
         if self.turn_of is not None:
             try:
                 turn = self.turn_of(chair_of(chair))
             except Exception:                   # noqa: BLE001 — a turn the room cannot read is unknown, never a failed send
                 turn = None
-        return dict(meta or {}, turn=turn) if type(turn) is int else meta
+        generation = getattr(who, "generation", None)
+        stamp = {**({"turn": turn} if type(turn) is int else {}), **({"generation": generation} if type(generation) is int else {})}
+        return dict(meta or {}, **stamp) if stamp else meta
 
     def tools_list(self):
         return [{"name": n, "description": t["description"],
@@ -2064,6 +2193,8 @@ class Room:
                 ledger.check_next(nxt)
             except ledger.LedgerError as e:
                 raise ToolError(f"handoff: {e}") from None
+        if not oc and gen is not None:         # P23-269 S3b (b2): the chair's own temp, measured and released or refused, before the manifest
+            self._settle_temp(chair_of(chair), gen, cur, nxt)
         # oc#188: the manifest is recorded once per generation, after every refusal above; the rendered document and the
         # drift review both read the log as of its cursor.
         ledger.file_manifest(self.log, self.store, self._arc(chair), chair_of(chair), gen,
@@ -2086,6 +2217,17 @@ class Room:
             return _with_tab_advice(self.requests.file(chair, "self", doc, changelog=changelog,
                                                        cap=config.DOC_BYTES if nxt is None else None))
         except requests.Refused as e:
+            raise ToolError(f"handoff: {e}") from None
+
+    def _settle_temp(self, chair, gen, cur, nxt):
+        """handoff_temp.settle for one non-OC handoff. The session is the generation-checked current occupant's, never the caller's. A
+        released path's board row is owned by the retiring chair, or by the arc's OC when the chair is no longer in the room config."""
+        cfg, arc = roomconfig.current(), self._arc(chair)
+        owner = chair if chair in cfg.chairs else next(iter(cfg.holders("OC", arc)), chair)
+        try:
+            handoff_temp.settle(self.log, self.store, arc, chair, gen, getattr(cur, "session_id", None), config.CHAIRS_ROOT,
+                                [nxt or "", *ledger.own_note_texts(self.store, chair, gen)], owner, _BOARD_ADD)
+        except handoff_temp.Held as e:
             raise ToolError(f"handoff: {e}") from None
 
     def _note(self, who, a):
@@ -2270,6 +2412,21 @@ class Room:
             return {"probed": self.watch.probe(check)} if probe else {"readings": self.watch.readings(), "last_pass": dict(self.watch.last)}
         except Exception as e:  # noqa: BLE001 — a failed read is named, never an empty answer
             raise ToolError(f"resource_watch: {type(e).__name__}: {e}") from None
+
+    def _tsartools(self, who, a):
+        chair = chair_of(self._me(who)[0])
+        cfg = roomconfig.current()
+        seat = cfg.chairs.get(chair)
+        if seat is None or not seat.roles:
+            raise ToolError(f"tsartools: {chair!r} holds no seat role in this room, so it has no list")
+        for key in ("view", "q"):
+            if key in a and not isinstance(a[key], str):
+                raise ToolError(f"tsartools: {key} is a string")
+        try:
+            return {"manual": manual.for_seat(list(seat.roles), config.PROJECT, seat.vendor, cfg.permissions_of(chair),
+                                              a.get("view", "tools"), a.get("q"))}
+        except manual.ManualError as e:
+            raise ToolError(f"tsartools: {e}") from None
 
     def _rooms(self, who, a):
         self._steward_gate(who, "rooms")
@@ -2469,8 +2626,8 @@ class Room:
         answered, stays PENDING and is reconciled with `status`, never rerun. `status` is a fresh read keyed to the launching op_id."""
         self._steward_gate(who, "room_lifecycle")
         op, room = a.get("op"), a.get("room")
-        if op not in ("start", "restart", "stop", "hide", "configure", "unregister", "create", "discard", "resume", "move_home", "move_home_undo", "status", *READ_OPS):
-            raise ToolError("room_lifecycle: op is start, restart, stop, hide, configure, unregister, create, discard, resume, move_home, move_home_undo, status, "
+        if op not in ("start", "restart", "stop", "hide", "configure", "unregister", "create", "discard", "resume", "move_home", "move_home_undo", "mode", "status", *READ_OPS):
+            raise ToolError("room_lifecycle: op is start, restart, stop, hide, configure, unregister, create, discard, resume, move_home, move_home_undo, mode, status, "
                             "create_status, gh_account, accounts or creates")
         if op in READ_OPS:      # before the room requirement: these name no room
             return self._lifecycle_read(op, a)
@@ -2481,6 +2638,8 @@ class Room:
         if op == "status":
             return self._lifecycle_status(room, a)
         want = _lifecycle_want(op, a)
+        if op == "mode" and not a.get("receipt_id"):      # a mode change names its receipt: never minted here, so a lost answer is reconciled by that id (REV 1419238)
+            raise ToolError("room_lifecycle: mode needs an explicit receipt_id (32 lowercase hex) so its result can be reconciled and never repeated")
         receipt, reason = a.get("receipt_id") or secrets.token_hex(16), a.get("reason")
         if not (isinstance(receipt, str) and steward_link.RECEIPT_ID.fullmatch(receipt)):
             raise ToolError("room_lifecycle: receipt_id is 32 lowercase hex")
@@ -2569,7 +2728,8 @@ class Room:
             logged = self._steward_summary(room, op, receipt, "partial")
             return {"room": room, "receipt_id": receipt, "outcome": "partial", "detail": leftover, "steward_logged": logged, **made, "answer": answer}
         recorded = ({"created": room, "create_id": made["create_id"]} if op == "create" else {"discarded": made["create_id"]} if op == "discard" else
-                    {"resumed": made["create_id"], "create_outcome": made["create_outcome"]} if op == "resume" else {"op_id": answer["op_id"], "before": answer["boot_id_before"]})
+                    {"resumed": made["create_id"], "create_outcome": made["create_outcome"]} if op == "resume" else
+                    {"mode": answer["result"]["mode"]["mode"]} if op == "mode" else {"op_id": answer["op_id"], "before": answer["boot_id_before"]})
         steward_link.record_outcome(self.log, self.store, receipt, "ok", json.dumps(recorded, separators=(",", ":")))
         logged = self._steward_summary(room, op, receipt, "accepted" if status == 202 else "done")
         return {"room": room, "receipt_id": receipt, "steward_logged": logged, **made, "answer": answer}
@@ -2656,6 +2816,7 @@ class Room:
                 raise ToolError(f"say: {e}") from e
         else:
             to = [foreign.address] if foreign else _addresses(a.get("to"), "say", chair)
+        _refuse_unavailable("say", to)
         if roomconfig.PHONE in to:
             if to != [roomconfig.PHONE]:
                 raise ToolError("say: phone is the owner's Telegram chat; send it alone, not beside other addresses")
@@ -2678,6 +2839,10 @@ class Room:
         raw_body, command_id = body, _opt_str(a, "command_id", "say")
         if command_id == "":
             raise ToolError("say: command_id is empty; omit it or give a non-empty id")
+        alert = a.get("alert")
+        refused = jake_say.check(self.store, chair, self._arc(chair), to, refs, alert, huddle=to_huddle)     # P57-5: SOP #1 at the owner-directed send
+        if refused:
+            raise ToolError(refused)
         if to_huddle:
             body = prefix + body
         if getattr(who, "role", "current") != "candidate" and self.capped is not None and self.capped(chair):
@@ -2706,7 +2871,7 @@ class Room:
         files, relay_skipped = ([], None) if local else self._relay_effects(plan, chair, to, kind, body)
         meta = self._stamp(chair, dict(_meta(files, to, getattr(who, "chair", who)) or {},
                                        **({"relay_skipped": relay_skipped} if relay_skipped else {}),
-                                       **({"huddle": True} if to_huddle else {})))
+                                       **({"huddle": True} if to_huddle else {}), **({"alert": True} if alert else {})), who)
         if self.requests is not None and getattr(who, "generation", None) is not None:
             meta = dict(meta or {}, handoff_generation=who.generation, handoff_at=self.requests.clock(),
                         **self.requests.exchange_result_meta(who, to, raw_body))
@@ -2756,7 +2921,7 @@ class Room:
         `ask_type` (oc#55): stamped into meta. A chair's ask is a DECISION; the ladder passes APPROVAL.
         `config_grant` (cc1#8): a flag the ladder stamps on an ask of class "config surface" (a plain one-time @OC approval
         since oc#267; no grant object rides with it). The Desk never answers one, even under its lease (desk_may_answer_oc)."""
-        chair = self._me(chair)[1]
+        who, chair = chair, self._me(chair)[1]
         items = ask_items(a)
         sender = chair_of(chair)
         steward_class = a.get("steward_class")
@@ -2767,6 +2932,7 @@ class Room:
             raise ToolError("ask: phone does not receive asks; use say to=phone")
         if roomconfig.DESKTOP in to:
             raise ToolError("ask: desktop does not receive asks; use say to=desktop")
+        _refuse_unavailable("ask", to)
         with ASK_LOCK:      # numbering through record: a decision ask to the owner takes the Desk's next tags (retag), never a repeat
             if ask_type == DECISION and "jake" in to:
                 items = retag(self.store, items)
@@ -2775,7 +2941,7 @@ class Room:
             ev = db.record(self.log, self.store, frm=chair, to=to, kind="ask", body=body, arc=self._arc(chair), refs=refs,
                            meta=self._stamp(chair, dict(_meta(files, to, sender) or {}, ask_type=ask_type,
                                                         **({"config_grant": True} if config_grant else {}),
-                                                        **({"relay_skipped": relay_skipped} if relay_skipped else {}))),
+                                                        **({"relay_skipped": relay_skipped} if relay_skipped else {})), who),
                            **({"subject": subject} if subject else {}))
         if steward_class and "jake" in ev["to"]:      # G28 S2: the ask is durable; the Steward hears of a mandate-class one off this thread
             steward_emit.emit(self.log, self.store, self._arc(chair), "jake_ask",
@@ -2904,7 +3070,7 @@ class Room:
         ref, disp = a.get("ref"), a.get("disposition")
         if disp not in DISPOSITIONS:
             raise ToolError(f"answer: disposition must be one of {list(DISPOSITIONS)}")
-        target = self.store.events.get(ref) if isinstance(ref, str) else None
+        target = self.store.get(ref) if isinstance(ref, str) else None          # hot, else read back from SQLite: an old ask is still an ask
         if not target or not ref.startswith("room:") or target.get("kind") != "ask":
             raise ToolError(f"answer: {ref!r} is not an ask in the room log")
         admin = self._admin_close(who, chair, target, disp, a)
@@ -2945,7 +3111,7 @@ class Room:
             closed = {"administrative": True, "closed_by": chair, "role": admin} if admin else {}
             ev = db.record(self.log, self.store, frm=chair, to=to, kind="answer",
                            body=_body(body, "answer"), arc=self._arc(chair), refs=[ref],
-                           meta=self._stamp(chair, dict({"disposition": disp}, **({"tag": tag} if tag else {}), **closed)))
+                           meta=self._stamp(chair, dict({"disposition": disp}, **({"tag": tag} if tag else {}), **closed), who))
         return {"id": ev["id"], "answers": ref, "disposition": disp, **({"tag": tag} if tag else {})}
 
     def _title(self, who, a):
@@ -2960,10 +3126,15 @@ class Room:
         return {"chair": chair, "title": stored}
 
     def _review(self, who, a):
-        """oc#72 (cxc2 room:21869): one step of a review's lifecycle, recorded in the log, where the Reviews card is
-        projected from. reviews.checked owns every rule (the request names its paths and shas; a result names only
-        those), so the card and this tool can never disagree about what a result may clear."""
+        """oc#72 (cxc2 room:21869): one step of a review's lifecycle, recorded in the log, where the due list is replayed
+        from. reviews.checked owns every rule (the request names its paths and shas; a result names only those), so the
+        list and this tool can never disagree about what a result may clear."""
         chair = chair_of(self._me(who)[0])
+        if a.get("op") == "due":
+            if set(a) != {"op"}:
+                raise ToolError(f"review: op due takes only op; not taken {sorted(set(a) - {'op'})}")
+            arc = self._arc(chair)
+            return {"arc": arc, "due": reviews.project(self.store.bucket(("event", reviews.EVENT)), arc)["due"]}
         try:
             meta, same_as = reviews.checked(a, reviews.lifecycle(self.store.bucket(("event", reviews.EVENT)), self._arc(chair)),
                                             chair)
@@ -3048,7 +3219,7 @@ class Room:
         try:
             by, op = chair_of(self._me(who)[0]), a.get("op")
             req = {k: v for k, v in a.items() if k != "op"}
-            return self.seats.lifecycle(by, op, req) if op in ("start", "stop", "recover", "cancel_handoff") else self.seats.apply(by, op, req)
+            return self.seats.lifecycle(by, op, req) if op in ("start", "stop", "recover", "cancel_handoff", "busy") else self.seats.apply(by, op, req)
         except seatreg.SeatError as e:
             raise ToolError(f"seat: {e.detail}") from e
 
@@ -3062,6 +3233,110 @@ class Room:
             return self.seats.team_record(chair, a.get("op"), {k: v for k, v in a.items() if k != "op"})
         except seatreg.SeatError as e:
             raise ToolError(f"team: {e.detail}") from e
+
+    def _hours(self, who, a):
+        """P54-3d slice 1: the Claude hours audit (room/hoursbackfill.py owns the rules). The verified current OC on its own arc is
+        the only caller. It credits nothing and writes nothing to the log or the arc record; its one write is the derived scan cache
+        (room/hourscache.py). `cut` is checked, then echoed, so a later re-audit can be asked under the same one."""
+        chair = self._current_oc(who, "hours", "this arc's")
+        if a.get("op") == "codex":
+            return self._hours_codex(chair, a)
+        if a.get("op") == "seated":
+            return self._hours_seated(chair, a)
+        if a.get("op") != "audit":
+            raise ToolError("hours: op is audit, codex or seated; no other op is built")
+        extra = sorted(set(a) - {"op", "cut", "detail", "max_seconds"})
+        if extra:
+            raise ToolError(f"hours: op audit takes only cut, detail and max_seconds, not {extra}")
+        cut, detail, budget = a.get("cut"), a.get("detail", False), a.get("max_seconds", 30)
+        if type(budget) is not int or not 1 <= budget <= 300:
+            raise ToolError("hours: max_seconds is a whole number from 1 to 300")
+        now, cache, arc = time.time(), hourscache.Cache(), self._arc(chair)
+        if cut is None:         # an unfinished scan resumes under its own cut, so the finished one has one audit_id, not one per call
+            cut = agenthours._seconds(cache.pending.get(arc)) or now - hoursbackfill.CUT_S
+        elif (cut := agenthours._seconds(cut)) is None or cut > now:
+            raise ToolError("hours: cut is a past ISO instant such as 2026-12-11T22:00:00Z")
+        cut = math.floor(cut)                           # whole seconds: the echoed cut is the one the filter and the digest used
+        if not isinstance(detail, bool):
+            raise ToolError("hours: detail is true or false")
+        seating = getattr(self.occupancy, "seating", None)
+        if seating is None:
+            raise ToolError("hours: this daemon has no seating to name each chair's workspace")
+        deadline = time.monotonic() + budget            # starts before the log read and the folder listing; audit() checks it between files and folders, not inside one read
+        cfg = roomconfig.current()
+        claude = [c for c, seat in cfg.chairs.items() if (cfg.arc_of(c) or self.arc) == arc and getattr(seat, "vendor", None) == "claude"]
+        out = hoursbackfill.audit(self.log.hour_events(0, self.log.head()), arc=arc, cut=cut, detail=detail, chairs=claude,
+                                  deadline=deadline, cache=cache, root=config.PROJECTS_DIR, vendor_of=lambda c: getattr(cfg.chairs.get(c), "vendor", None),
+                                  path_of=lambda c, sid: transcript.transcript_path(seating.workspace(c), sid))
+        return dict(out, max_seconds=budget)
+
+    def _hours_seated(self, chair, a):
+        """P54-3 step 0: the seated-minus-idle measurement (room/seatedhours.py owns the rules). Read-only, off the writer lock."""
+        extra = sorted(set(a) - {"op", "t_minutes", "max_seconds", "quiet_from", "quiet_to"})
+        if extra:
+            raise ToolError(f"hours: op seated takes only t_minutes, max_seconds, quiet_from and quiet_to, not {extra}")
+        minutes, budget = a.get("t_minutes", seatedhours.T_DEFAULT // 60), a.get("max_seconds", seatedhours.BUDGET_S)
+        if type(minutes) is not int or not 1 <= minutes <= 60:
+            raise ToolError("hours: t_minutes is a whole number from 1 to 60")
+        if type(budget) is not int or not 1 <= budget <= 300:
+            raise ToolError("hours: max_seconds is a whole number from 1 to 300")
+        quiet = None
+        if "quiet_from" in a or "quiet_to" in a:
+            lo, hi = agenthours._seconds(a.get("quiet_from")), agenthours._seconds(a.get("quiet_to"))
+            if lo is None or hi is None or hi <= lo:
+                raise ToolError("hours: quiet_from and quiet_to are both ISO instants, quiet_to after quiet_from")
+            quiet = (lo, hi)
+        try:
+            out = seatedhours.measure(self.log.path, t_seconds=minutes * 60, budget_s=budget, quiet=quiet)
+        except seatedhours.Busy as e:
+            raise ToolError(f"hours: {e}") from e
+        return dict(out, op="seated", arc=self._arc(chair))
+
+    def _hours_codex(self, chair, a):
+        """P54-3e S2c: the Codex census (room/hourscodex.py owns the rules): the log's `turn` rows in the tracker's terms, beside the
+        card's own stored Codex figure. Reads the log and the arc record; writes nothing."""
+        extra = sorted(set(a) - {"op", "detail"})
+        if extra:
+            raise ToolError(f"hours: op codex takes only detail, not {extra}")
+        detail = a.get("detail", False)
+        if not isinstance(detail, bool):
+            raise ToolError("hours: detail is true or false")
+        arc = self._arc(chair)
+        card = ((arcid.load().get(arc) or {}).get("work_hours") or {}).get("codex")
+        upto = self.log.head()
+        return dict(hourscodex.census(self.log.turn_events(upto), arc, card_hours=card, detail=detail), log_head=upto)
+
+    def _claims(self, who, a):
+        """P55-21: list a chair's open batch claims, or release one by a recorded decision. The verified current OC on its own arc is the only
+        caller and decided_by is always "oc": it is never an argument. batches.release owns the rule, and this checks the chair, the open claim
+        and the decision first, so every refusal names its cause."""
+        chair, op, target = self._current_oc(who, "claims", "this arc's"), a.get("op"), a.get("chair")
+        if op not in ("list", "release"):
+            raise ToolError("claims: op is list or release; no other op is built")
+        takes = {"op", "chair"} | ({"batch_id", "decision"} if op == "release" else set())
+        if sorted(set(a) - takes):
+            raise ToolError(f"claims: op {op} takes only {sorted(takes - {'op'})}, not {sorted(set(a) - takes)}")
+        arc, cfg = self._arc(chair), roomconfig.current()
+        if not isinstance(target, str) or target not in cfg.chairs or (cfg.arc_of(target) or self.arc) != arc:
+            raise ToolError(f"claims: chair is a seat on your own arc ({arc}); {target!r} is not")
+        rows = batches.unresolved(self.store, target)
+        if op == "list":
+            return {"chair": target, "arc": arc, "claims": rows}
+        batch_id, ref = a.get("batch_id"), a.get("decision")
+        if not isinstance(batch_id, str) or batch_id not in [r["batch_id"] for r in rows]:
+            raise ToolError(f"claims: {batch_id!r} is not an open claim for {target}; its open claims are {[r['batch_id'] for r in rows]}")
+        note = self.store.get(ref) if isinstance(ref, str) and ledger.ROOM_ID.fullmatch(ref) else None
+        meta = (note or {}).get("meta") or {}
+        mine = meta.get("event") == ledger.EVENT and roomconfig.canonical_chair(meta.get("chair")) == roomconfig.canonical_chair(chair) \
+            and not (meta.get("none") or meta.get("retire"))                # a "no material change" row or a tombstone decides nothing
+        from_owner = note and note.get("from") == "jake" and note.get("kind") in ("say", "answer")
+        if not note or note.get("arc") != arc or not (mine or from_owner):
+            raise ToolError("claims: decision is a room:N ref to a note of yours on this arc (not a none or retire row), or to a say or "
+                            f"answer from the owner on this arc; {ref!r} is neither")
+        released = batches.release(self.store, self.log, target, arc, batch_id, "oc", ref)
+        if not released:
+            raise ToolError(f"claims: batch {batch_id} was not released; nothing was recorded")
+        return {"released": True, "chair": target, "batch_id": batch_id, "decision": ref, "decided_by": "oc", "event": released}
 
     def _seat_guest(self, who, a):
         """P46-38: `seat` remove / restore of a name that is a guest: remove UNSEATS it (the credential stops, the name stays), restore
@@ -3306,6 +3581,14 @@ class Room:
         except prune_rules.RuleError as e:
             raise ToolError(f"trash: {e}") from e
 
+    def _held_sessions(self):
+        """The session ids this room holds, for the Temp route's live-owner refusal; None when they cannot be read (the route then
+        refuses a scratchpad)."""
+        try:
+            return self.occupancy.live_thread_ids() if self.occupancy is not None else None
+        except Exception:                      # noqa: BLE001 - unreadable liveness data refuses, whatever raised
+            return None
+
     def _trash(self, who, a):
         chair = chair_of(self._me(who)[0])
         if "op" in a:
@@ -3316,7 +3599,11 @@ class Room:
             cfg = roomconfig.current()
             if not role_table.may_delete(cfg.permissions_of(chair)):
                 raise trash.TrashError("moving into trash/ needs the Delete permission (the owner, P45-1)")
-            moved = trash.move(a.get("source"), bound=[], lifted=True)
+            source = a.get("source")
+            if trash.is_temp_source(source):          # project first: only a path outside the project and under the real Temp root
+                moved = trash.move_temp(source, held=self._held_sessions())
+            else:
+                moved = trash.move(source, bound=[], lifted=True)
         except trash.TrashError as e:
             raise ToolError(f"trash: {e}") from e
         try:
@@ -3380,11 +3667,11 @@ class Room:
         if chair not in roomconfig.current().holders("OC", self._arc(chair)):
             raise ToolError(f"runner: only an OC holder uses the elevated runner; {chair} holds no OC role")
         op = a.get("op")
-        for key, only in (("ref", "submit"), ("room", "ask_reset")):
+        for key, only in (("ref", "submit"), ("room", "ask_admin")):
             if key in a and op != only:
                 raise ToolError(f"runner: {key} applies to op {only} only")
         try:
-            if op in ("ask_reset", "submit"):
+            if op in ("ask_admin", "submit"):
                 return self._runner_file(chair, op, a)
             if op == "run":
                 started, code = runner_mod.start()
@@ -3397,29 +3684,45 @@ class Room:
                 return {"count_left": runner_mod.count_left()}
         except runner_mod.RunnerError as e:
             raise ToolError(f"runner: {e}") from None
-        raise ToolError(f"runner: op must be ask_reset, submit, run, read or status, got {op!r}")
+        raise ToolError(f"runner: op must be ask_admin, submit, run, read or status, got {op!r}")
 
     def _runner_file(self, chair, op, a):
-        """The two runner ops that put something on record: ask_reset files the Desk ask for one reset, submit writes a request
-        (a reset only on that ask's approval, spent in the same step that checks it)."""
-        if op == "ask_reset":
-            room = a.get("room")
+        """The two runner ops that put something on record: ask_admin files the Desk ask for one run of an admin verb, submit writes a
+        request (an admin verb only on that ask's approval, spent in the same step that checks it)."""
+        verb, args = _opt_str(a, "verb", "runner"), a.get("args")
+        if op == "ask_admin":
+            return self._admin_ask(chair, verb, a.get("room"))
+        if verb not in runner_mod.ADMIN_VERBS:
+            if "ref" in a:
+                raise ToolError(f"runner: ref applies to {' and '.join(runner_mod.ADMIN_VERBS)} only")
+            return self._runner_submit(chair, verb, args)
+        with _ADMIN_LOCK:
+            spent = self._admin_approval(chair, verb, runner_mod.admin_scope(verb, args), a.get("ref"))
+            return self._runner_submit(chair, verb, args, ref=spent)
+
+    def _admin_ask(self, chair, verb, room):
+        """The Desk ask for one run of `verb`: a reset is bound to one room, a move to its fixed scope (no room is taken). `runner_reset`
+        (the key desk.APPROVABLE_META names) carries that scope and `runner_verb` the exact verb, so an approval spends on that verb only."""
+        if verb not in runner_mod.ADMIN_VERBS:
+            raise ToolError(f"runner: ask_admin verb must be one of {', '.join(runner_mod.ADMIN_VERBS)}")
+        if verb == runner_mod.RESET_VERB:
             if not runner_mod.room_id_ok(room):
                 raise ToolError("runner: room must be a room id")
-            ev = db.record(self.log, self.store, frm=chair, to=["jake"], kind="ask", arc=self._arc(chair),
-                           body=(f"- A1: Reset the push broker credential for room {room} (verb {runner_mod.RESET_VERB}, run by the "
-                                 f"elevated runner). Approve only when {room} is stopped: the runner refuses a room that is listening "
-                                 "or holds a push_client.json. Choose approve to allow this one reset; any other answer declines."),
-                           meta={"ask_type": DECISION, "runner_reset": room})
-            return {"ask": ev["id"]}
-        verb, args = _opt_str(a, "verb", "runner"), a.get("args")
-        if verb != runner_mod.RESET_VERB:
-            if "ref" in a:
-                raise ToolError(f"runner: ref applies to {runner_mod.RESET_VERB} only")
-            return self._runner_submit(chair, verb, args)
-        with _RESET_LOCK:
-            spent = self._reset_approval(chair, args.get("room") if isinstance(args, dict) else None, a.get("ref"))
-            return self._runner_submit(chair, verb, args, ref=spent)
+            scope = room
+            body = (f"- A1: Reset the push broker credential for room {room} (verb {verb}, run by the elevated runner). Approve only "
+                    f"when {room} is stopped: the runner refuses a room that is listening or holds a push_client.json. Choose approve "
+                    "to allow this one reset; any other answer declines.")
+        else:
+            if room is not None:
+                raise ToolError(f"runner: {verb} takes no room")
+            scope = runner_mod.MOVE_SCOPE
+            body = (f"- A1: Point the push broker and push client at the machine room registry (verb {verb}, run by the elevated runner). "
+                    "Both services stop and start again, which ends live grants; the runner refuses unless both are running and every "
+                    "room of the old registry is in the new one, and does nothing if they already name it. Choose approve to allow this one "
+                    "run; any other answer declines.")
+        ev = db.record(self.log, self.store, frm=chair, to=["jake"], kind="ask", arc=self._arc(chair), body=body,
+                       meta={"ask_type": DECISION, "runner_reset": scope, "runner_verb": verb})
+        return {"ask": ev["id"]}
 
     def _runner_submit(self, chair, verb, args, ref=None):
         nonce = runner_mod.submit(verb, args)
@@ -3428,20 +3731,21 @@ class Room:
                   meta={"event": "runner_submit", "verb": verb, "nonce": nonce, **({"ref": ref} if ref else {})})
         return {"nonce": nonce}
 
-    def _reset_approval(self, chair, room, ref):
-        """-> the id of the Desk ask this one reset spends. It is this chair's own ask_reset ask for exactly this room, answered
-        approve by the owner, and no earlier runner_submit names it. Audit only: any process of the owner's can write the runner's inbox,
-        so the elevated verb checks the room's own state again."""
+    def _admin_approval(self, chair, verb, scope, ref):
+        """-> the id of the Desk ask this one run of `verb` spends. It is this chair's own ask_admin ask for exactly this verb and scope
+        (a reset's room, a move's fixed scope), answered approve by the owner, and no earlier runner_submit names it, whatever its verb. Audit
+        only: any process of the owner's can write the runner's inbox, so the elevated verb checks the box's own state again."""
         match = FRAME_REF.fullmatch(ref.strip()) if isinstance(ref, str) else None
-        ask = self.log.get(int(match.group(1))) if match and runner_mod.room_id_ok(room) else None
+        ask = self.log.get(int(match.group(1))) if match and scope is not None else None
+        meta = (ask or {}).get("meta") or {}
         if (ask is None or ask.get("kind") != "ask" or ask.get("from") != chair or ask.get("to") != ["jake"]
-                or ask.get("arc") != self._arc(chair) or (ask.get("meta") or {}).get("runner_reset") != room):
-            raise ToolError(f"runner: {runner_mod.RESET_VERB} needs ref, the id of this chair's ask_reset ask for that room")
+                or ask.get("arc") != self._arc(chair) or meta.get("runner_verb") != verb or meta.get("runner_reset") != scope):
+            raise ToolError(f"runner: {verb} needs ref, the id of this chair's ask_admin ask for that verb and scope")
         first = answered(self.log.answers_of(ask["id"]), ask)
         if first is None or first.get("from") != "jake" or (first.get("meta") or {}).get("disposition") != "approve":
             raise ToolError("runner: that ask is not approved by the owner yet")
         if any((e.get("meta") or {}).get("ref") == ask["id"] for e in self.log.by_kind("runner_submit", arc=self._arc(chair))):
-            raise ToolError("runner: that approval was already spent on an earlier reset")
+            raise ToolError("runner: that approval was already spent on an earlier run")
         return ask["id"]
 
     def _anchor(self, who, a):
@@ -3467,13 +3771,15 @@ class Room:
     def _board(self, chair, a):
         """A board change, in the log. Each op carries its generation: a handoff renders the rows it touched (ledger)."""
         generation = getattr(chair, "generation", None)
-        chair = self._me(chair)[1]
+        asked, chair = self._me(chair)
         op = a.get("op")
         if not isinstance(op, str):
             raise ToolError(f"board: op must be one of {[*board.OPS, 'show']}, got {op!r}")
         if op == "show":
             return self._board_show(chair, a)
-        return board_write(self.log, self.store, chair, self._arc(chair), a, generation)
+        arc = self._arc(chair)
+        oc = chair_of(asked) in roomconfig.current().holders("OC", arc)
+        return board_write(self.log, self.store, chair, arc, a, generation, oc=oc)
 
     def _inbox(self, chair, a):
         """The chair's UNREAD mail, by event id: `bridge.unread`, the same predicate the Waker counts.
@@ -3523,7 +3829,7 @@ class Room:
         return self.since_of(address) if self.since_of else bridge.NO_CUTOFF
 
     def posttool(self, chair, tool_use_id=None, tool_name=None, generation=None, session=None, emitted=None,
-                 response_id=None, agent_id=None):
+                 response_id=None, agent_id=None, duration_ms=None):
         """POST /api/chair/posttool (contract v2 §2): {"nudge": the mail's text | None, "batch": its id}.
 
         First tells slice 3's instrument that this tool call RAN (`on_post`). An allow with no PostToolUse
@@ -3542,6 +3848,7 @@ class Room:
         if isinstance(agent_id, str) and agent_id.strip() not in ("", "main"):
             return {"nudge": None}        # P37-2 #1: a subagent's call is not the chair's thread: no ack, no inbox confirm, no batch
         arc = self._arc(chair)
+        self._tool_time(chair, arc, tool_use_id, tool_name, duration_ms)
         if emitted:
             batches.ack(self.store, self.log, chair, arc, generation, session, emitted,
                         epoch=batches.door_epoch(self.store, chair))
@@ -3551,6 +3858,19 @@ class Room:
                 and self.occupancy.booting(self._me(chair)[0]):
             return {"nudge": None}                # oc#49: no mid-turn order reaches a chair still reading its canon
         return self._batch_answer("nudge", chair, arc, generation, session, "nudge")
+
+    def _tool_time(self, chair, arc, tool_use_id, tool_name, duration_ms):
+        """P54-19: the posttool door's `tool_time` row, when agenthours.tool_time builds one. Record only: no figure reads
+        it yet. A failed write names itself in errors and never costs the nudge."""
+        name = chair_of(self._me(chair)[0])
+        row = agenthours.tool_time(name, tool_name, tool_use_id, duration_ms)
+        if row is None:
+            return
+        try:
+            db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=arc, **row)
+            self.store.set_error("tool_time", None)
+        except Exception as e:          # noqa: BLE001 — recorded, never fatal to the nudge
+            self.store.set_error("tool_time", f"{name}: {type(e).__name__}: {e}")
 
     def prompt(self, chair, prompt, generation=None, session=None):
         """POST /api/chair/prompt: receipt for this batch's visible wake, or context for a bare/stale wake."""
@@ -3592,6 +3912,11 @@ class Room:
     def _log(self, chair, a):
         return log_page(self.store, a)
 
+    def _memory_roots(self, chair, a):
+        if self.memory_roots_reader is None:
+            raise ToolError("memory_roots: runtime reader unavailable")
+        return self.memory_roots_reader()
+
     def _status(self, chair, a):
         """The roster the cockpit draws (roster_view). Each hidden row is still named, with its reason, under `hidden`."""
         chair = self._me(chair)[1]
@@ -3619,6 +3944,14 @@ class Room:
             out["mem"] = memsize.read(self.store, out["memory"]["private_bytes"], room=self)
         if a.get("threads") is True:                # tsar CPU diagnostic: names and ids only, never a frame, a local or a value
             out["threads"] = _threads()
+        if a.get("desk") is True:                   # P55-10: the Desk fold's shadow tally, asked for, never on a timer
+            out["desk"] = _desk(self.store, self.log, self.arc)
+        if a.get("idle") is True:
+            idle = self.idle_reader() if self.idle_reader else {"available": False, "reason": "reader_unavailable", "rows": []}
+            visible = {(row["chair"], row["generation"]) for row in rows}
+            idle["rows"] = [row for row in idle["rows"] if (row["chair"], row["generation"]) in visible
+                            or (row["generation"] is None and any(chair == row["chair"] for chair, _ in visible))]
+            out["idle"] = idle
         return out
 
 
@@ -3650,6 +3983,27 @@ def _threads():
     (cut to 60 characters), its native_id and its daemon flag. Nothing else is read: no frame, local or value."""
     rows = [{"name": str(t.name)[:60], "native_id": t.native_id, "daemon": t.daemon} for t in threading.enumerate()]
     return {"count": len(rows), "rows": rows}
+
+
+def _desk(store, log, arc):
+    """P55-10: the Desk fold's shadow tally (Store.desk_fold) and the older served_answered shadow (Store.desk_shadow), as /api/state
+    carries them, plus only their two error lines. `now` and `cursor` name the sample. The arc-scoped SQL counts (jake_asks, answer_refs)
+    are read first, outside the Store lock, and merged into the copy only; a failed count read is named (here and, as /api/state does,
+    under errors.desk_shadow), never zeros. The tallies are sampled diagnostics, not one transaction with the SQL: the fold's
+    oracle_* counters compare against the log's ALL-arc read, so the arc-scoped counts are not their denominator."""
+    counts, counts_error = {}, None
+    try:
+        counts = log.desk_counts(arc)
+    except Exception as e:                                       # noqa: BLE001: a counter never fails the status read
+        counts_error = f"counts: {type(e).__name__}: {e}"
+        store.set_error("desk_shadow", counts_error)
+    with store.lock:
+        fold = dict(store.desk_fold, readers=dict(store.desk_fold["readers"]))
+        shadow = dict(store.desk_shadow, **counts)
+        errors = {k: dict(store.errors[k]) for k in ("desk_fold", "desk_shadow") if k in store.errors}      # set_error's {detail, at}
+        now, cursor = utc_now(), store.seq
+    return {"now": now, "cursor": cursor, "desk_fold": fold, "desk_shadow": shadow, "errors": errors,
+            "counts_arc": arc, "counts_error": counts_error}
 
 
 def _memory(store):

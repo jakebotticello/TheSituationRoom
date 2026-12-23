@@ -11,5 +11,5 @@ export function teamChipText(r) {
 
 export function teamChip(r) {
   const text = teamChipText(r);
-  return text ? `<span class="chip team-chip" title="${esc(TEAM_TIP)}">${esc(text)}</span>` : "";
+  return text ? `<span class="chip team-chip" title="${esc(`${text} · ${TEAM_TIP}`)}">${esc(text)}</span>` : "";
 }

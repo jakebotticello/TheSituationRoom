@@ -47,8 +47,7 @@ class DeskRepoGit(Frozen):
         for where in (self.root, self.w1):
             for tail in ("status --short", "log --oneline -5", "diff --stat", "add -- room/ordinary.py",
                          "mv room/ordinary.py room/other.py", "branch -d old", "checkout w1", "switch w1", "merge --no-ff w1",
-                         "rebase main", "rebase --continue", "stash list", "fetch origin", "pull origin main",
-                         "worktree prune", "worktree list"):
+                         "rebase main", "rebase --continue", "stash list", "worktree prune", "worktree list"):
                 with self.subTest(f"{where} {tail}"):
                     self.assertTrue(self.call(f"git -C {where} {tail}"), tail)
 
@@ -121,9 +120,24 @@ class DeskRepoGit(Frozen):
                      "rebase --exec calc main", "fetch --upload-pack=calc origin", "pull --receive-pack=calc origin",
                      "diff --output=out.txt", "diff --ext-diff", "log --textconv", "merge --no-verify w1", "checkout -- room/ordinary.py",
                      "stash drop", "stash clear", "fetch https://example.com/r.git", "add ../outside", "add C:/outside/x",
-                     "worktree add -f ../x", "-c core.fsmonitor=calc status", "status ; calc", "status $x"):
+                     "worktree add -f ../x", "-c core.fsmonitor=calc status", "status ; calc", "status $x",
+                     "branch -F old", "branch -F old HEAD", "branch -dF old", "branch -Fd old", "merge -F msg.txt"):      # P23-263: -F reads as -f
             with self.subTest(tail):
                 self.assertIsNone(self.call(f"git -C {self.w1} {tail}"), tail)
+
+    def test_merge_dash_F_is_refused_by_the_helper_and_its_final_verdict_is_the_one_rules_toml_gives(self):
+        """P23-263: the helper no longer lifts `merge -F`, and no merge policy changed: rules.toml has no row for it, so the
+        final verdict equals a neighbouring merge's and is not the helper's."""
+        policy = rules.Rules(config.RULES, roles_of=lambda c: ("DESK",), permissions_of=lambda c: ())
+
+        def verdict(tail):
+            return policy.evaluate("Bash", {"command": f"git -C {self.w1} {tail}"}, str(self.proj), str(self.proj), chair="desk")
+
+        got, sibling = verdict("merge -F msg.txt"), verdict("merge --no-ff w1")
+        self.assertEqual(got["disposition"], sibling["disposition"], (got, sibling))
+        self.assertNotEqual(got["rule"], "DESK repo git", got)
+        branch = verdict("branch -F old")
+        self.assertEqual((branch["disposition"], branch["class"]), ("escalate", "destructive"), branch)
 
     def test_commit_and_push_and_reset_are_not_this_functions(self):
         for tail in ("commit -m x -- room/ordinary.py", "push origin HEAD", "reset --hard", "clean -fd", "config user.name x"):
@@ -167,7 +181,9 @@ class DistroRepoGit(Frozen):
             for tail in ("fetch origin", "pull origin main"):
                 with self.subTest(f"{where} {tail}"):
                     self.assertIsNone(self.call(f"git -C {where} {tail}"))
-        self.assertTrue(self.call(f"git -C {self.root} fetch origin"))          # the project's own repo is unchanged
+        for tail in ("fetch origin", "pull origin main"):                     # P57-6 D2: no longer a Desk verb in the project's own repo either
+            with self.subTest(f"{self.root} {tail}"):
+                self.assertIsNone(self.call(f"git -C {self.root} {tail}"))
 
     def test_stash_follows_the_project_rule_and_a_non_desk_seat_is_refused(self):
         self.assertTrue(self.call(f"git -C {self.w} stash push -u -m tag"))

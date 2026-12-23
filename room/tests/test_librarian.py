@@ -6,11 +6,14 @@ by canon/evidence/declare_probe.py.
 
     python -m unittest discover -s room/tests -t .
 """
+import io
 import json
 import pathlib
 import sys
 import tempfile
+import types
 import unittest
+import unittest.mock
 
 from room import librarian
 from room.librarian import Librarian, LibrarianError, seat_chair
@@ -76,6 +79,48 @@ class Parsing(unittest.TestCase):
         self.assertEqual(librarian.parse_sid("x\n===== SESSION ID: s-09ad9591 =====\ny"), "s-09ad9591")
         self.assertEqual(librarian.parse_sid("=====  session id:  s-abc123  ====="), "s-abc123")
         self.assertIsNone(librarian.parse_sid("no id here"))
+
+
+class Replies(unittest.TestCase):
+    """P55-16 F6: each stdout line is parsed once, however many calls and ticks wait on the same process."""
+
+    @staticmethod
+    def lib(*lines):
+        lib = Librarian({"command": "stub"})
+        lib.proc = types.SimpleNamespace(poll=lambda: None, stdin=io.StringIO())
+        lib._lines.extend(lines)
+        return lib
+
+    @staticmethod
+    def answer(i, **body):
+        return json.dumps({"jsonrpc": "2.0", "id": i, **body}) + "\n"
+
+    def test_every_line_is_parsed_once_across_calls_and_out_of_order_replies_are_found(self):
+        lib = self.lib("not json\n", self.answer(2, result={"n": 2}), '{"method": "note"}\n', self.answer(1, result={"n": 1}))
+        with unittest.mock.patch.object(librarian.json, "loads", wraps=json.loads) as loads:
+            self.assertEqual(lib._rpc("a", {}), {"n": 1})              # id 1: the reply behind a bad line, a later id and a notification
+            self.assertEqual(loads.call_count, 4)
+            self.assertEqual(lib._rpc("b", {}), {"n": 2})              # id 2 was parsed on the first call: no new parse
+            self.assertEqual(loads.call_count, 4)
+            self.assertEqual(lib._replies, {}, "a reply is dropped once its call takes it")
+            lib._lines.append(self.answer(3, result={"n": 3}))
+            self.assertEqual(lib._rpc("c", {}), {"n": 3})
+            self.assertEqual(loads.call_count, 5, "one new line, one new parse")
+
+    def test_a_call_parses_no_further_than_its_own_reply_and_keeps_nothing_decoded_it_did_not_need(self):
+        lib = self.lib(*(self.answer(i, result={"n": i}) for i in (1, 2, 3)))
+        with unittest.mock.patch.object(librarian.json, "loads", wraps=json.loads) as loads:
+            self.assertEqual(lib._rpc("a", {}), {"n": 1})
+            self.assertEqual((loads.call_count, lib._replies), (1, {}))
+            self.assertEqual(lib._rpc("b", {}), {"n": 2})
+            self.assertEqual(loads.call_count, 2)
+
+    def test_the_first_reply_for_an_id_wins_and_an_error_reply_raises(self):
+        lib = self.lib(self.answer(1, result={"n": "first"}), self.answer(1, result={"n": "second"}),
+                       self.answer(2, error={"message": "bad"}))
+        self.assertEqual(lib._rpc("a", {}), {"n": "first"})
+        with self.assertRaisesRegex(LibrarianError, "b: .*bad"):
+            lib._rpc("b", {})
 
 
 class Stub(unittest.TestCase):

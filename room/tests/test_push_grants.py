@@ -641,14 +641,158 @@ class Grant(Base):
         with self.assertRaisesRegex(policy.Refused, "^approval pending"):
             again.admit("r1", "acme-org", "other", OID)
 
-    def test_restart_ends_every_live_grant(self):
+    def row(self, grant):
+        r = self.db.db.execute("SELECT state, reason FROM grants WHERE grant_id=?", (grant["grant_id"],)).fetchone()
+        return r["state"], r["reason"]
+
+    def test_a_restart_restores_a_grant_that_reproves_itself_with_its_wall_clock_life(self):
+        grant = self.approve()
+        self.clock[0] += 3600
+        self.utc[0] += 3600                                       # an hour of downtime counts against the 24 h
+        again = self.make()
+        restored = again.grants["r1"]
+        self.assertEqual((restored["grant_id"], restored["scope"], restored["expires_utc"]),
+                         (grant["grant_id"], grant["scope"], grant["expires_utc"]))
+        self.assertEqual(restored["until"], self.clock[0] + grants.GRANT_S - 3600)
+        self.assertEqual(self.row(grant), ("live", None))
+        self.assertEqual(again.admit("r1", "acme-org", "repo", OID)["grant_id"], grant["grant_id"])
+        self.assertEqual(again.unsent(), [])
+
+    def test_a_grant_extended_twice_is_past_48_h_of_total_age_and_still_restores(self):
+        grant = self.approve()
+        request = self.g.grants["r1"]["request_id"]
+        self.clock[0] += 10 * 3600
+        self.utc[0] += 10 * 3600
+        self.g.extend(request, 7)                                 # hour 10: +24 h on 14 h remaining
+        self.clock[0] += 20 * 3600
+        self.utc[0] += 20 * 3600
+        self.g.extend(request, 7)                                 # hour 30: +24 h on 18 h remaining
+        approved = self.g.grants["r1"]["approved_utc"]
+        self.assertEqual(self.g.grants["r1"]["expires_utc"], approved + 72 * 3600)
+        again = self.make()                                       # 42 h remain: the remainder is what is bounded
+        self.assertEqual(again.grants["r1"]["grant_id"], grant["grant_id"])
+        self.assertEqual(again.grants["r1"]["expires_utc"], approved + 72 * 3600)
+        self.assertEqual(self.row(grant), ("live", None))
+
+    def test_the_restored_grant_is_the_original_asks_grant_so_its_add_time_paths_still_work(self):
         grant = self.approve()
         again = self.make()
-        self.assertEqual(again.grants, {})
-        row = self.db.db.execute("SELECT state, reason FROM grants WHERE grant_id=?", (grant["grant_id"],)).fetchone()
-        self.assertEqual((row["state"], row["reason"]), ("ended", "restart"))
-        with self.assertRaisesRegex(policy.Refused, "approval pending"):
+        stub = again.asks[again.grants["r1"]["request_id"]]
+        self.assertTrue(stub["consumed"])
+        self.assertEqual((stub["message_id"], stub["first_oid"], stub["grant_id"]), (7, OID, grant["grant_id"]))
+        self.assertEqual(again.unsent(), [])                      # a stub is never sent or shown as pending
+        self.assertEqual(again.control("r1")["pending"], [])
+        self.assertEqual(again.grant_expiry(stub["request_id"]), grant["expires_utc"])
+        with self.assertRaisesRegex(policy.Refused, "Add time refused"):
+            again.extend(stub["request_id"], 8)                    # another message's tap
+        wanted = grant["expires_utc"] + 86400
+        self.assertEqual(again.extend(stub["request_id"], 7)["expires_utc"], wanted)
+        self.assertEqual(again.grants["r1"]["expires_utc"], wanted)
+        with self.assertRaisesRegex(policy.Refused, "at most 48 hours"):
+            again.extend_room("r1", 4, wanted)                     # the 48 h ceiling holds across the restart
+
+    def test_a_restored_grant_is_revoked_by_the_same_rules_as_any_other(self):
+        grant = self.approve()
+        again = self.make()
+        self.dirs[A] = (1, 99)                                    # the workspace identity changed while it was down
+        with self.assertRaisesRegex(policy.Refused, "grant revoked: scope changed"):
             again.admit("r1", "acme-org", "repo", OID)
+        self.assertEqual(self.row(grant), ("revoked", "scope changed"))
+        again = self.make()
+        self.dirs[A] = (1, 11)
+        self.assertEqual(again.grants, {})                        # a revoked row never comes back
+
+    def test_a_restored_grant_ends_on_reset_room_and_on_expiry(self):
+        grant = self.approve()
+        again = self.make()
+        again.reset_room("r1")
+        self.assertEqual((again.grants, self.row(grant)), ({}, ("revoked", "room reset")))
+        other = self.approve("r2")
+        later = self.make()
+        self.clock[0] += grants.GRANT_S
+        self.utc[0] += grants.GRANT_S
+        with self.assertRaisesRegex(policy.Refused, "grant expired"):
+            later.admit("r2", "acme-org", "repo", OID)
+        self.assertEqual(self.row(other), ("ended", "expired"))
+
+    def refused(self, grant, why, asks=True):
+        again = self.make()
+        self.assertEqual(again.grants, {}, why)
+        self.assertEqual(again.asks, {})
+        self.assertEqual(self.row(grant), ("ended", "restore refused: " + why))
+        if asks:                                                  # the next push files a new ask, as with no grant at all
+            with self.assertRaisesRegex(policy.Refused, "approval pending"):
+                again.admit("r1", "acme-org", "repo", OID)
+
+    def edit(self, grant, **columns):
+        with self.db.db:
+            for name, value in columns.items():
+                self.db.db.execute("UPDATE grants SET " + name + "=? WHERE grant_id=?", (value, grant["grant_id"]))
+
+    def test_a_row_that_does_not_reprove_itself_ends_by_name_and_the_next_push_asks(self):
+        for label, why, tamper in (
+                ("old format", "format", lambda g: self.edit(g, format=None)),
+                ("other format", "format", lambda g: self.edit(g, format=grants.GRANT_FORMAT + 1)),
+                ("bad request id", "malformed fields", lambda g: self.edit(g, request_id="nope")),
+                ("bad oid", "malformed fields", lambda g: self.edit(g, first_oid="z" * 40)),
+                ("text message id", "malformed fields", lambda g: self.edit(g, message_id="seven")),     # "7" would be stored as the integer 7
+                ("no fingerprint", "malformed fields", lambda g: self.edit(g, fp=None)),
+                ("missing key fingerprint", "malformed fields", lambda g: self.edit(g, fp="missing")),
+                ("no key", "malformed fields", lambda g: self.edit(g, key=None)),
+                ("no times", "malformed fields", lambda g: self.edit(g, approved_utc=None)),
+                ("nan time", "malformed fields", lambda g: self.edit(g, expires_utc=float("nan"))),
+                ("expires before approval", "lifetime bound", lambda g: self.edit(g, approved_utc=g["expires_utc"] + 1)),
+                ("over 48 h", "lifetime bound", lambda g: self.edit(g, expires_utc=g["expires_utc"] + 2 * grants.GRANT_S)),
+                ("clock before the approval", "clock before approval", lambda g: self.utc.__setitem__(0, self.utc[0] - 3 * grants.GRANT_S)),
+                ("expired", "expired", lambda g: self.utc.__setitem__(0, g["expires_utc"])),
+                ("another binding", "binding", lambda g: self.edit(g, key="r1:acme-org/other")),
+                ("bad room in key", "binding", lambda g: self.edit(g, key="R1:acme-org/repo")),
+                ("changed scope hash", "scope or credential changed", lambda g: self.edit(g, scope_hash="0" * 64)),
+                ("replaced credential", "scope or credential changed", lambda g: self.edit(g, fp="k0")),
+                ("workspace identity", "scope or credential changed", lambda g: self.dirs.__setitem__(A, (1, 99))),
+                ("enrolled refs", "scope or credential changed", lambda g: self.refs.__setitem__("r1", ("refs/heads/x",))),
+                ("account gone", "owner has no enrolled credential", lambda g: self.accounts.clear()),
+                ("room left the registry", "room not in registry", lambda g: self.write_registry({"r2": B}) or self.reg.refresh(force=True))):
+            with self.subTest(label):
+                self.setUp()
+                grant = self.approve()
+                tamper(grant)
+                # with no credential or no registry row nothing can be asked either: the push gets that named refusal instead
+                self.refused(grant, why, asks=why not in ("owner has no enrolled credential", "room not in registry"))
+
+    def test_an_unbound_room_is_not_restored(self):
+        grant = self.approve()
+        with self.db.db:
+            self.db.db.execute("DELETE FROM bindings")
+        self.refused(grant, "binding")
+
+    def test_a_bad_or_missing_registry_restores_nothing_and_a_raise_inside_a_row_ends_only_that_row(self):
+        grant = self.approve()
+        (self.dir / "rooms.json").write_text("{", encoding="utf-8")
+        self.reg = grants.Registry(self.dir / "rooms.json", lambda: self.clock[0])
+        self.refused(grant, grants.INVALID, asks=False)
+        self.setUp()
+        grant = self.approve()
+        (self.dir / "rooms.json").unlink()
+        self.reg = grants.Registry(self.dir / "rooms.json", lambda: self.clock[0])
+        self.refused(grant, "no room registry", asks=False)
+        self.setUp()
+        grant = self.approve()
+        self.dirs = None                                          # the identity read raises something unexpected
+        self.refused(grant, "room workspace unavailable", asks=False)
+
+    def test_one_bad_row_does_not_stop_another_room_from_being_restored(self):
+        bad, good = self.approve("r1"), self.approve("r2")
+        self.edit(bad, format=None)
+        again = self.make()
+        self.assertEqual(list(again.grants), ["r2"])
+        self.assertEqual((self.row(bad), self.row(good)), (("ended", "restore refused: format"), ("live", None)))
+
+    def test_a_restart_still_cancels_every_pending_ask(self):
+        self.ask()
+        again = self.make()
+        self.assertEqual(again.asks, {})
+        self.assertEqual(again.unsent(), [])
 
     def test_verify_refuses_a_replaced_or_revoked_grant(self):
         grant = self.approve()
@@ -670,7 +814,7 @@ class Grant(Base):
             self.g.verify(gid, "r1")
         self.assertEqual(self.g.state(gid, "r1"), "expired")  # ended with reason expired
         other = self.approve()
-        self.g.stop()
+        self.g.revoke()
         self.assertEqual(self.g.state(other["grant_id"], "r1"), "revoked")
 
     def test_control_is_one_rooms_grant_and_unconsumed_asks_with_the_brokers_own_times_and_no_ids(self):

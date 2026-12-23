@@ -20,6 +20,7 @@ parsed escalates everything, naming the error. Either way the broken edit cannot
 """
 import fnmatch
 import functools
+import hashlib
 import json
 import os
 import posixpath
@@ -30,7 +31,7 @@ import threading
 import tomllib
 import urllib.parse
 
-from . import config, resolve, roles, roomconfig, telegram_route, trash, transcript, worktrees
+from . import chair_tmp, config, resolve, roles, roomconfig, telegram_route, trash, transcript, worktrees
 
 DISPOSITIONS = ("allow", "deny", "escalate")
 MATCH_KEYS = ("tool", "in_tree", "own_tree", "command", "simple", "sweep_commit", "holds", "lacks", "chair", "room", "origin", "permission", "protected_write", "shell_write")
@@ -362,10 +363,11 @@ def _regex(where, command, wt_any=False):
         raise RulesError(f"{where}: command is not a regex: {e}") from e
 
 
-# The measured Bash spelling of one server-stop call, after its launcher. Only its named PID may vary.
+# The measured Bash spelling of one server-stop call, after its launcher. Only its named PID may vary. The filter's serve.py alternative
+# (orch#562) is spelled in the same quoting and isn't measured yet: a Codex seat that spells it differently is not decoded and asks.
 _ENG_STOP_TAIL = (
     "\" -Command \"Get-CimInstance Win32_Process -Filter \\\"Name = 'python.exe' AND (ProcessId = <PID>)\\\" | "
-    "Where-Object { \"'$_.CommandLine -match '\"'\"'^(?:\"[A-Za-z]:[''^\"]*'\"\\\\\\\\python\\\\.exe\\\"|[A-Za-z]:[\"'^'\"\\\\s\\\"]*\\\\\\\\python\\\\.exe|python(?:\\\\.exe)?) -m http\\\\.server (?\"'!8787 )'\"\\\\d{4,5} --bind 127\\\\.0\\\\.0\\\\.1 --directory (?:\\\"<WT>[\\\\\\\\/][\\\\w-][\\\\w.-]*\\\"|<WT>[\\\\\\\\/][\\\\w-][\\\\w.-]*)\"'$'\"' } | "
+    "Where-Object { \"'$_.CommandLine -match '\"'\"'^(?:\"[A-Za-z]:[''^\"]*'\"\\\\\\\\python\\\\.exe\\\"|[A-Za-z]:[\"'^'\"\\\\s\\\"]*\\\\\\\\python\\\\.exe|python(?:\\\\.exe)?) (?:-m http\\\\.server|(?:<ROOT>|<WT>[\\\\\\\\/][\\\\w-][\\\\w.-]*)[\\\\\\\\/]web[\\\\\\\\/]tests[\\\\\\\\/]serve\\\\.py) (?\"'!8787 )'\"\\\\d{4,5} --bind 127\\\\.0\\\\.0\\\\.1 --directory (?:\\\"<WT>[\\\\\\\\/][\\\\w-][\\\\w.-]*\\\"|<WT>[\\\\\\\\/][\\\\w-][\\\\w.-]*)\"'$'\"' } | "
     "ForEach-Object { Stop-Process -Id \"'$_.ProcessId }'"
 )
 
@@ -378,20 +380,21 @@ def _eng_stop_launcher():
 
 
 @functools.lru_cache(maxsize=8)
-def _eng_stop_bash(launcher, wt):
-    """The measured Bash spelling of one server-stop call under `launcher` and the worktrees root spelled `wt` (_wt_re_text()); the
-    backslashes of both are doubled here, as the call spells them. None with no launcher or no provable root. Cached by both,
-    so a changed root never serves the matcher built for another."""
-    if not launcher or not wt:
+def _eng_stop_bash(launcher, wt, root):
+    """The measured Bash spelling of one server-stop call under `launcher`, the worktrees root spelled `wt` (_wt_re_text()) and the
+    checkout root spelled `root` (_root_re_text()); the backslashes of all are doubled here, as the call spells them. None with no
+    launcher or no provable root. Cached by all three, so a changed root never serves the matcher built for another."""
+    if not launcher or not wt or not root:
         return None
-    text = ("\"" + launcher.replace("\\", "\\\\") + _ENG_STOP_TAIL).replace("<WT>", wt.replace("\\", "\\\\"))
+    text = ("\"" + launcher.replace("\\", "\\\\") + _ENG_STOP_TAIL).replace("<WT>", wt.replace("\\", "\\\\")).replace(
+        "<ROOT>", root.replace("\\", "\\\\"))
     return re.compile(re.escape(text).replace("<PID>", r"[0-9]{1,7}"))
 
 
 def _wrapped_eng_stop(command):
     """Decode only the measured stop wrapper, after raw-call judging and before that rule's own match."""
     launcher = _eng_stop_launcher()
-    pattern = _eng_stop_bash(launcher, _wt_re_text())
+    pattern = _eng_stop_bash(launcher, _wt_re_text(), _root_re_text())
     if not isinstance(command, str) or pattern is None or not pattern.fullmatch(command):
         return None
     try:
@@ -768,6 +771,50 @@ FABLE_TOOL = "mcp__room__fable"          # the QCA holder's Fable queue verb (mc
 STATUS_GLOBALS = ["--no-optional-locks", "-c", "core.fsmonitor=false"]     # oc#284: no index write, no fsmonitor program
 LOG_COUNT = re.compile(r"-\d{1,3}")
 LOG_SEARCH = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,119}")
+LOG_DATES = frozenset(("iso", "iso-strict", "short", "relative", "local", "unix"))          # --date=<named style>; never format:
+# A format whose WHOLE value is one quoted run (`--format="%h %s"`, the one way to write a space). The tokenizer ends a word at white space
+# inside a quote, so _git_read_single reads the run unquoted with its spaces as `_`; the value is judged by resolve.git_format as ever
+# and a quote, `$`, backtick or shell character left in it still refuses.
+QUOTED_FORMAT = re.compile(r"(?<=[ \t])(--format=|--pretty=)(['\"])([^'\"\t\r\n]*)\2(?=[ \t]|$)")      # no TAB/CR/LF: only ordinary spaces
+
+
+def _log_revs(words):
+    """The revs (at most one) of a `log` option list taken in ANY order, else None (P23-465). It needs --no-show-signature and exactly
+    one display (--oneline, or a listed --format=/--pretty=format: value); it may carry one -N, one --date=<LOG_DATES>, the two
+    driver-off switches and `-S <word>` or `-S<word>` (a quoted ASCII word), and -S only with BOTH switches. Any other option is
+    refused, so a pickaxe, textconv or output option can never ride in."""
+    seen, revs, pick, i = set(), [], None, 0
+    while i < len(words):
+        word, i = words[i], i + 1
+        if word in ("--no-show-signature", "--no-textconv", "--no-ext-diff"):
+            key = word
+        elif word == "--oneline" or resolve.git_format(word):
+            key = "display"
+        elif LOG_COUNT.fullmatch(word):
+            key = "count"
+        elif word.startswith("--date=") and word[7:] in LOG_DATES:
+            key = "date"
+        elif word.startswith("-S"):
+            key, pick = "pick", word[2:]
+            if not pick and i < len(words):
+                pick, i = words[i], i + 1          # the separate word after a bare -S is the search text, not a rev
+        elif word.startswith("-"):
+            return None
+        else:
+            revs.append(word)
+            continue
+        if key in seen:
+            return None
+        seen.add(key)
+    if pick is not None and len(pick) > 1 and pick[0] in "'\"" and pick[0] == pick[-1]:
+        pick = pick[1:-1]
+    if not {"--no-show-signature", "display"} <= seen or len(revs) > 1:
+        return None
+    if pick is not None and (not LOG_SEARCH.fullmatch(pick) or not {"--no-textconv", "--no-ext-diff"} <= seen):
+        return None
+    return revs
+
+
 # show: signature display, textconv and an external diff are all switched off, and the pretty format is named: format.pretty
 # supplies the DEFAULT format and can carry %G (gpg.program), so only the empty format, --oneline or a format whose every
 # placeholder is listed (resolve.git_format, orch#400) is lifted (REV 301820).
@@ -781,6 +828,7 @@ GIT_READ_FORMS = {
              "  or  git --no-pager -C <_scratch/wt/NAME> diff --no-textconv --no-ext-diff [--stat|-U<n>] -- <path>"),
     "show": _GIT + "show --no-show-signature --no-textconv --no-ext-diff --format= <rev> -- <path>",
     "log": (_GIT + "log --oneline --no-show-signature [-N] [<rev>] -- <path>  or  " +
+            _GIT + 'log --no-show-signature --format="%h %s" --date=iso [-N] [<rev>] -- <path>  or  ' +
             _GIT + "log --oneline --no-show-signature --no-textconv --no-ext-diff [-N] -S COMMIT_REFUSED [<rev>] -- <path>"),
     "hash-object": _GIT + "hash-object --no-filters -- <path>",
     "ls-files": _GIT + "ls-files -- <path>",
@@ -802,24 +850,44 @@ GREP_PATTERN = re.compile(r"""\s*git(?:\.exe)?(?:\s+--no-pager)?(?:\s+-C\s+\S+)?
                           r"""(?=\s+(?:""" + GREP_REV.pattern + r"""\s+)?--(?:\s|$))""")
 # oc#340: the stages of a read-only pipeline (_read_pipeline_operands). Each is an exact signature; the optional FILE is one absolute
 # plain path and is only ever read from a pipeline's first stage. The pattern is D13's quoted literal, `$` allowed last only.
+# A double-quoted one may not END in a backslash (a `$` after it is fine): Bash reads `\"` as an escaped quote, so `"a\" | git log ... | grep "x\"` is
+# one string to Bash but clean stages to _read_stages (qc_a4 f-r F1, 1449115). A single-quoted one has no escape. As _DISTRO_LITERAL.
 _READ_FILE = r"(?: (?P<file>[A-Za-z]:/[A-Za-z0-9_./-]+))?"
-_READ_PATTERN = r"""(?P<pat>"(?!-)[A-Za-z0-9_ ./\\^|-]+\$?"|'(?!-)[A-Za-z0-9_ ./\\^|-]+\$?')"""
+_READ_PATTERN = r"""(?P<pat>"(?!-)(?:[A-Za-z0-9_ ./\\^|-]*[A-Za-z0-9_ ./^|-]\$?|[A-Za-z0-9_ ./\\^|-]+\$)"|'(?!-)[A-Za-z0-9_ ./\\^|-]+\$?')"""
 READ_STAGES = (
     re.compile(r"git(?:\.exe)?(?: --no-pager)? -C (?P<dir>\S+) show HEAD:(?P<blob>[A-Za-z0-9_][A-Za-z0-9_./-]*)"),
+    # P23-274 G7: one commit's blob, with both driver switches (a configured textconv or external diff could run a program, as in
+    # SHOW_REDIRECT), and the one lint that reads it on stdin: the project's own QC ruff, no fix, no cache, no config, no output file.
+    re.compile(r"git(?:\.exe)? (?:--no-pager )?-C (?P<dir>\S+) show --no-textconv --no-ext-diff (?P<rev>[0-9a-f]{7,40}):"
+               r"(?P<blob>[A-Za-z0-9_][A-Za-z0-9_./-]*)"),
+    re.compile(r"(?P<tool>[A-Za-z]:/[A-Za-z0-9_./-]+/ruff\.exe) check --no-fix --no-cache --isolated "
+               r"--stdin-filename (?P<name>[A-Za-z0-9_][A-Za-z0-9_./-]*) -"),
     re.compile(r"grep(?: -[cnivwFPEHhl]+)* " + _READ_PATTERN + _READ_FILE),
     re.compile(r"wc -l" + _READ_FILE),
     re.compile(r"od -c" + _READ_FILE),
     re.compile(r"sed -n '[0-9]{1,5}(?:,[0-9]{1,5})?p'" + _READ_FILE),
-    re.compile(r"head (?:-[0-9]{1,3}|-n [0-9]{1,3})"),
+    re.compile(r"head(?: (?:-[0-9]{1,3}|-n [0-9]{1,3}))?"),
     # orch#43: cat is a source (one absolute file, first stage only); tr and cut read stdin only; sha256sum is a source too (P37-10).
     re.compile(r"cat (?P<file>[A-Za-z]:/[A-Za-z0-9_./-]+)"),
     re.compile(r"tr -d '\\r'"),
     re.compile(r"sha256sum" + _READ_FILE),
     re.compile(r"cut -c1-[0-9]{1,3}"),
     # Blob-less git stages; each names its own -C. status keeps oc#284's globals (STATUS_GLOBALS), so a plain status still asks.
-    re.compile(r"git(?:\.exe)?(?: --no-pager)? -C (?P<dir>\S+) ls-remote origin refs/heads/main"),
     re.compile(r"git(?:\.exe)?(?: --no-pager)? -C (?P<dir>\S+) rev-parse(?: --short)? HEAD"),
     re.compile(r"git(?:\.exe)?(?: --no-pager)? --no-optional-locks -c core\.fsmonitor=false -C (?P<dir>\S+) status --short"),
+)
+
+
+# P23-465: the stage that may SOURCE a pipe through _git_read_single instead of READ_STAGES: only these three verbs, an explicit -C.
+GIT_PIPE_SOURCE = re.compile(r"git(?:\.exe)?(?: --no-pager)? -C \S+(?: --no-pager)? (?P<verb>log|diff|show) ")
+
+# Ignore case only in cmdlet/parameter literals, never in the pattern data.
+_SELECT_NUMBER = r"[0-9]{1,5}"
+SELECT_READ_STAGES = (
+    re.compile(r"(?i:Select-String -Pattern) " + _READ_PATTERN + r"(?i: -SimpleMatch)?"
+               + r"(?:(?i: -Context) " + _SELECT_NUMBER + r"(?:," + _SELECT_NUMBER + r")?)?(?i: -CaseSensitive)?"),
+    re.compile(r"(?i:Select-Object) (?:(?i:-Skip) " + _SELECT_NUMBER + r"(?:(?i: -First) " + _SELECT_NUMBER + r")?"
+               + r"|(?i:-First|-Last) " + _SELECT_NUMBER + r"|(?i:-Index) " + _SELECT_NUMBER + r"(?:," + _SELECT_NUMBER + r")*)"),
 )
 
 
@@ -846,40 +914,93 @@ def _read_stages(command):
     return [*pipelines, stages]
 
 
+def _is_qc_ruff(path):
+    """True when `path` is, with no link or junction on it, the project's own `_scratch/qc/.venv/Scripts/ruff.exe`."""
+    expected = resolve.same_forms(str(config.PROJECT_DIR / "_scratch" / "qc" / ".venv" / "Scripts" / "ruff.exe"))
+    given = resolve.same_forms(path)
+    return bool(expected and given and given[1] == expected[1])
+
+
+def _git_read_dir(where, distro=False):
+    """A plain project directory, or the exact canonical distro checkout when a Select composition enables it."""
+    if (not os.path.isabs(where) or not resolve.plain_word(where)
+            or ".." in where.replace("\\", "/").split("/")):
+        return False
+    if resolve.inside(resolve.real(where), resolve.real(str(config.PROJECT_DIR))):
+        return True
+    if not distro:
+        return False
+    forms = resolve.same_forms(where)
+    canonical = resolve.same_forms(worktrees.DISTRO_REPO)
+    return bool(forms and canonical and forms[1] == canonical[1]
+                and os.path.isdir(os.path.join(where, ".git")))
+
+
+def _git_pipe_source(stage, extended=False, distro=False):
+    """One git source and its operands/root; extended sources use the nonrecursive single-command grammar."""
+    prefix = GIT_PIPE_SOURCE.match(stage)
+    distro = distro and prefix is not None and prefix["verb"] in ("show", "log")
+    for signature in READ_STAGES:
+        match = signature.fullmatch(stage)
+        if match is None or not match.groupdict().get("dir"):
+            continue
+        names = match.groupdict()
+        here, blob = names["dir"], names.get("blob")
+        if not _git_read_dir(here, distro) or (blob and ".." in blob.split("/")):
+            return None
+        if distro and not resolve.inside(resolve.real(here), resolve.real(str(config.PROJECT_DIR))) and blob:
+            if any(part.lower() in ("", ".", "..", ".git") for part in blob.split("/")):
+                return None
+        operands = {f"{names.get('rev') or 'HEAD'}:{blob}", blob} if blob else set()
+        return operands, resolve.real(here)
+    if extended and prefix:
+        found = _git_read_single(stage, distro=distro)
+        if found is not None and found[1] is not None:
+            return found
+    return None
+
+
 def _read_pipeline_operands(command):
-    """(operands, -C dir or None) of a read-only pipeline whose stages are ALL exact signatures (READ_STAGES), else None. Only a
-    pipeline's FIRST stage takes input: a `git -C <dir> show HEAD:<path>` blob or one absolute file operand; later stages read
-    stdin. Every git stage names its own -C, and all resolve to ONE repo (a stage with none, or another repo, returns None).
-    The operands are what _config_hit and _lifted_where consume: each absolute file, and both spellings of a blob (the raw
-    `HEAD:<path>` token, and `<path>` so _lifted_where judges the real file under -C, secrets included)."""
+    """The exact sourced read compositions and their operands/-C root, or None.
+    Select compositions are one git-first pipeline with only bounded stdin Select stages. Other compositions retain
+    their existing sourced stages and chains. Both spellings of a blob remain operands, judged under its actual root.
+    """
     pipelines = _read_stages(command)
     if not pipelines:
         return None
+    if any(re.match(r"(?i:Select-(?:String|Object))(?: |$)", stage) for stages in pipelines for stage in stages):
+        if len(pipelines) != 1:
+            return None
+        stages = pipelines[0]
+        if (len(stages) < 2 or not GIT_PIPE_SOURCE.match(stages[0])
+                or not all(any(signature.fullmatch(stage) for signature in SELECT_READ_STAGES) for stage in stages[1:])):
+            return None
+        return _git_pipe_source(stages[0], extended=True, distro=True)
     operands, where = set(), None
     for stages in pipelines:
         for n, stage in enumerate(stages):
+            if not n:
+                source = _git_pipe_source(stage, extended=len(pipelines) == 1 and len(stages) > 1)
+                if source is not None:
+                    if where not in (None, source[1]):
+                        return None
+                    operands |= source[0]
+                    where = source[1]
+                    continue
             m = next((found for sig in READ_STAGES if (found := sig.fullmatch(stage))), None)
             if m is None:
                 return None
             names = m.groupdict()
-            if n and (names.get("file") or names.get("dir")):
+            if names.get("dir") or (n and names.get("file")):
                 return None
-            if not n and not (names.get("file") or names.get("dir")):
+            if names.get("tool") and (".." in names["tool"].split("/") or ".." in names["name"].split("/")
+                                      or not _is_qc_ruff(names["tool"])):
+                return None                                  # only the project's own QC ruff; the name is never opened
+            if not n and not names.get("file"):
                 return None                                  # every pipeline starts with a sourced stage
             if not n and stage.startswith(("cat ", "sha256sum ")) and len(stages) < 2:
                 return None                                  # cat and sha256sum are sources for a later stage; a lone one still asks
-            if names.get("dir"):
-                here, blob = names["dir"], names.get("blob")
-                if (not os.path.isabs(here) or not resolve.plain_word(here) or ".." in here.replace("\\", "/").split("/")
-                        or (blob and ".." in blob.split("/")) or not resolve.inside(resolve.real(here), resolve.real(str(config.PROJECT_DIR)))):
-                    return None
-                here = resolve.real(here)
-                if where not in (None, here):
-                    return None
-                where = here
-                if blob:
-                    operands |= {"HEAD:" + blob, blob}
-            elif names.get("file"):
+            if names.get("file"):
                 if ".." in names["file"].split("/"):
                     return None
                 operands.add(names["file"])
@@ -993,6 +1114,70 @@ def _skill_operand(p, listing):
     return any(resolve.inside(forms[1], r) and (listing or forms[1] != r) for r in (resolve.real(str(d)) for d in config.DESK_DIRS))
 
 
+# P49-42: a read-only `git grep` over ONE revision of the distro repo. Its
+# grammar is private (GREP_PATTERN, GREP_REV and GREP_FLAG's callers are untouched): `--no-pager` mandatory, the exact canonical
+# distro root, one quoted literal or `-e <literal>` repeated (the literal class adds `:` and `@` to the shared one), exactly one ref,
+# then ` -- ` and plain repo-relative paths, single spaces, one command. The ref is never a path operand.
+_DISTRO_WORD = "A-Za-z0-9_ ./^|:@"
+# A double-quoted literal may not END in a backslash: Bash reads `\"` as an escaped quote, so `"a\" -e "x|y\"` is one string to Bash but two
+# clean literals to the tokenizer and this regex, leaving the `|` unquoted (revw3 1213974). A single-quoted one has no escape.
+_DISTRO_LITERAL = ('(?:"(?!-)[' + _DISTRO_WORD + r"\\-]*[" + _DISTRO_WORD + '-]"' + "|'(?!-)[" + _DISTRO_WORD + r"\\-]+')")
+_DISTRO_PATH = r"[A-Za-z0-9_.][A-Za-z0-9_./-]*"
+_DISTRO_GREP = re.compile(r"git(?:\.exe)? --no-pager -C (?P<dir>\S+) grep(?: " + GREP_FLAG.pattern + r")*"
+                          r" (?:" + _DISTRO_LITERAL + r"|-e " + _DISTRO_LITERAL + r"(?: -e " + _DISTRO_LITERAL + r")*)"
+                          r" (?P<ref>\S+) -- (?P<paths>" + _DISTRO_PATH + r"(?: " + _DISTRO_PATH + r")*)")
+_DISTRO_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,59}")
+
+
+def _distro_grep_operands(command):
+    """(the path operands, the -C dir as written) of a `_DISTRO_GREP` call, else None. The -C names the canonical distro repo
+    itself (worktrees.DISTRO_REPO: no link on its path, a `.git` inside, no `..`). The ref is plain (no `..`, `//`, `:`, `^`, `~`,
+    `@{`, trailing `/`, `.` or `.lock`) and, if it equals a path word, the call is refused, so no path leaves the operand set unjudged. A path has no
+    empty, `.`, `..` or `.git` segment. The operands go back with the -C so _lifted_where judges every one under the distro repo
+    (secrets, key store) and _config_hit lifts only those words. Residual, named: git still reads the distro repo's own config
+    (a seat cannot write it, oc#283; the same class as oc#290)."""
+    if not isinstance(command, str):
+        return None
+    m = _DISTRO_GREP.fullmatch(command.strip())
+    if not m:
+        return None
+    where, ref, paths = m["dir"], m["ref"], m["paths"].split(" ")
+    forms = resolve.same_forms(where) if resolve.plain_word(where) and os.path.isabs(where) else None
+    if (forms is None or resolve.DRIVE_RELATIVE.match(where) or ".." in where.replace("\\", "/").split("/")
+            or forms[1] != resolve.real(worktrees.DISTRO_REPO) or not os.path.isdir(os.path.join(where, ".git"))):
+        return None
+    if (not _DISTRO_REF.fullmatch(ref) or ".." in ref or "//" in ref or ref.endswith(("/", ".", ".lock")) or ref in paths
+            or any(part.lower() in ("", ".", "..", ".git") for p in paths for part in p.split("/"))):
+        return None
+    return set(paths), where
+
+
+# P23-276 (orch 1441890, revw3 1441842): the Desk's read-only hash helper `python -I <project>/tools/lf_sha.py <file>+`, which prints
+# each file's LF-normalised sha256[:16] and its path. It lived in the gitignored _scratch until P57-8 (orch 1704126), and stays pinned by
+# its bytes, not its place: the script is only trusted while its LF sha256 equals this constant, and a changed byte keeps today's verdict.
+# The text the pin names is held in test_lf_sha_rule.py; a rewrite of the helper is a rules.py landing. The pin covers the script, not
+# what it imports: python puts the script's own folder (tools, which a landing can write) first on sys.path, so only
+# `-I` (no script dir, no PYTHON* variables) is lifted, and the bare form asks as before (qc_a4 f-r F1 1443413, orch 1443438).
+LF_SHA_PIN = "e0b06af12e1a89933836a0d67ad01aab1c845f0ba53fdad8761d6e79729ce8da"
+
+
+def _lf_sha_script(words, cwd):
+    """True when `words` is exactly one plain word naming this project's tools/lf_sha.py (canonical, an existing file) whose
+    LF-normalised sha256 is LF_SHA_PIN. The helper's own path must also carry no link or junction (same_forms), else the open would
+    follow it to another file and the word naming that file would pass _is (revw3 1442547). A missing, linked, unreadable or different
+    helper is False, never an error."""
+    if len(words) != 1 or cwd is None:
+        return False
+    try:
+        script = os.path.join(str(config.PROJECT_DIR), "tools", "lf_sha.py")
+        if not (resolve.same_forms(script) and _is(words[0], cwd, script) and os.path.isfile(script) and os.path.isabs(words[0])):
+            return False
+        with open(script, "rb") as stream:
+            return hashlib.sha256(stream.read().replace(b"\r\n", b"\n")).hexdigest() == LF_SHA_PIN
+    except OSError:
+        return False
+
+
 def _git_read_operands(command, strict=True, held=(), cwd=None):
     """(The path operands, the -C dir or None) of a frozen read form, else None. Desk context additionally permits
     literal repo-file sha256sum (`--` optional) and the working-tree diff at the root (cwd there, or an explicit absolute
@@ -1000,7 +1185,7 @@ def _git_read_operands(command, strict=True, held=(), cwd=None):
     False skips only the no-rev form's registered-worktree and inside-the-tree checks, so a call that merely LOOKS like that
     form still has its operands judged under -C by _lifted_where (secrets hold there whether or not the form is lifted).
     After `git|git.exe --no-pager` (the three diff forms below may omit `--no-pager`; the rest require it), in exactly this
-    order, with an optional `-C <abs plain dir under C:\\projects>` before the verb:
+    order, with an optional `-C <abs plain dir inside PROJECT_DIR>` before the verb:
         diff --stat <rev> <rev> -- <path>+
         diff --no-textconv --no-ext-diff [--stat|--name-status|-U<d>] <rev> <rev> -- <path>+     two revs: a work-tree diff would
             run clean filters; --name-status (P23-244) is taken with two revs only
@@ -1013,9 +1198,10 @@ def _git_read_operands(command, strict=True, held=(), cwd=None):
             residual, oc#290: seats cannot write repo config, oc#283)
         hash-object --no-filters -- <path>+           raw-file blob ids; no -w, so no object is written
         status --short [-- <path>+]                   needs `--no-optional-locks -c core.fsmonitor=false` before -C
-        log --oneline|FORMAT --no-show-signature [-N] [<rev>] -- <path>+     FORMAT (orch#400) is resolve.git_format's
-            `--format=<listed placeholders>` or `--pretty=format:<same>`; the same lifts `show`'s --format= slot
-        log --oneline --no-show-signature --no-textconv --no-ext-diff [-N] -S <ASCII word> [<rev>] -- <path>+
+        log (--no-show-signature, one of --oneline|FORMAT, [-N], [--date=<LOG_DATES>], [<rev>]) -- <path>+    options in ANY order
+            (_log_revs, P23-465); FORMAT (orch#400) is resolve.git_format's `--format=<listed placeholders>` or
+            `--pretty=format:<same>`, which may be ONE quoted run (QUOTED_FORMAT); the same lifts `show`'s --format= slot
+        log ... also -S <ASCII word> or -S<word> (quotes allowed), only with BOTH --no-textconv and --no-ext-diff
         rev-parse (--verify [--short] <rev> | --show-toplevel | --git-path <path>)
         show --no-show-signature --no-textconv --no-ext-diff (--format=|--oneline) [--stat|--name-only|--no-patch] <rev> -- <path>+
         ls-files -- <path>+
@@ -1024,7 +1210,9 @@ def _git_read_operands(command, strict=True, held=(), cwd=None):
             as the pattern token right after the anchored `git [-C <dir>] grep <flags>` prefix (GREP_PATTERN), so a `|` inside it
             is not a pipe and a quote anywhere else is judged as before. Pager residual: an accepted form without --no-pager under
             oc#295, not a guarantee that git will not page.
-    A `;`/`|` chain of exact read stages (git -C <dir> show HEAD:<path>, ls-remote origin refs/heads/main, rev-parse [--short] HEAD,
+    P49-42: `git --no-pager -C <the distro repo> grep ...` at one ref is _distro_grep_operands' own form, tried first.
+    A `;`/`|` chain of exact read stages (a log, diff or show of the grammar above with an explicit -C, as the FIRST stage of a one-pipeline
+    chain only, P23-465; git -C <dir> show HEAD:<path> or, with both driver switches, <hex>:<path>, the QC ruff's stdin lint, rev-parse [--short] HEAD,
     guarded status --short, cat <abs file>, grep, wc -l, od -c, sed -n 'N,Mp', head -N, and stdin-only tr -d '\r', sha256sum, cut -c1-N)
     is read first, by _read_pipeline_operands, and lifted only when every stage matches and each `;` pipeline starts sourced. Otherwise: no other option, no other -c, no chaining, redirect or substitution, no glob or `:(` magic, no `..` or `:` in a rev, so
     no blob, range or one-sided diff. _config_hit lifts the config hits those operands cause and nothing else: the -C dir,
@@ -1036,6 +1224,8 @@ def _git_read_operands(command, strict=True, held=(), cwd=None):
     skills = _skill_hash_operands(command) or _skill_list_operands(command)
     if skills:
         return skills, None
+    if distro := _distro_grep_operands(command):          # P49-42: grep at one ref of the distro repo; its own grammar, above
+        return distro
     desk = roles.has_behavior(held, "stands_in_for_escalations")
     if (desk or roles.has_behavior(held, "validates")) and cwd is not None:
         # Literal Desk reads lift only file operands; Git's configured filter/fsmonitor/pager residual remains.
@@ -1045,6 +1235,9 @@ def _git_read_operands(command, strict=True, held=(), cwd=None):
             cut, root, hashing = None, None, False
             if desk and words[0] == "sha256sum":
                 cut = 2 if words[1:2] == ["--"] else 1
+            elif (desk and words[0].lower() in ("python", "python.exe") and words[1:2] == ["-I"] and _lf_sha_script(words[2:3], cwd)
+                  and all(os.path.isabs(w) for w in words[3:])):
+                cut = 3           # P23-276: the Desk's LF hash helper, isolated (-I); its operands are judged below like sha256sum's
             elif words[:1] == ["git"]:
                 i = 2 if words[1:2] == ["--no-pager"] else 1
                 if words[i:i + 1] == ["-C"] and i + 1 < len(words):
@@ -1100,9 +1293,16 @@ def _git_read_operands(command, strict=True, held=(), cwd=None):
     piped = _read_pipeline_operands(command)
     if piped is not None:
         return piped
+    return _git_read_single(command, strict)
+
+
+def _git_read_single(command, strict=True, distro=False):
+    """The frozen single-command git read grammar described above, without the Desk literals and without any pipeline reading, so a
+    pipe's first stage may delegate here and the two can never recurse (P23-465; tests pin that this body names neither caller)."""
     quoted = GREP_PATTERN.match(command)
     if quoted:
         command = command[:quoted.start(1)] + "Q" + command[quoted.end(1):]
+    command = QUOTED_FORMAT.sub(lambda m: m[1] + m[3].replace(" ", "_"), command)
     if NOT_SIMPLE.search(command) or "$" in command:
         return None
     try:
@@ -1118,8 +1318,7 @@ def _git_read_operands(command, strict=True, held=(), cwd=None):
         i += 3
     if i + 1 < len(words) and words[i] == "-C":
         where, i = words[i + 1], i + 2
-        if (not os.path.isabs(where) or not resolve.plain_word(where) or ".." in where.replace("\\", "/").split("/")
-                or not resolve.inside(resolve.real(where), resolve.real(str(config.PROJECT_DIR)))):
+        if not _git_read_dir(where, distro):
             return None
         if not pager_off and words[i:i + 1] == ["--no-pager"]:          # orch#396: `-C <dir> --no-pager` is `--no-pager -C <dir>`
             pager_off, i = True, i + 1
@@ -1173,28 +1372,18 @@ def _git_read_operands(command, strict=True, held=(), cwd=None):
             cut = 3 if rest[2:3] == ["--short"] else 2
             if len(rest) == cut + 1:
                 revs, paths = rest[cut:], []
-    elif (verb == "log" and (rest[1:2] == ["--oneline"] or resolve.git_format(rest[1] if len(rest) > 1 else ""))
-          and rest[2:3] == ["--no-show-signature"] and "--" in rest):
-        cut = rest.index("--")
-        pre = rest[3:cut]
-        pickaxe = pre[:2] == ["--no-textconv", "--no-ext-diff"]
-        if pickaxe:
-            pre = pre[2:]
-        if pre and LOG_COUNT.fullmatch(pre[0]):
-            pre = pre[1:]
-        if pickaxe:
-            if len(pre) < 2 or pre[0] != "-S" or not LOG_SEARCH.fullmatch(pre[1]):
-                return None
-            pre = pre[2:]
-        if len(pre) > 1:
-            return None
-        revs, paths = pre, rest[cut + 1:]
+    elif verb == "log" and "--" in rest and (revs := _log_revs(rest[1:rest.index("--")])) is not None:
+        paths = rest[rest.index("--") + 1:]
     if paths is None or (not paths and verb not in ("status", "rev-parse")) or not (pager_off or pager_free):
         return None
     if not all(GIT_REV.fullmatch(r) and not r.startswith("-") and ".." not in r for r in revs):
         return None
     if not all(resolve.plain_word(p) and not p.startswith(("-", ":")) and not resolve.GLOB_CHARS.search(p) for p in paths):
         return None
+    if distro and where is not None and not resolve.inside(resolve.real(where), resolve.real(str(config.PROJECT_DIR))):
+        if (set(paths) & set(revs) or any(not re.fullmatch(_DISTRO_PATH, p)
+                or any(part.lower() in ("", ".", "..", ".git") for part in p.split("/")) for p in paths)):
+            return None
     if in_tree and strict:       # every operand must land inside the registered tree, off git's own entries and the live config
         tree, live = resolve.real(where), _meta_paths()
         for p in paths:
@@ -1241,6 +1430,121 @@ WRITERS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 # The git name may be one whole quoted word ('git', "git.exe"); a spliced one (g'i't) is not read: oc#283.
 GIT_CONFIG_WRITE = re.compile(r"(?<![\w.-])([\"']?)git(?:\.exe)?\1(?:\s+-C\s+(?:\"[^\"]*\"|'[^']*'|\S+))?\s+config\b"
                               r"(?![^;&|\r\n]*\s(?:--get\S*|--list|-l|--show-origin|--show-scope)(?:\s|$))", re.I)
+
+
+# P23-273 (orch 1431680, revw3 1432401): the one redirect around `git show` that is not an effect. The whole call, plain words and
+# single spaces: a hex commit alone, or <hex>:<path> (which must carry both driver switches), then one `>` to an absolute file.
+SHOW_REDIRECT = re.compile(
+    r"git(?:\.exe)? (?:--no-pager )?(?:-C (?P<dir>\S+) )?show (?P<switches>--no-textconv --no-ext-diff )?"
+    r"(?P<sha>[0-9a-f]{7,40})(?::(?P<blob>[A-Za-z0-9_][A-Za-z0-9_./-]*))? > (?P<out>[A-Za-z]:/[A-Za-z0-9_./-]+)")
+
+
+def _show_redirect_ok(command, held, cwd):
+    """True for `git [--no-pager] [-C <abs dir in the project>] show [--no-textconv --no-ext-diff] <hex>[:<path>] > <target>` when
+    <hex>:<path> carries both switches (only the bare commit keeps oc#290's configured-driver residual) and the target is
+    a plain absolute file, with no wildcard in -C and no .git component in the target, that is either (an ENG holder) strictly
+    inside <project>/_scratch and off the live config, (a QCA holder, P23-275) the same strictly inside <project>/_scratch/qc, or (a DESK
+    holder) in a chair's work/ tree of this room. Empty `held` lifts none; the base verdict already judged
+    every operand, so this lifts only the guard's own escalate."""
+    m = SHOW_REDIRECT.fullmatch(command)
+    if not m or (m["blob"] and not m["switches"]) or ".." in m["out"].split("/") or ".." in (m["blob"] or "").split("/"):
+        return False
+    here = m["dir"]
+    if here and (not os.path.isabs(here) or not resolve.plain_word(here) or resolve.GLOB_CHARS.search(here)
+                 or ".." in here.replace("\\", "/").split("/")
+                 or not resolve.inside(resolve.real(here), resolve.real(str(config.PROJECT_DIR)))):
+        return False
+    target = resolve.real(m["out"])
+    if any(part.lower() == ".git" for part in (*m["out"].split("/"), *target.split("/"))):
+        return False                 # any git entry, as written or resolved: .git/index and HEAD are repository data (revw3 1432847)
+    if roles.has_behavior(held, "stands_in_for_escalations") and cwd is not None and resolve.chair_work(m["out"], cwd):
+        return True
+    if resolve.inside(target, resolve.real(str(config.PROJECT_DIR / "_scratch" / "qc" / ".venv"))):
+        return False                 # _is_qc_ruff trusts that ruff.exe by location: an export must not plant the bytes it runs (qc_a4 f-r F2)
+    keys = {roles.role_key(r) for r in held}
+    if "ENG" in keys:
+        scratch = resolve.real(str(config.PROJECT_DIR / "_scratch"))
+    elif "QCA" in keys:                                   # P23-275: the auditor's base-file export, into its own _scratch/qc, no link on it
+        forms = resolve.same_forms(str(config.PROJECT_DIR / "_scratch" / "qc"))
+        scratch = forms[1] if forms else None
+    else:
+        return False
+    return (scratch is not None and target != scratch and resolve.inside(target, scratch) and not os.path.isdir(target)
+            and target not in _meta_paths())
+
+
+def _git_read_effect(command, msys=False, held=(), cwd=None):
+    """Named effects of log/show; only a complete existing read pipeline, or one _show_redirect_ok form, is exempt."""
+    if not isinstance(command, str) or _read_pipeline_operands(command) is not None or _show_redirect_ok(command, held, cwd):
+        return None
+    masked, found, position = list(command), False, 0
+    for span in _git_config_spans(command, msys):
+        base = command.find(span, position)
+        position = base + len(span)
+        try:
+            contexts = resolve._contexts(span, msys)
+            if contexts is None:
+                continue
+            raws, offset = [], 0
+            for raw, _ in resolve.shell_words(span, msys):
+                start = span.find(raw, offset)
+                if raws and any(code in "sd" for code in contexts[offset:start]):
+                    raws[-1] += span[offset:start] + raw
+                else:
+                    raws.append(raw)
+                offset = start + len(raw)
+            words = [resolve._dequote(raw, msys) for raw in raws]
+        except ValueError:
+            continue
+        i = 0
+        while i < len(words):
+            redirect = resolve.REDIRECT.match(words[i])
+            if redirect:
+                i += 2 if redirect.end() == len(words[i]) else 1
+            elif msys and resolve.ASSIGNED_WORD.match(words[i]):
+                i += 1
+            else:
+                break
+        if i >= len(words) or resolve.verb_of(words[i]) != "git":
+            continue
+        i, configured = i + 1, False
+        while i < len(words) and words[i].startswith("-"):
+            option = words[i]
+            configured |= option.startswith("-c") or option.split("=", 1)[0] == "--exec-path"
+            i += 2 if option in (*GIT_VALUE_GLOBALS, "--exec-path") else 1
+        if i >= len(words) or re.split(r"[<>]", words[i], maxsplit=1)[0] not in ("log", "show"):
+            continue
+        found = True
+        cut = words.index("--", i + 1) if "--" in words[i + 1:] else len(words)
+        effects = {"--output", "--exec-path", "--textconv", "--ext-diff"}
+        if configured or any(w.split("=", 1)[0] in effects for w in words[i + 1:cut]):
+            return "an output, config or external-driver option on git log/show"
+        offset = 0
+        for n, raw in enumerate(raws):
+            start = span.find(raw, offset)
+            offset = start + len(raw)
+            if i < n < cut and resolve.git_format(raw):
+                value = base + start + raw.index("=") + 1
+                masked[value:base + offset] = " " * (base + offset - value)
+    if not found:
+        return None
+    text = "".join(masked)
+    codes = resolve._contexts(text, msys)
+    if codes is None:
+        return "git log/show with shell syntax that cannot be read confidently"
+    j = 0
+    while j < len(text):
+        if codes[j] in "cp":
+            if text[j] == ("\\" if msys else "`"):
+                j += 2
+                continue
+            if not msys and text[j] == "&" and not text[:j].strip():
+                j += 1
+                continue
+            if text[j] in ";&|<>\r\n":
+                return "a chain or redirect around git log/show"
+        j += 1
+    return None
 
 
 def _git_config_spans(command, msys):
@@ -1394,32 +1698,28 @@ GIT_VALUE_GLOBALS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namesp
 
 
 def _git_config_write(command, msys=False):
-    """Add extra-global/repeated-C config heads; bare/single-C judgments remain the regex floor's."""
+    """Judge every recognized config head by exact query actions and arities, alongside the unchanged regex floor."""
     for span in _git_config_spans(command, msys):
         try:
             raws = [raw for raw, _ in resolve.shell_words(span, msys)]
             if not raws or not re.fullmatch(r"([\"']?)git(?:\.exe)?\1", raws[0], re.I):
                 continue
-            i, directories, extra, malformed = 1, 0, False, False
+            i, malformed = 1, False
             while i < len(raws):
                 option = resolve._dequote(raws[i], msys)
                 if option.startswith("--git-dir="):
-                    extra = True
                     malformed |= not resolve._dequote(option.partition("=")[2], msys)
                     i += 1
                 elif option in GIT_VALUE_GLOBALS and i + 1 < len(raws):
                     value = resolve._dequote(raws[i + 1], msys)
-                    directories += option == "-C"
-                    extra |= option != "-C"
                     malformed |= option != "-C" and not value
                     i += 2
                 elif option.startswith("-"):
-                    extra, i = True, i + 1           # a value-less global: --no-pager, --no-optional-locks, -P, --bare, ...
+                    i += 1          # a value-less global: --no-pager, --no-optional-locks, -P, --bare, ...
                 else:
                     break
             verb = resolve._dequote(raws[i], msys) if i < len(raws) else None
-            # The floor reads only an unquoted `config` after at most one -C, so a quoted verb is this function's too.
-            if (extra or directories > 1 or raws[i:i + 1] != ["config"]) and verb == "config":
+            if verb == "config":
                 if malformed or not _git_config_read(raws[i + 1:], msys):
                     return True
         except ValueError:
@@ -1769,7 +2069,8 @@ def _git_push_grant(tool, tool_input, cwd, workspace, perms, held=()):
     if not paths or any(not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", p) or
                         {".", ".."} & set(p.split("/")) for p in paths):
         return _verdict("git commit", "deny", "commit paths must be literal relative paths", "builtin")
-    return _verdict("git commit", "allow", "a path-scoped commit in this chair's tree", "builtin")
+    # `commit`: the tree and operands, for approve.py's still-due-review refusal (P54-35).
+    return _verdict("git commit", "allow", "a path-scoped commit in this chair's tree", "builtin") | {"commit": (str(target), paths)}
 
 
 # ---- DESK WORKTREE GIT (orch#14/P21-38; owner room:440526) -------------------------------------------------------------
@@ -1820,7 +2121,7 @@ def _desk_worktree_git(tool, tool_input, held):
 # P20-7 (orch#334; owner 947892, 948065): the Desk's own git in its repo root or a registered worktree of it. Consulted only
 # when rules.toml's verdict is an escalate; never lifts a deny or a builtin. commit is _git_push_grant's, push the broker's.
 DESK_REPO_VERBS = frozenset({"status", "log", "diff", "add", "mv", "worktree", "branch", "checkout", "switch", "merge",
-                             "rebase", "stash", "fetch", "pull"})
+                             "rebase", "stash"})
 DESK_REPO_FORBIDDEN = re.compile(r"--(?:force.*|exec.*|upload-pack.*|receive-pack.*|output.*|git-dir.*|work-tree.*|hard|config.*"
                                  r"|ext-diff|textconv|no-verify)|-[A-Za-z]*[fFDxcMC][A-Za-z]*")
 DESK_REPO_WORKTREE_SUBS = frozenset({"add", "remove", "prune", "list", "move"})
@@ -1946,24 +2247,43 @@ def _is(word, cwd, target):
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
-def _own_pad(session):
+def _chair_pad_base(chair, context):
+    """The chair's own temp root's tmp\\ (room/chair_tmp.py), where Claude's scratchpad lands once its TEMP is redirected there, or None
+    when the chair or the occupant's generation is not known."""
+    generation = (context or {}).get("generation")
+    if not chair or type(generation) is not int:
+        return None
+    try:
+        return str(chair_tmp.root_of(config.CHAIRS_ROOT, chair, generation) / "tmp")
+    except chair_tmp.TmpError:
+        return None
+
+
+def _own_pad(session, extra_base=None):
     """A Claude chair's own session scratchpad: the ONE existing directory <temp>/claude/<one segment>/<session>/scratchpad, else
-    None. The middle segment is whatever Claude names the project (a slug once, an opaque hex id now), so it is found, never
-    guessed; the session is the CURRENT occupant's, from the authenticated context, never taken from the call. Zero or several
-    matches, or a folder that will not list, mean no pad, so the caller falls to ordinary judgment. The unique-session folder is
-    Claude's convention, not a proof that nobody can create or copy one by hand; callers keep the link and containment checks."""
+    None. <temp> is this process's (or SCRATCH_BASE) and, when `extra_base` is given, the chair's own temp root's tmp\\ as well: ONE
+    match across both, so two pads are no pad. The middle segment is whatever Claude names the project (a slug once, an opaque hex id
+    now), so it is found, never guessed; the session is the CURRENT occupant's, from the authenticated context, never taken from the
+    call. Zero or several matches, or a folder that will not list, mean no pad, so the caller falls to ordinary judgment. The
+    unique-session folder is Claude's convention, not a proof that nobody can create or copy one by hand; callers keep the link and
+    containment checks."""
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return None
-    base = os.path.join(SCRATCH_BASE or tempfile.gettempdir(), "claude")
-    try:
-        with os.scandir(base) as entries:
-            found = [pad for entry in entries if os.path.isdir(pad := os.path.join(entry.path, session, "scratchpad"))]
-    except OSError:
-        return None
+    found = []
+    first = SCRATCH_BASE or tempfile.gettempdir()
+    bases = [first] if extra_base is None or os.path.normcase(extra_base) == os.path.normcase(first) else [first, extra_base]    # one base counted once
+    for base in bases:
+        try:
+            with os.scandir(os.path.join(base, "claude")) as entries:
+                found += [pad for entry in entries if os.path.isdir(pad := os.path.join(entry.path, session, "scratchpad"))]
+        except FileNotFoundError:
+            continue                                  # no scratchpads under this base yet (the chair's own root has none until Claude makes one)
+        except OSError:
+            return None
     return found[0] if len(found) == 1 else None
 
 
-def _routine_scratch(tool, tool_input, workspace, context):
+def _routine_scratch(tool, tool_input, workspace, context, chair=None):
     """oc room:16220: a structured Write/Edit into the chair's OWN Claude session scratchpad, a NEW session-bound
     boundary (not oc#37's work/). The payload's session must BE the chair's current occupant; a predecessor, another
     chair's scratchpad, a link or a Codex chair is not routine. No shell writes: this class is structured tools only."""
@@ -1975,7 +2295,7 @@ def _routine_scratch(tool, tool_input, workspace, context):
     target = (tool_input or {}).get("file_path")
     if not isinstance(target, str) or not os.path.isabs(target) or resolve.DRIVE_RELATIVE.match(target):
         return False
-    root = _own_pad(session)
+    root = _own_pad(session, _chair_pad_base(chair, ctx))
     if root is None or resolve.local_form(target) != target or not resolve.same_forms(root):
         return False                            # no device or share form; the root and its ancestors are not links
     p = resolve.same_forms(target)              # a structured path: no shell word rules, but written must equal resolved
@@ -1986,7 +2306,7 @@ def routine(tool, tool_input, cwd, workspace, held, context=None, chair=None):
     """The ROUTINE class this call matches, or None. Only for an ENG or QC chair, and only the one write class left."""
     if not roles.has_behavior(held, "routine_writes"):
         return None
-    if tool not in SHELLS and _routine_scratch(tool, tool_input, workspace, context):
+    if tool not in SHELLS and _routine_scratch(tool, tool_input, workspace, context, chair):
         return "a write into your own session scratchpad"
     return None
 
@@ -2031,7 +2351,7 @@ _SCREEN_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\.png")
 SCREEN_WHY = "ROOM: the OC's one fixed screen-capture script into its own session scratchpad (P45-23): allowed without an ask"
 
 
-def _screen_capture(tool, command, workspace, context, held):
+def _screen_capture(tool, command, workspace, context, held, chair=None):
     """True for the OC chair's exact capture script whose output is a .png directly in its OWN current-session scratchpad. The
     pad is found from the call's session proof by _own_pad, as _routine_scratch finds it, never from the call."""
     ctx = context or {}
@@ -2046,7 +2366,7 @@ def _screen_capture(tool, command, workspace, context, held):
     if (not _SCREEN_PATH.fullmatch(out) or not _SCREEN_NAME.fullmatch(name) or ".." in folder.split("/") or not os.path.isabs(out)
             or resolve.DRIVE_RELATIVE.match(out) or resolve.local_form(out) != out):
         return False
-    root = _own_pad(session)                   # the disk scan comes last, after every text check
+    root = _own_pad(session, _chair_pad_base(chair, ctx))      # the disk scan comes last, after every text check
     if root is None or not resolve.same_forms(root):
         return False
     written = resolve.same_forms(out)          # written must equal resolved: no link or junction on the path
@@ -2100,6 +2420,41 @@ PROCESS_READ = re.compile(r'Get-CimInstance Win32_Process -Filter "(?:' + _WQL_T
 DESK_QUIET_READ = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe' AND (CommandLine LIKE '%-m room%' OR "
                    "CommandLine LIKE '%unittest%' OR CommandLine LIKE '%pytest%')\" | "
                    "Select-Object ProcessId,CreationDate,CommandLine | Format-List")
+# P23-257 (orch 1406745, revw3 1406676): the Desk's install-preflight process listing, the same way: DESK only, equality with this one
+# string (the command of room:1358480, verbatim), never a pattern.
+DESK_PREFLIGHT_READ = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe' AND (CommandLine LIKE '%-m room --room%' OR "
+                       "CommandLine LIKE '%-m room.host%' OR CommandLine LIKE '%seam_run%' OR CommandLine LIKE '%unittest%' OR "
+                       "CommandLine LIKE '%pytest%' OR CommandLine LIKE '%http.server%' OR CommandLine LIKE '%room.testrun%')\" | "
+                       "Select-Object ProcessId, CommandLine | Format-List")
+# P23-281 (orch 1452956, revw3 1452912): the Desk's test-run process listing, hand-approved three times, the same way. The `$_` and `$(`
+# are why it is unlocated. Unlike the two above it has no Name filter, so it can list a non-python process whose command line holds one
+# of its six fixed tokens (the first 160 characters): a bounded new Desk exception, equality with this one string, never a pattern.
+DESK_TESTRUN_READ = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "
+                     "'seam_run|room\\.testrun|unittest|pytest|room\\.tests|measure_codemap' } | "
+                     "Select-Object ProcessId,ParentProcessId,CreationDate,@{n='Cmd';e={\"$($_.CommandLine)\".Substring(0,"
+                     "[Math]::Min(160,\"$($_.CommandLine)\".Length))}} | Format-List")
+DESK_READS = frozenset({
+    DESK_QUIET_READ, DESK_PREFLIGHT_READ, DESK_TESTRUN_READ,
+    "Get-CimInstance Win32_Process -Filter \"Name='python.exe' and CommandLine like '%testrun%'\" | "
+    "Select-Object ProcessId,CreationDate",
+    "Get-CimInstance Win32_Process -Filter \"Name='python.exe' and CommandLine like '%seam_run%'\" | "
+    "Select-Object ProcessId,CreationDate",
+    "Get-CimInstance Win32_Process -Filter \"Name='python.exe' and (CommandLine like '%testrun%' or "
+    "CommandLine like '%seam_run%')\" | Select-Object ProcessId,CreationDate",
+})
+# P23-266 (orch 1437620, revw3 1438291): a read-only Get-ScheduledTask listing, for any chair, as a whole command. The three asked forms
+# were unlocated only because the calculated Select columns carry a `$_` the resolver cannot read, so each column that does is one of
+# three fixed fragments, and the only other executable text is a literal comparison on one of five properties in a Where-Object. No other
+# verb, redirect, chain, newline or subexpression fits, and Stop, Unregister and Disable-ScheduledTask keep the `process` ask.
+_TASK_TEST = (r"\$_\.(?:TaskName|TaskPath|State|Principal\.RunLevel|Principal\.UserId) -(?:eq|ne|match|notmatch|like) "
+              r"'(?:[A-Za-z0-9 _.|^*:-]|\\\\)+'")
+_TASK_COLUMN = (r"(?:TaskName|TaskPath|State|Description|URI|@\{n='User';e=\{\$_\.Principal\.UserId\}\}"
+                r"|@\{n='Run';e=\{\$_\.Principal\.RunLevel\}\}"
+                r"|@\{n='Exec';e=\{\(\$_\.Actions \| Select-Object -First 1\)\.Execute\}\})")
+SCHEDULED_TASK_READ = re.compile(
+    r"Get-ScheduledTask(?: -TaskName [A-Za-z0-9_*.-]+)?"
+    r"(?: \| Where-Object \{ " + _TASK_TEST + r"(?: -(?:or|and) " + _TASK_TEST + r")? \}){0,2}"
+    r" \| Select-Object " + _TASK_COLUMN + r"(?:," + _TASK_COLUMN + r")*(?: \| Format-(?:Table|List))?", re.I | re.A)
 
 
 def _fixed_read(tool, command, held, bound):
@@ -2109,7 +2464,7 @@ def _fixed_read(tool, command, held, bound):
     link, not a live config surface."""
     if tool != "PowerShell" or not isinstance(command, str):
         return False
-    if PROCESS_READ.fullmatch(command) or (command == DESK_QUIET_READ and "DESK" in held):
+    if PROCESS_READ.fullmatch(command) or SCHEDULED_TASK_READ.fullmatch(command) or (command in DESK_READS and "DESK" in held):
         return True
     got = HASH_READ.fullmatch(command)
     if not got:
@@ -2282,6 +2637,17 @@ class Rules:
         return frozenset(resolve.real(p) for p in paths)
 
     def evaluate(self, tool, tool_input, cwd, workspace=None, chair=None, context=None):
+        """Keep prior refusals; every final allow passes the git-read effect guard."""
+        verdict = self._evaluate_refined(tool, tool_input, cwd, workspace, chair, context)
+        if verdict["disposition"] == "allow" and tool in SHELLS:
+            command = tool_input.get("command") if isinstance(tool_input, dict) else None
+            effect = _git_read_effect(command, tool == "Bash", self.roles(chair) if chair else (), cwd)
+            if effect:
+                return _verdict("git read effects", "escalate", "ROOM: " + effect + "; asking @OC",
+                                "builtin", to="@OC")
+        return verdict
+
+    def _evaluate_refined(self, tool, tool_input, cwd, workspace=None, chair=None, context=None):
         """`context` is the call's session proof ({session_id, occupant_session, vendor}), injected by Approvals from
         occupancy; only ROUTINE's own-scratch class, the OC screen-capture allow (_screen_capture), the config verdict's
         spill-copy source lift, and its synthetic-cwd skip and hint for a shell left in its own tool-results folder
@@ -2335,7 +2701,7 @@ class Rules:
             return _verdict("unjudged", "escalate", "ROOM: a command nobody can read (an encoded or opaque shell body); asking @OC"), False
         if tool == "PowerShell" and _monitor_read(tool_input.get("command")):
             return _verdict("read-only monitor", "allow", "a known local port/process metadata read", "builtin"), False
-        if _screen_capture(tool, tool_input.get("command"), workspace, context, self.roles(chair) if chair else ()):
+        if _screen_capture(tool, tool_input.get("command"), workspace, context, self.roles(chair) if chair else (), chair):
             return _verdict("screen capture", "allow", SCREEN_WHY, "OC screen capture"), False
         if tool in SHELLS and _reaches_secret_holder(tool_input.get("command"), res):
             return _verdict("unjudged", "escalate", _named("ROOM: this command can read a directory that holds a room secret; asking @OC",

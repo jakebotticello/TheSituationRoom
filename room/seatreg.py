@@ -41,7 +41,7 @@ JAKE = "jake"                                  # the cockpit's principal (the br
 STEWARD = "steward"                            # P37-19: the Steward's principal; steward_seat.BY
 STEWARD_ROLES = ("OC", "DESK", "VAL")          # the roles the Steward seats (steward_seat.REQUIRED) and, for its vendor/models ops, the only seats it touches
 STEWARD_OPS = ("vendor", "models")
-LEAD_OPS = ("add", "start", "stop", "recover")   # P51-4: all a LEAD may do to a seat, and only to its own team's ENGs
+LEAD_OPS = ("add", "start", "stop", "recover", "busy")   # own-team ENG lifecycle and idle exemption only
 STEWARD_LIFECYCLE = ("start", "stop", "recover", "rename")      # P37-21: on any managed seat of this arc, through lifecycle()'s own guards; rename (orch#335) through apply's
 TREES = ("own", "project")                     # D1: a sealed choice, never a path. own: <chairs root>\<name>\work
 OPS = {"add": ("name", "vendor", "roles", "tree", "models", "arc", "team"), "remove": ("name", "generation"), "restore": ("name",),
@@ -176,7 +176,7 @@ def _limits(path):
     """-> (the live role limits, the roles seeded now). A missing file, or a role it lacks, takes config's default and
     is written once (oc#182). A file that will not read stops the boot, as the registry does: reseeding over it would
     silently revert the owner's numbers."""
-    rows = {}
+    rows, data = {}, {}
     if os.path.exists(path):
         try:
             data = jsonstore.load(path, strict=True)
@@ -187,12 +187,13 @@ def _limits(path):
             raise RoomConfigError(f"the role limits {path} has no roles table")
     try:
         table = {roomconfig.role_key(r): roomconfig.check_limits(r, v) for r, v in rows.items()}   # a saved QC row is QCA's
+        minutes = roomconfig.check_idle_minutes(data.get("idle_stop_minutes", roomconfig.IDLE_STOP_MINUTES))
     except RoomConfigError as e:
         raise RoomConfigError(f"the role limits {path}: {e}") from e
     seeded = sorted(set(roomconfig.default_limits()) - set(table))
-    if seeded or set(rows) != set(table):
+    if seeded or set(rows) != set(table) or "idle_stop_minutes" not in data:
         table = {**roomconfig.default_limits(), **table}
-        jsonstore.write_atomic(path, {"roles": table})
+        jsonstore.write_atomic(path, {**data, "roles": table, "idle_stop_minutes": minutes})
     return table, seeded
 
 
@@ -248,7 +249,8 @@ def boot(toml_cfg, path=None):
     lpath = limits_path(path)
     path = str(path or config.SEATS)
     limits, seeded = _limits(lpath)
-    toml_cfg = dataclasses.replace(toml_cfg, role_limits=limits)
+    toml_cfg = dataclasses.replace(toml_cfg, role_limits=limits,
+                                  idle_stop_minutes=jsonstore.load(lpath, strict=True)["idle_stop_minutes"])
     lnote = f"; role limits {lpath} seeded for {', '.join(seeded)}" if seeded else ""
     renamed = chair_rename.run(path, chair_rename.ROOM if steward.is_steward_room() else config.PROJECT)   # before anything reads or seats a chair
     if renamed:
@@ -458,13 +460,16 @@ class Seats:
         """OC's start/stop of an existing managed seat. The target lock checks authority at the transition;
         the registry lock is never held across a slow vendor spawn or asynchronous stop."""
         fields = {"start": {"name"}, "stop": {"name", "generation", "force"}, "recover": {"name", "generation", "action"},
+                  "busy": {"name", "generation", "busy"},
                   "cancel_handoff": {"name"}}
         if op not in fields:
-            raise SeatError(400, f"lifecycle op must be start, stop, recover or cancel_handoff, got {op!r}")
+            raise SeatError(400, f"lifecycle op must be start, stop, recover, busy or cancel_handoff, got {op!r}")
         if op == "start" and by == STEWARD:      # P37-21: the Steward may ask for a resume and a one-spawn terminal; the OC tool keeps neither
             fields["start"] = {"name", "resume", "terminal"}
-        if not isinstance(req, dict) or set(req) - fields[op]:
+        if not isinstance(req, dict):
             raise SeatError(400, f"{op} takes {sorted(fields[op])}")
+        if extra := sorted(set(req) - fields[op]):
+            raise SeatError(400, f"{op} takes {sorted(fields[op])}; unsupported keys {extra}")
         if any(type(req.get(k, False)) is not bool for k in ("resume", "terminal")):
             raise SeatError(400, "start resume and terminal must be true or false")
         name = req.get("name")
@@ -474,7 +479,7 @@ class Seats:
             raise SeatError(403, "start and stop from the room tool require an OC chair")
         if op == "recover" and req.get("action") not in ("fresh", "resume"):
             raise SeatError(400, "recover needs action, fresh or resume")
-        if op in ("stop", "recover"):
+        if op in ("stop", "recover", "busy"):
             if type(req.get("generation")) is not int:
                 raise SeatError(400, f"{op} needs generation, an integer observed for this occupant")
         if op == "stop":
@@ -487,6 +492,19 @@ class Seats:
             chair = self._seat(name, cfg)
             _authorize(by, name, chair.roles, cfg, op, target_arc=chair.arc or config.ROOM_ARC, target=chair)
         guard()
+        if op == "busy":
+            if type(req.get("busy")) is not bool:
+                raise SeatError(400, "busy needs busy: true or false")
+            with _as_seat_error(), self.occupancy.current_ref(name, req["generation"], "mark busy"):
+                guard()
+                cfg = roomconfig.current()
+                mark = {"generation": req["generation"], "busy": req["busy"], "by": by,
+                        "team": cfg.chairs[by].team}
+                row = self.occupancy.seating.update(name, idle_busy=mark)
+                stored = row["idle_busy"]
+                event = self.record(["room"], f"{by} marked {name} idle exemption {req['busy']}",
+                                    {"event": "seat_busy", "seat": name, "chair": name, **stored})
+                return {"op": op, "seat": name, "idle_busy": stored, "event": event["id"]}
         if op == "cancel_handoff":
             return self._cancel_handoff(by, name, guard)
         with _as_seat_error():
@@ -835,7 +853,8 @@ class Seats:
             if over:
                 raise SeatError(400, f"{role}'s limits were not set: {'; '.join(over)}")
             try:
-                jsonstore.write_atomic(self.limits_path, {"roles": table})
+                data = jsonstore.load(self.limits_path, strict=True)
+                jsonstore.write_atomic(self.limits_path, {**data, "roles": table})
             except OSError as e:
                 raise SeatError(500, f"the role limits were not written ({e}); nothing changed") from e
             roomconfig.freeze(after)
@@ -849,6 +868,36 @@ class Seats:
         except Exception as e:                  # noqa: BLE001 — the change is persisted and live; only its log row failed
             echo["audit_error"] = f"the change is made, but its log row failed: {type(e).__name__}: {e}"
             self.errors("seats", f"{role} limits: {echo['audit_error']}")
+        return echo
+
+    def set_idle_minutes(self, by, req):
+        """The owner's room-wide timeout, persisted and read back before it becomes live."""
+        if by != JAKE:
+            raise SeatError(403, "idle minutes are the owner's alone, from Settings > Roles")
+        if not isinstance(req, dict) or set(req) != {"minutes"}:
+            extra = sorted(set(req) - {"minutes"}) if isinstance(req, dict) else []
+            raise SeatError(400, f"idle policy takes exactly minutes; unsupported keys {extra}")
+        try:
+            minutes = roomconfig.check_idle_minutes(req["minutes"])
+        except RoomConfigError as e:
+            raise SeatError(400, str(e)) from e
+        with self._lock:
+            cfg = roomconfig.current()
+            try:
+                data = jsonstore.load(self.limits_path, strict=True)
+                jsonstore.write_atomic(self.limits_path, {**data, "idle_stop_minutes": minutes})
+                stored = jsonstore.load(self.limits_path, strict=True)["idle_stop_minutes"]
+                if stored != minutes:
+                    raise ValueError("stored minutes differ from the requested value")
+            except (OSError, ValueError, KeyError) as e:
+                raise SeatError(500, f"idle policy was not confirmed ({e})") from e
+            roomconfig.freeze(dataclasses.replace(cfg, idle_stop_minutes=stored))
+        echo = {"minutes": stored, "old": cfg.idle_stop_minutes, "by": by}
+        try:
+            echo["event"] = self.record(["room"], f"Idle seats stop after {stored} minutes (set by {by})",
+                                         {"event": "idle_policy", **echo})["id"]
+        except Exception as e:  # saved and live; distinguish the audit failure
+            echo["audit_error"] = f"{type(e).__name__}: {e}"
         return echo
 
     # ---- each op: -> (the chair set it leaves, the chair it concerns, the roles it touches) ----------------------------

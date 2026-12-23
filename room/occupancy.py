@@ -32,7 +32,7 @@ import pathlib
 import threading
 import time
 
-from . import batches, brake, bridge, canon, commands, config, db, prompts, resolve, roles as role_table, room_stop, roomconfig, shim, sop, spawn, transcript
+from . import batches, brake, bridge, canon, chair_tmp, commands, config, db, prompts, resolve, roles as role_table, room_stop, roomconfig, shim, sop, spawn, transcript
 from .migrate import OPEN as MIGRATING
 from .adapter import LIVE, AdapterError, SpawnRequest, Unsupported, pane_drawn
 from .seating import generation_of
@@ -91,12 +91,13 @@ UP_EVENTS = {"spawn", "occupant_stop_failed", "occupant_activated"}
 # The reaper (oc g59 room:41001) leaves a live pane alone this long after its shim started: a launch still in flight has
 # no ref yet in every path, and spawn's own reap_late already owns a shim that reports in after its deadline.
 ORPHAN_GRACE_S = 300
-HOLD_S = 4 * 3600                  # an OC generation stays up this long after its handoff; every other seat closes at once (owner room:906655)
+HOLD_S = 3600                      # an OC generation stays up this long after its handoff; every other seat closes at once (owner room:906655)
 BOOT_LIFECYCLE = UP_EVENTS | {"occupant_vacated", "occupant_stopping", "detached", "boot_resume_failed",
                                 "occupant_spawn_abandoned"}
 # oc#104: a spawn or resume in flight this long is taken for dead, and the next spawn or handoff supersedes it. Generous
 # on purpose: a clean-boot Codex resume took 142 s (room:45691), and a "hung" one on 9-26 succeeded late.
 SPAWN_DEADLINE_S = 600
+IDLE_STOP = "idle timeout"
 
 
 def _identity(handle):
@@ -298,7 +299,9 @@ class Occupancy:
                 why, how = claimed.get("why") or "stop", claimed.get("how") or "stop"
                 self._event(chair, "occupant_stopping", f"{chair} generation {g} stopping again after a restart: {why}",
                             generation=g, why=why, how=how, after="restart")
-                self.stopper(lambda chair=chair, a=a, ref=ref, why=why, how=how: self._finish_stop(chair, a, ref, why, how))
+                resume = claimed.get("resume") if how == IDLE_STOP else None
+                self.stopper(lambda chair=chair, a=a, ref=ref, why=why, how=how, resume=resume:
+                             self._finish_stop(chair, a, ref, why, how, resume=resume, epoch=self.stop_epoch(chair)))
             prev = row.get("prev") or {}
             if prev.get("lease_open"):
                 pa = self._prev_adapter(chair, a, prev)
@@ -624,6 +627,11 @@ class Occupancy:
                                        status=409)
                 if not resume:                      # a resume goes on with the SAME thread: only a fresh replacement closes the old one
                     replaced = (old, stopped)
+            # The generation this fresh spawn ends, for its temp root (P23-269 S2b): the one just proven stopped, else the one a plain
+            # stop already vacated (the record is written only on proof). Closed below, once the replacement is recorded. Never on a resume.
+            vacated = (row or {}).get("vacated")
+            ended = None if resume else (replaced[0].generation if replaced else
+                                         vacated.get("generation") if isinstance(vacated, dict) else None)
             token = self.chairs.mint(chair, g)
             # A fresh generation is a principal BEFORE its process is up: a Codex app-server authenticates to the room's
             # MCP during thread/start, inside a.spawn, and a generation that is neither current nor a candidate is a 409
@@ -690,6 +698,8 @@ class Occupancy:
                 self._set(chair, "current", ref)
         if not mine:
             self._returned_late(chair, a, flight, echo, handle)     # raises
+        if ended is not None:
+            self._end_root(chair, a, ended)       # the replacement is recorded: the old generation can no longer be resumed over its root
         if retired_codex and retired_codex != echo.get("session_id"):
             self.archive_terminal(chair, retired_codex, later=False)
         self.ignite(chair)                    # an app-server is idle at once; a pane waits for its first idle
@@ -839,14 +849,15 @@ class Occupancy:
     # Both callers take this path, the cockpit's stop and a migration's abort (oc _822 L4: an aborted migration's chair
     # stays down across a restart too, because nobody is in it).
 
-    def _begin_stop(self, chair, cur, why, how):
+    def _begin_stop(self, chair, cur, why, how, resume=None):
         # Revoke first, with a receipt (oc#23): nothing acts while the stop runs, and a stop that fails gives back
         # exactly what it took. Seating names the receipt; if that write fails there is no stop, so undo it at once.
         cur.claim = self.chairs.claim_stop(chair, cur.generation)
         cur.stopping = True
         try:
             self.seating.update(chair, stopping={"generation": cur.generation, "at": self.clock(), "why": why,
-                                                 "how": how, "claim": cur.claim}, stop_failed=None)
+                                                 "how": how, "claim": cur.claim,
+                                                 **({} if resume is None else {"resume": resume})}, stop_failed=None)
         except Exception:
             self.chairs.restore_claim(cur.claim, chair, cur.generation)
             cur.stopping, cur.claim = False, None
@@ -865,6 +876,9 @@ class Occupancy:
         with self._chair(chair):
             if self.ref(chair) is not cur:
                 return out                              # nothing can replace it while it is stopping; say nothing then
+            if how == IDLE_STOP:
+                intent = (self.seating.last(chair) or {}).get("stopping") or {}
+                resume = bool(resume and intent.get("resume") is True and self.stop_epoch(chair) == epoch)
             # The record first, the receipt last, both ways: a crash between them leaves a receipt with no claimed row,
             # which restore() settles by the row (vacated: the revocation stands; still current: roll it back).
             if proven:
@@ -886,9 +900,33 @@ class Occupancy:
                 cur.claim = None
                 self._event(chair, "occupant_stop_failed", f"{chair} generation {cur.generation} NOT stopped: {out}",
                             generation=cur.generation, why=why, how=how, result=out)
-        if proven:      # after the lock block that cleared the current ref; a stop that did not prove itself archives nothing
+        if proven and not (how == IDLE_STOP and resume):
             self._archive_retired_codex(chair, a, cur, out)
         return out
+
+    def idle_vacancy(self, chair):
+        """An automatic, proven stop whose saved session may still be resumed; never a manual stop or dead-recovery hole."""
+        row = self.seating.last(chair) or {}
+        vacated = row.get("vacated") or {}
+        return bool(vacated.get("how") == IDLE_STOP and vacated.get("resume") is True
+                    and vacated.get("generation") == generation_of(row) and row.get("session_id")
+                    and not row.get("fresh_required") and not self.vacancy(chair))
+
+    def suspend_idle(self, chair, generation, guard):
+        """The idle policy's internal stop. Its eligibility is rechecked at the claim, under the generation lock."""
+        with self.current_ref(chair, generation, "suspend idle") as cur:
+            guard()
+            a = self._ad(chair, cur)
+            if (cur.stopping or not cur.session_id or cur.handle is None or self.launching(chair)
+                    or self.migrating(chair) or self.ref(chair, "candidate") or self.ref(chair, "prev")
+                    or self.pending(chair) or cur.booting is not None or cur.submit_check is not None
+                    or cur.wake_check is not None or self.state(chair) != "idle"
+                    or (self.approvals and self.approvals.outstanding(chair))):
+                raise Refused(f"{chair} is no longer eligible for an idle suspension")
+            epoch = self.stop_epoch(chair)
+            self._begin_stop(chair, cur, "idle seat timeout", IDLE_STOP, resume=True)
+        self.stopper(lambda: self._finish_stop(chair, a, cur, "idle seat timeout", IDLE_STOP, resume=True, epoch=epoch))
+        return {"stopping": generation, "how": IDLE_STOP}
 
     def stop_epoch(self, chair):
         """P23-235: how many explicit stops have reached this chair: a stop naming its own generation (a stale or mistyped one
@@ -964,9 +1002,14 @@ class Occupancy:
             own = (self.generation(chair),) + ((flight.generation,) if flight is not None else ())
             if type(generation) is int and generation in own:
                 self._stops[chair] = self.stop_epoch(chair) + 1   # a stop naming this chair's own generation, even one then refused
+                stopping = (self.seating.last(chair) or {}).get("stopping")
+                if isinstance(stopping, dict) and stopping.get("how") == IDLE_STOP:
+                    self.seating.update(chair, stopping=dict(stopping, resume=False))
                 vacated = (self.seating.last(chair) or {}).get("vacated")
                 if isinstance(vacated, dict) and vacated.get("resume") is True:     # the epoch is memory: the stop must outlive a restart
                     self.seating.update(chair, vacated=dict(vacated, resume=False))
+                    if vacated.get("how") == IDLE_STOP and self.ref(chair) is None and flight is None:
+                        return {"stopping": generation, "already_stopped": True}
             if exact_current:
                 if type(generation) is not int:
                     raise BadGeneration(f"generation must be an integer, got {generation!r}")
@@ -1389,6 +1432,11 @@ class Occupancy:
         self._event(chair, "occupant_candidate_failed", f"{chair} generation {cand.generation} failed: {why}",
                     generation=cand.generation, why=why)
 
+    def _end_root(self, chair, a, generation):
+        """P23-269 S2b: that generation's process is PROVEN gone (a proven stop or retire, never an ack, a resume, a hold or an unproven stop):
+        mark its temp root retired, so the room's sweep may take it once it is quiet. chair_tmp.retire never raises; False means no root."""
+        chair_tmp.retire(getattr(a, "root", None) or config.CHAIRS_ROOT, chair, generation)
+
     def _stop_failed(self, chair, a, cand, why="candidate failed"):
         """Stop a failed or cancelled candidate and RECORD what the stop proved, proven or not: its handoff request retries
         only on `stop.proven` for this exact generation (requests.py; cxc2 room:43498, oc g61 43519). While it runs, the
@@ -1399,6 +1447,8 @@ class Occupancy:
             self._archive_retired_codex(chair, a, cand, stopped)
             self._event(chair, "occupant_stopped", f"{chair} generation {cand.generation} ({why}): {stopped}",
                         generation=cand.generation, why=why, stop=stopped)
+            if stopped.get("proven") is True:       # a failed candidate's number is burned and never resumes
+                self._end_root(chair, a, cand.generation)
             return stopped
         finally:
             self._reaping.discard((chair, cand.generation))
@@ -1445,6 +1495,7 @@ class Occupancy:
         self._set(chair, "candidate", None)
         self._event(chair, "occupant_activated", f"{chair} generation {cand.generation} is current",
                     generation=cand.generation, predecessor=old.generation,
+                    vendor=getattr(self._ad(chair, cand), "vendor", None),   # a successor has no spawn row to carry it (P54-3)
                     session_id=cand.session_id, doc=(cand.doc or {}).get("path"),
                     sha256=(cand.doc or {}).get("sha256"), request=(cand.doc or {}).get("request"))
         self._event(chair, "handoff_lease_granted", f"{chair}.prev: generation {old.generation} holds the handoff "
@@ -1770,6 +1821,8 @@ class Occupancy:
                     self._archive_retired_codex(chair, a, ref, stopped)
                     self._event(chair, "occupant_stopped", f"{chair} generation {ref.generation}: {stopped}",
                                 generation=ref.generation, why=why, stop=stopped)
+                    if stopped.get("proven") is True:
+                        self._end_root(chair, a, ref.generation)
                     return stopped
             retire = getattr(a, "retire", None)
             refused = None
@@ -1784,12 +1837,15 @@ class Occupancy:
                                 f"{len(echo.get('killed') or [])} of its processes ended", generation=ref.generation,
                                 why=why, retire=done)
                     self._keep(chair, a, ref)
+                    self._end_root(chair, a, ref.generation)      # its processes are ended; only the pane is kept, read-only
                     return done
             stopped = dict(self._stop(chair, a, ref, why), **({"retire_refused": refused} if refused else {}),
                            **({"not_held": not_held} if not_held else {}))
             self._archive_retired_codex(chair, a, ref, stopped)
             self._event(chair, "occupant_stopped", f"{chair} generation {ref.generation}: {stopped}",
                         generation=ref.generation, why=why, stop=stopped)
+            if stopped.get("proven") is True:
+                self._end_root(chair, a, ref.generation)
             return stopped
         finally:
             self._reaping.discard((chair, ref.generation))
@@ -2097,6 +2153,10 @@ class Occupancy:
         chair, role = self._for(address)
         ref = self.ref(chair, role)
         return 0.0 if ref is None else self.clock() - max(self._active.get(address, 0), ref.since, self._started)
+
+    def idle_activity(self, chair):
+        """Activity token for the monotonic idle timer; the timestamp itself is not an elapsed-time clock."""
+        return self._active.get(chair)
 
     def deliver(self, address, text):
         """A turn for the chair (`c1`) or its predecessor (`c1.prev`). A pending ignition goes first, whoever

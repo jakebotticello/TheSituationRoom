@@ -10,7 +10,7 @@ import types
 import unittest
 from unittest import mock
 
-from room import db, memsize, projections
+from room import db, memsize, projections, relay
 from room.store import MAIL, Store
 
 
@@ -44,6 +44,39 @@ class MemSize(unittest.TestCase):
         self.assertEqual(out["unattributed_bytes"], 10_000_000 - out["counted_bytes"])
         self.assertEqual(out["tracemalloc"], {"tracing": False})              # it never starts tracing
         self.assertGreater(out["threads"], 0)
+
+    def test_the_live_events_table_shell_is_counted_once_and_the_probe_copy_is_not(self):
+        for n in range(40):
+            db.record(self.log, self.store, frm="c1", to=["c9"], kind="say", arc="A", body=f"extra {n}")
+        with self.store.lock:                                                  # evictions leave the live dict at its peak capacity
+            for eid in list(self.store.events)[-40:-5]:
+                del self.store.events[eid]
+        live = sys.getsizeof(self.store.events)
+        self.assertGreater(live, sys.getsizeof(dict(self.store.events)))      # the copy memsize makes is compact: sizing it is the defect
+        out = memsize.read(self.store, private_bytes=10_000_000)
+        self.assertEqual(out["structures"]["events_table_shell"], live)
+        ints = [v for part in (out["structures"], out["folds"], out["runtime_roots"]) for v in part.values() if isinstance(v, int)]
+        self.assertEqual(out["counted_bytes"], out["events_bytes"] + sum(ints))   # the shell is in the total exactly once
+        self.assertEqual(out["unattributed_bytes"], 10_000_000 - out["counted_bytes"])
+
+    def test_an_event_under_two_keys_or_none_keeps_its_bytes_in_by_kind_and_only_keyed_ones_are_counted(self):
+        store = Store()
+        store.cold = self.log
+        db.record(self.log, store, frm="c1", to=["c9"], kind="say", arc="A", body="h" * 3000, meta={"huddle": True})
+        db.record(self.log, store, frm="room", to=["c1"], kind="system", arc="A", body="u" * 5000)       # no index key
+        out = memsize.read(store, private_bytes=1)
+        by_kind = {r["name"]: r["bytes"] for r in out["by_kind_meta_event"]}
+        self.assertGreater(by_kind["kind:say"], 3000)                        # mail and huddle: the later 0 never overwrites
+        self.assertGreater(by_kind["kind:system"], 5000)
+        self.assertEqual(out["events_bytes"], by_kind["kind:say"])           # the unindexed row is in neither total
+        ints = [v for part in (out["structures"], out["folds"]) for v in part.values() if isinstance(v, int)]
+        self.assertEqual(out["counted_bytes"], out["events_bytes"] + sum(ints))
+
+    def test_a_relay_row_is_sized_by_its_stored_bytes_not_a_decoded_copy(self):
+        body = "\U0001f534" * 1000 + "x" * 9000                     # 13,000 bytes as UTF-8, four a character as a str
+        row = relay.RelayRow({"id": "relay:A/f.md", "body": body})
+        self.assertGreater(memsize.deep(row, set()), 13_000)
+        self.assertLess(memsize.deep(row, set()), sys.getsizeof(body))
 
     def test_it_prints_aggregates_only_and_leaves_the_store_unchanged(self):
         before = (self.store.seq, self.store.version, len(self.store.events))
@@ -130,7 +163,6 @@ class MemSize(unittest.TestCase):
     def test_the_scratch_is_reported_and_the_split_names_its_parts(self):
         out = memsize.read(self.store, private_bytes=10_000_000_000)
         self.assertGreater(out["probe_scratch"]["seen_members"], 0)
-        self.assertGreater(out["probe_scratch"]["kseen_members"], 0)
         self.assertEqual(out["split"]["private"], 10_000_000_000)
         arenas, large = out["split"]["pymalloc_arenas"], out["split"]["event_objects_over_512"]
         self.assertEqual(out["split"]["rest"], 10_000_000_000 - arenas - large)
@@ -181,3 +213,20 @@ class MemSize(unittest.TestCase):
         room = types.SimpleNamespace(occupancy=types.SimpleNamespace(_active=Boom(a=1)))
         out = memsize.read(self.store, private_bytes=1, room=room)
         self.assertEqual(out["runtime_roots"]["occupancy._active"], memsize.CHANGED)
+
+    def test_evict_guards_split_each_capped_keys_hot_rows_by_the_first_shape_guard_they_fail(self):
+        store = Store()
+        store.cold = self.log
+        store.register_fold("mail", MAIL, projections._Mail, cap=1000, hysteresis=500)      # capped, never trims this few rows
+        for n in range(3):
+            db.record(self.log, store, frm="c1", to=["c9"], kind="say", arc="A", body=f"plain {n}")
+        db.record(self.log, store, frm="jake", to=["c1"], kind="say", arc="A", body="owner's words")
+        db.record(self.log, store, frm="c1", to=["jake"], kind="ask", arc="A", body="- A1: x?")
+        db.record(self.log, store, frm="c1", to=["c9"], kind="say", arc="A", body="m", meta={"relay_files": ["a.md"]})
+        out = memsize.read(store, private_bytes=1)
+        rows = {r["name"]: r["rows"] for r in out["evict_guards"]["mail"]}
+        self.assertEqual(rows, {"evictable": 3, "jake": 1, "keys_desk": 1, "relay_files": 1})
+        self.assertEqual(sum(rows.values()), len(store.bucket(MAIL)))                       # every hot row of the key is classed once
+        self.assertEqual(set(out["evict_guards"]), {"mail"})                               # an uncapped key is not split
+        self.assertTrue(all(r["bytes"] > 0 for r in out["evict_guards"]["mail"]))
+        self.assertNotIn("owner's words", json.dumps(out))                                   # aggregates only

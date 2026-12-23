@@ -113,7 +113,7 @@ def _tree_walk(tree, scandir):
 
 
 class DiskCheck:
-    def __init__(self, limits=Limits(), load=registry.load, scandir=os.scandir, usage=shutil.disk_usage,
+    def __init__(self, limits=Limits(), load=registry.listing, scandir=os.scandir, usage=shutil.disk_usage,
                  now=time.time, clock=time.monotonic):
         self.limits, self.load, self.scandir, self.usage = limits, load, scandir, usage
         self.now, self.clock = now, clock

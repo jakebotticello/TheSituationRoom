@@ -2,6 +2,7 @@
 import copy
 import json
 import pathlib
+import sqlite3
 import tempfile
 import types
 import unittest
@@ -69,6 +70,77 @@ class LedgerCase(unittest.TestCase):
 
     def cut(self, dispositions=((16, "pass"),)):
         return self.mutate("cutover", dispositions=[{"phase_id": p, "action": a} for p, a in dispositions])
+
+
+class PollTokenCoverage(LedgerCase):
+    def test_import_ruling_and_export_status_publish_distinct_tokens(self):
+        published = []
+        stages = []
+        real = self.store.set_phases
+
+        def publish(view):
+            token = self.log.phase_read(
+                "SELECT version,last_rowid FROM projection_checkpoints WHERE name=?", ("phase:T_arc",))[0]
+            published.append((token, copy.deepcopy(view)))
+            stages.append(stage)
+            real(view)
+
+        with patch.object(self.store, "set_phases", side_effect=publish):
+            stage = "import"
+            self.imported()
+            stage = "cutover"
+            self.cut()
+            version = self.service.snapshot()["version"]
+            stage = "render_complete"
+            self.service.render(version, "oc", 7)
+            stage = "render_error"
+            with patch.object(self.service, "_emit_export", side_effect=OSError("fixture disk unavailable")):
+                with self.assertRaisesRegex(OSError, "fixture disk unavailable"):
+                    self.service.render(version, "oc", 7)
+            self.assertIn("fixture disk unavailable", self.store.errors["phase_export"]["detail"])
+            stage = "render_recovery"
+            self.service.render(version, "oc", 7)
+
+        self.assertGreaterEqual(len(published), 6)
+        audit = [(i + 1, stages[i], token, phases.sha(phases.encoded(view).encode("utf-8")))
+                 for i, (token, view) in enumerate(published)]
+        by_token = {}
+        for token, view in published:
+            self.assertEqual(token, (view["version"], view["cursor"]))
+            if token in by_token:
+                self.assertEqual(view, by_token[token], audit)
+            by_token[token] = view
+        self.assertEqual([view["export"]["status"] for view in by_token.values()],
+                         ["pending", "pending", "pending", "complete", "error", "complete"], audit)
+        self.assertNotIn("phase_export", self.store.errors)
+
+
+class PollCache(LedgerCase):
+    def test_unchanged_poll_uses_only_the_token_read(self):
+        self.imported()
+        with patch.object(self.service, "snapshot", wraps=self.service.snapshot) as snapshot:
+            with patch.object(self.log, "transact", wraps=self.log.transact) as transact:
+                self.service.poll()
+                self.service.poll()
+        snapshot.assert_not_called()
+        transact.assert_not_called()
+
+    def test_failed_snapshot_does_not_cache_the_new_token(self):
+        self.imported()
+        with patch.object(self.service, "snapshot", side_effect=phases.PhaseError("fixture snapshot unavailable")):
+            self.service._export_event({"status": "pending", "version": 1}, "oc", 7)
+        self.assertIn("fixture snapshot unavailable", self.store.errors["phases"]["detail"])
+        with patch.object(self.service, "snapshot", wraps=self.service.snapshot) as snapshot:
+            self.service.poll()
+        snapshot.assert_called_once_with()
+        self.assertNotIn("phases", self.store.errors)
+
+    def test_absent_import_is_an_error_until_the_import_is_available(self):
+        self.service.poll()
+        self.service.poll()
+        self.assertIn("import is absent", self.store.errors["phases"]["detail"])
+        self.imported()
+        self.assertNotIn("phases", self.store.errors)
 
 
 class ImportAndHistory(LedgerCase):
@@ -1395,6 +1467,245 @@ class RemoveAndRenumber(LedgerCase):
         self.log = db.Log(self.root / "fixture.db")
         self.service = phases.Ledger(self.log, self.store, "T_arc", self.root)
         self.assertEqual((self.service.snapshot(), self.order()), (expected, order))
+
+
+def prior_fold_sql(c, ev, rowid):
+    """07171113's fold_sql, verbatim, with only its own name changed: the reader every older binary runs over this log. It knows no milestone."""
+    meta, arc = ev["meta"], ev["arc"]
+    kind = meta["event"]
+    if kind == "phase_import":
+        payload = meta["payload"]
+        source = payload["ledger"]
+        state = {"base": {k: v for k, v in source.items() if k not in ("phases", "observed", "passed")},
+                 "source": payload["source"], "export": {"status": "pending"}}
+        state["base"].update(payload.get("wording", {}))
+        mapped = {(m["phase"], m["ordinal"]): m for m in payload["mapping"]}
+        acceptance_ids = {}
+        for ordinal, phase in enumerate(source["phases"]):
+            c.execute("INSERT INTO phase_defs VALUES (?,?,?,?)", (arc, phase["id"], ordinal,
+                      phases.encoded({k: v for k, v in phase.items() if k != "observations"})))
+            for i, item in enumerate(phase["observations"]):
+                m = mapped[(phase["id"], i)]
+                c.execute("INSERT INTO phase_items VALUES (?,?,?,?,?,?,?,?)",
+                          (arc, m["item_id"], phase["id"], i, 1, phases.encoded(item), phases.encoded(m["board_keys"]), m["spec_part"]))
+                acceptance_ids[(phase["id"], item["acceptance"])] = m["item_id"]
+        i = 0
+        for rule_kind, field in (("pass", "passed"), ("check", "observed")):
+            for record in source[field]:
+                item = acceptance_ids.get((record["phase"], record.get("observation"))) if field == "observed" else None
+                phases._ruling(c, arc, rowid, i, "defer" if record.get("deferred") else rule_kind,
+                               record["phase"], item, 1 if item else None, record)
+                i += 1
+        c.execute("INSERT INTO projection_checkpoints VALUES (?,?,?,?)", ("phase:" + arc, 1, rowid, phases.encoded(state)))
+        return
+    version, _, state = phases._state(lambda sql, args: c.execute(sql, args).fetchall(), arc)
+    if kind == "phase_export":
+        state["export"] = meta["export"]
+    else:
+        payload, op = meta["payload"], meta["op"]
+        record = payload["record"]
+        item, phase_id = payload.get("item_id"), payload["phase_id"]
+        revision = payload.get("revision")
+        if op == "add_phase":
+            c.execute("UPDATE phase_defs SET ordinal=ordinal+1 WHERE arc=? AND ordinal>=?", (arc, payload["ordinal"]))
+            c.execute("INSERT INTO phase_defs VALUES (?,?,?,?)", (arc, phase_id, payload["ordinal"], phases.encoded(payload["fields"])))
+        elif op in ("remove_phase", "renumber"):
+            row = c.execute("SELECT ordinal,definition_json FROM phase_defs WHERE arc=? AND phase_id=?", (arc, phase_id)).fetchone()
+            c.execute("DELETE FROM phase_defs WHERE arc=? AND phase_id=?", (arc, phase_id))
+            c.execute("UPDATE phase_defs SET ordinal=ordinal-1 WHERE arc=? AND ordinal>?", (arc, row[0]))
+            if op == "renumber":
+                new = payload["new_phase_id"]
+                higher = c.execute("SELECT MIN(ordinal) FROM phase_defs WHERE arc=? AND phase_id>?", (arc, new)).fetchone()[0]
+                ordinal = c.execute("SELECT COUNT(*) FROM phase_defs WHERE arc=?", (arc,)).fetchone()[0] if higher is None else higher
+                c.execute("UPDATE phase_defs SET ordinal=ordinal+1 WHERE arc=? AND ordinal>=?", (arc, ordinal))
+                c.execute("INSERT INTO phase_defs VALUES (?,?,?,?)", (arc, new, ordinal, phases.encoded(dict(json.loads(row[1]), id=new))))
+        elif op == "add_item":
+            c.execute("INSERT INTO phase_items VALUES (?,?,?,?,?,?,?,?)",
+                      (arc, item, phase_id, payload["ordinal"], revision, phases.encoded(payload["fields"]),
+                       phases.encoded(payload["board_keys"]), None))
+        elif op in ("amend", "update"):
+            c.execute("UPDATE phase_items SET phase_id=?,ordinal=?,revision=?,fields_json=?,board_keys_json=? WHERE arc=? AND item_id=?",
+                      (phase_id, payload["ordinal"], revision, phases.encoded(payload["fields"]), phases.encoded(payload["board_keys"]), arc, item))
+        elif op == "hold":
+            holds = state.setdefault("holds", {})
+            if payload["held"]:
+                holds[str(phase_id)] = record
+            else:
+                holds.pop(str(phase_id), None)
+        elif op == "cutover":
+            state["cutover"] = record
+            for d in payload["dispositions"]:
+                if d["action"] == "hold":
+                    state.setdefault("holds", {})[str(d["phase_id"])] = record
+        phases._ruling(c, arc, rowid, 0, op, phase_id, item, revision, record)
+        version += 1
+        state["export"] = dict(state["export"], status="pending")
+    c.execute("UPDATE projection_checkpoints SET version=?,last_rowid=?,state_json=? WHERE name=?",
+              (version, rowid, phases.encoded(state), "phase:" + arc))
+
+
+class Milestones(LedgerCase):
+    """P53-1 (owner room:1457413): milestones are contiguous phase ranges in the checkpoint state. The list is absent until a milestone op, the first op
+    writes out the implicit open M1, every op carries the whole result, and nothing about a phase, an item or a pass moves."""
+
+    def setUp(self):
+        super().setUp()
+        self.imported()
+        self.cut()
+
+    def refused(self, pattern, op, **fields):
+        head = self.log.head()
+        with self.assertRaisesRegex(phases.PhaseError, pattern):
+            self.mutate(op, **fields)
+        self.assertEqual(self.log.head(), head)
+
+    def rest(self, view):
+        """Everything of a view that a milestone op must leave alone."""
+        return {k: view[k] for k in ("phases", "observed", "passed", "held")}
+
+    M1 = {"id": 1, "name": "Milestone 1", "from_phase": 0, "closed": False}
+
+    def test_a_room_with_no_milestone_has_no_key_and_no_phases_json_key(self):
+        view = self.service.snapshot()
+        self.assertNotIn("milestones", view)
+        self.assertNotIn("milestones", {k for k in view if k not in phases.VIEW_ONLY})
+
+    def test_the_first_add_writes_out_m1_and_echoes_the_whole_list_and_moves_no_phase(self):
+        before = self.service.snapshot()
+        out = self.mutate("add_milestone", phase_id=16, fields={"name": "Interface"})
+        want = [self.M1, {"id": 2, "name": "Interface", "from_phase": 16, "closed": False}]
+        self.assertEqual((out["milestones"], out["version"], "derived" in out), (want, before["version"] + 1, False))
+        after = self.service.snapshot()
+        self.assertEqual((after["milestones"], after["version"]), (want, before["version"] + 1))
+        self.assertEqual(self.rest(after), self.rest(before))                      # no item, observation, pass or hold moved
+        self.assertIn("milestones", {k for k in after if k not in phases.VIEW_ONLY})   # and phases.json exports it
+        last = [r for r in self.service.history() if r["kind"] == "add_milestone"]
+        self.assertEqual([(r["phase_id"], r["record"]["phase"]) for r in last], [(16, 16)])
+
+    def test_add_milestone_refusals_name_the_rule_and_write_nothing(self):
+        self.refused("nonempty string", "add_milestone", phase_id=16, fields={"name": "  "})        # before any M2, so the name is what refuses
+        self.refused("unknown phase_id 99", "add_milestone", phase_id=99, fields={"name": "Nowhere"})
+        self.refused("unknown phase_id 0", "add_milestone", phase_id=0, fields={"name": "Zero"})      # M1 already starts there, and no phase 0 exists
+        self.mutate("add_milestone", phase_id=16, fields={"name": "Interface"})
+        self.refused("after the newest one", "add_milestone", phase_id=16, fields={"name": "Again"})
+        self.refused("after the newest one", "add_milestone", phase_id=12, fields={"name": "Before"})
+        self.refused("fields must be exactly", "add_milestone", phase_id=16, fields={"name": "X", "closed": True})
+        self.refused("phase_id requires a non-negative integer", "add_milestone", phase_id=True, fields={"name": "Bool"})
+        head = self.log.head()
+        with self.assertRaisesRegex(phases.PhaseError, "stale expected_version"):
+            self.service.mutate("oc", 7, {"op": "add_milestone", "phase_id": 16, "fields": {"name": "Stale"}, "expected_version": 1,
+                                          "request_id": "stale", "authority": ["room:1"], "evidence": "w"})
+        self.assertEqual(self.log.head(), head)
+
+    def test_a_duplicate_name_is_refused(self):
+        self.mutate("add_milestone", phase_id=12, fields={"name": "Interface"})
+        self.refused("duplicate milestone name", "add_milestone", phase_id=16, fields={"name": "Interface"})
+
+    def test_close_flips_the_flag_and_a_repeat_an_unknown_id_and_a_bad_flag_are_refused(self):
+        self.mutate("add_milestone", phase_id=16, fields={"name": "Interface"})
+        before = self.service.snapshot()
+        out = self.mutate("close_milestone", milestone=1, closed=True)
+        self.assertEqual([m["closed"] for m in out["milestones"]], [True, False])
+        after = self.service.snapshot()
+        self.assertEqual((after["milestones"], after["version"]), (out["milestones"], before["version"] + 1))
+        self.assertEqual(self.rest(after), self.rest(before))
+        self.refused("already closed", "close_milestone", milestone=1, closed=True)
+        self.refused("unknown milestone 3", "close_milestone", milestone=3, closed=True)
+        self.refused("unknown milestone True", "close_milestone", milestone=True, closed=True)
+        self.refused("closed true or false", "close_milestone", milestone=1, closed="yes")
+        self.assertEqual([m["closed"] for m in self.mutate("close_milestone", milestone=1, closed=False)["milestones"]], [False, False])
+
+    def test_closing_the_implicit_m1_writes_it_out_closed(self):
+        out = self.mutate("close_milestone", milestone=1, closed=True)
+        self.assertEqual(out["milestones"], [dict(self.M1, closed=True)])
+        self.assertEqual(self.service.snapshot()["milestones"], [dict(self.M1, closed=True)])
+
+    def test_a_replay_answers_the_same_echo_and_writes_nothing(self):
+        args = {"op": "add_milestone", "phase_id": 16, "fields": {"name": "Interface"}, "request_id": "ms1",
+                "expected_version": self.service.snapshot()["version"], "authority": ["room:1"], "evidence": "fixture walk"}
+        first = self.service.mutate("oc", 7, args)
+        head = self.log.head()
+        self.assertEqual(self.service.mutate("oc", 7, args), first)
+        self.assertEqual(self.log.head(), head)
+        with self.assertRaisesRegex(phases.PhaseError, "request_id already used"):
+            self.service.mutate("oc", 7, dict(args, fields={"name": "Other"}))
+
+    def test_as_of_a_cursor_before_and_after_and_a_rebuild_agree(self):
+        before = self.log.head()
+        self.mutate("add_milestone", phase_id=16, fields={"name": "Interface"})
+        self.mutate("close_milestone", milestone=1, closed=True)
+        self.assertNotIn("milestones", self.service.snapshot(before))
+        expected = self.service.snapshot()
+        self.assertEqual(self.service.snapshot(self.log.head()), expected)
+        self.log.transact(lambda tx: [tx.run("DELETE FROM " + table) for table in ("phase_defs", "phase_items", "phase_rulings")])
+        self.log.transact(lambda tx: tx.run("DELETE FROM projection_checkpoints WHERE name LIKE 'phase:%'"))
+        self.log.transact(lambda tx: tx.run("UPDATE projection_checkpoints SET last_rowid=0 WHERE name='phase_ledger'"))
+        self.log.close()
+        self.log = db.Log(self.root / "fixture.db")
+        self.service = phases.Ledger(self.log, self.store, "T_arc", self.root)
+        self.assertEqual(self.service.snapshot(), expected)
+
+    def test_export_reimports_into_another_arc_and_a_third_arc_is_untouched(self):
+        other = phases.Ledger(self.log, self.store, "O_arc", self.root)
+        other.import_data(*fixture(), {"sha256": "fixture"}, "oc", 7)
+        quiet = other.snapshot()
+        self.mutate("add_milestone", phase_id=16, fields={"name": "Interface"})
+        self.mutate("close_milestone", milestone=1, closed=True)
+        self.assertEqual(other.snapshot(), quiet)                                  # two rooms: the other arc's view, version and bytes did not move
+        exported = {k: v for k, v in self.service.snapshot().items() if k not in phases.VIEW_ONLY}
+        copy_ledger = phases.Ledger(self.log, self.store, "C_arc", self.root)
+        copy_ledger.import_data(exported, self.mapping, {"sha256": "export"}, "oc", 7)
+        self.assertEqual(copy_ledger.snapshot()["milestones"], self.service.snapshot()["milestones"])
+
+    def test_import_checks_the_list_as_a_writer_does(self):
+        source, mapping = fixture()
+        bad = {"ids": [{"id": 2, "name": "A", "from_phase": 0, "closed": False}],
+               "bool id": [{"id": True, "name": "A", "from_phase": 0, "closed": False}],
+               "first not 0": [{"id": 1, "name": "A", "from_phase": 1, "closed": False}],
+               "bool start": [{"id": 1, "name": "A", "from_phase": False, "closed": False}],
+               "equal starts": [dict(self.M1), {"id": 2, "name": "B", "from_phase": 0, "closed": False}],
+               "falling": [dict(self.M1), {"id": 2, "name": "B", "from_phase": 9, "closed": False}, {"id": 3, "name": "C", "from_phase": 4, "closed": False}],
+               "duplicate names": [dict(self.M1), {"id": 2, "name": "Milestone 1", "from_phase": 9, "closed": False}],
+               "blank": [dict(self.M1, name=" ")], "closed not bool": [dict(self.M1, closed="no")],
+               "extra key": [dict(self.M1, note="x")], "missing key": [{"id": 1, "name": "A", "from_phase": 0}],
+               "empty": [], "not a list": {"id": 1}}
+        for name, value in bad.items():
+            with self.subTest(name), self.assertRaises(phases.PhaseError):
+                phases.validate_import(dict(source, milestones=value), mapping)
+        phases.validate_import(dict(source, milestones=[dict(self.M1), {"id": 2, "name": "B", "from_phase": 16, "closed": True}]), mapping)
+
+    def test_the_prior_readers_fold_runs_over_the_new_events_and_agrees_on_every_phase_item_and_ruling(self):
+        self.mutate("add_milestone", phase_id=16, fields={"name": "Interface"})
+        self.mutate("close_milestone", milestone=1, closed=True)
+        self.mutate("hold", phase_id=16, held=True)
+
+        def replay(fold):
+            rows = self.log.phase_read("SELECT rowid,meta_json FROM events WHERE arc=? AND json_extract(meta_json,'$.event')"
+                                       " IN ('phase_import','phase_rule','phase_export') ORDER BY rowid", ("T_arc",))
+            c = sqlite3.connect(":memory:")
+            try:
+                c.execute("CREATE TABLE projection_checkpoints(name TEXT PRIMARY KEY,version INTEGER,last_rowid INTEGER,state_json TEXT)")
+                for statement in db.MIGRATION_6:
+                    c.execute(statement)
+                for rowid, raw in rows:
+                    fold(c, {"arc": "T_arc", "meta": json.loads(raw)}, rowid)
+                query = lambda sql, args: c.execute(sql, args).fetchall()
+                return phases._snapshot(query, "T_arc"), [query("SELECT * FROM " + t, ()) for t in ("phase_defs", "phase_items", "phase_rulings")]
+            finally:
+                c.close()
+        old_view, old_tables = replay(prior_fold_sql)
+        new_view, new_tables = replay(phases.fold_sql)
+        self.assertNotIn("milestones", old_view)                                   # the prior reader ignores the list; it does not implement it
+        self.assertEqual(old_view, {k: v for k, v in new_view.items() if k != "milestones"})
+        self.assertEqual(old_tables, new_tables)
+        self.assertEqual(new_view["milestones"], self.service.snapshot()["milestones"])
+
+    def test_the_tool_lists_both_ops_and_their_keys(self):
+        tool = mcp.Room.TOOLS["phase"]
+        self.assertTrue({"add_milestone", "close_milestone"} <= set(tool["properties"]["op"]["enum"]))
+        self.assertTrue({"milestone", "closed"} <= set(tool["properties"]))
+        for part in ("add_milestone: phase_id", "close_milestone: milestone", "implicit open Milestone 1"):
+            self.assertIn(part, tool["description"])
 
 
 if __name__ == "__main__":

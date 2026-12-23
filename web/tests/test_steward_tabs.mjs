@@ -2,16 +2,17 @@
 // the shown body of a tab: Signals draws the same rows as the Control card and follows a fresh event; Lists marks with a comment and
 // shows the echo back; Commands posts Completed as exactly {arc, id}; a box the owner is typing in is never repainted away; and the
 // normal card still works after the host lets go. The host here is a plain element outside the Control grid, which is where the
-// masthead's body sits. Run: node web/tests/test_steward_tabs.mjs [fixtures-url] [profile, default steward]  (or through run_page.mjs).
+// masthead's body sits. Run: node web/tests/test_steward_tabs.mjs [fixtures-url] [profile, default tsar]  (or through run_page.mjs).
 import {record} from "../tools/testboard.mjs";
 import {CDP_PORT} from "./cdp_port.mjs";
 import {isFixturesUrl} from "./fixtures_url.mjs";
 
 const given = process.argv[2] || "http://127.0.0.1:8787/?fixtures=1", third = process.argv[3] ?? "";
 if (!isFixturesUrl(given)) { console.error("ABORT: fixtures URL required"); process.exit(2); }
-// The third argument is the window profile as a plain word (default steward) or, from run_page.mjs, the CDP port. A runner argument can't
-// carry an &, so the fixture's &as=<profile> is added here.
-const profile = /^[a-z]+$/.test(third) ? third : "steward", port = /^\d+$/.test(third) ? third : CDP_PORT;
+// The third argument is the window profile as a plain word (default tsar, a plain room window) or, from run_page.mjs, the CDP port. A runner
+// argument can't carry an &, so the fixture's &as=<profile> is added here. The default is not the Steward's: that window shows the masthead in
+// place of the Control grid (index.html:549), so the card comparison and the card click below need a window that has the grid.
+const profile = /^[a-z]+$/.test(third) ? third : "tsar", port = /^\d+$/.test(third) ? third : CDP_PORT;
 const base = (() => { const u = new URL(given); u.searchParams.set("as", profile); return u.href; })();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let checks = 0, fails = 0;

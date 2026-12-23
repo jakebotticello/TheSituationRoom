@@ -99,7 +99,7 @@ function paintTree(out, d) {
   const groups = [...root.dirs].map(([name, node]) => `<section class="projmap-group">${dir(name, node, name, 0)}</section>`);
   if (root.files.length) {
     const node = {dirs: new Map(), files: root.files, count: root.files.length, changed: root.files.filter((f) => f.mark).length};
-    groups.push(`<section class="projmap-group">${dir("Repository files", node, "", 0, true)}</section>`);
+    groups.push(`<section class="projmap-group">${dir("Repository Files", node, "", 0, true)}</section>`);
   }
   out.innerHTML = `<div class="projmap-tree"><div class="projmap-root-label">Repository</div><div class="projmap-roots">${groups.join("")}</div></div>`;
   return `${d.count} files · ${d.changed} changed`;
@@ -112,8 +112,8 @@ function paintGit(out, d) {
     + `<td>${esc(w.path === "." ? "(this checkout)" : w.path)}</td>`
     + `<td>${w.branch ? esc(w.branch) : '<span class="note">detached</span>'}${w.flags.length ? ` <span class="projmap-mark">${esc(w.flags.join(" "))}</span>` : ""}</td>`
     + `<td><code>${esc(w.head.slice(0, 7))}</code></td><td class="projmap-subject" title="${esc(w.subject)}">${esc(w.subject)}</td><td>${w.time ? ageLabel(now - w.time) : ""}</td></tr>`).join("");
-  out.innerHTML = `<h3>Worktrees</h3><table class="projmap-wt"><thead><tr><th></th><th>path</th><th>branch</th><th>head</th>`
-    + `<th>subject</th><th>age</th></tr></thead><tbody>${rows}</tbody></table>`
+  out.innerHTML = `<h3>Worktrees</h3><table class="projmap-wt"><thead><tr><th></th><th>Path</th><th>Branch</th><th>Head</th>`
+    + `<th>Subject</th><th>Age</th></tr></thead><tbody>${rows}</tbody></table>`
     + `<h3>Commits</h3><pre class="projmap-graph">${esc(d.graph)}</pre>`;
   return `${d.worktrees.length} worktrees`;
 }
@@ -292,5 +292,5 @@ export function mount(body, {chairs = () => [], openChair = () => {}} = {}) {
   // A diff belongs to the arc it was read under: an arc switch closes it, and drops a read still in flight.
   room.on("arc", () => { diffModal.request++; diffModal.snapshot = null; if (diffModal.root) diffModal.root.hidden = true; });
   show("code");
-  return {title: "Project map", dispose: () => { codeMap?.dispose(); workspace?.dispose(); }};
+  return {title: "Code Map", dispose: () => { codeMap?.dispose(); workspace?.dispose(); }};
 }

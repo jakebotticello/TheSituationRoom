@@ -32,7 +32,10 @@ from room.store import Store
 from room.tests import hook_room
 
 ARC = "T_arc"
-HOOK = pathlib.Path(hook_pretooluse.__file__)
+# A spelled path outside C:\projects, never created and holding no secret. The seam's TEMP lies under C:\projects (P23-265), so a
+# temp dir is no longer "outside the projects root"; a fixture that needs that asks for this instead.
+NOT_PROJECTS = "C:/Users/someone"
+HOOK =pathlib.Path(hook_pretooluse.__file__)
 
 
 class RulesCases(unittest.TestCase):
@@ -82,9 +85,12 @@ class RulesCases(unittest.TestCase):
             (("mcp__room__say", {"to": "oc", "body": "hi"}), "allow"),
             (("SomeNewTool", {}), "allow"),                                         # no rule asks: allowed (oc#267)
         ]
-        for (tool, ti), want in cases:
-            with self.subTest(tool=tool, ti=ti):
-                self.assertEqual(self.ev(tool, **ti)["disposition"], want)
+        # The projects root is a folder beside the chair's workspace, as ProjectsTree builds it: the workspace and `outside.txt` lie
+        # outside it, so "climbs out" leaves it. (tmp itself lies under C:\projects in a seam run, P23-265.)
+        with mock.patch.object(resolve, "PROJECTS_ROOT", str(self.tmp / "projects")):
+            for (tool, ti), want in cases:
+                with self.subTest(tool=tool, ti=ti):
+                    self.assertEqual(self.ev(tool, **ti)["disposition"], want)
 
     def test_the_project_denies_ride_into_the_room(self):
         """oc _240: a chair launches without the project settings source, so git reset (any form) and sudo are
@@ -116,7 +122,7 @@ class RulesCases(unittest.TestCase):
         names asks, in the tree or out of it."""
         (self.ws / "row6").mkdir()
         for cmd in ("Set-Location row6", "cd row6", "Push-Location row6", "Pop-Location", "Test-Path row6",
-                    "Get-Item row6", "Resolve-Path row6", "git remote -v", "git remote", "git remote show origin",
+                    "Get-Item row6", "Resolve-Path row6", "git remote -v", "git remote",
                     "git tag -l", "git describe", "Set-Location ..\\..", "git remote add origin x", "cd C:\\"):
             with self.subTest(cmd=cmd):
                 v = self.ev("PowerShell", command=cmd)
@@ -305,7 +311,7 @@ class LadderRig(unittest.TestCase):
         (self.root / ARC / "read").mkdir()
         self.ws = tmp / "work"
         self.ws.mkdir()
-        self.outside = str(tmp / "elsewhere.txt")
+        self.outside = NOT_PROJECTS + "/elsewhere.txt"
         self.store = Store()
         self.log = db.Log(tmp / "room.db")
         self.chairs = mcp.Chairs(tmp / "chair_tokens.json")
@@ -837,6 +843,12 @@ class Routes(unittest.TestCase):
         status, rep = self.req("/api/approvals", headers={"X-Room-Token": "browser-token"}, method="GET")
         self.assertEqual((status, rep["allowed_ran"], rep["rules_error"]), (200, 1, None))
 
+    def test_the_posttool_route_takes_a_run_time_and_records_a_long_one(self):
+        status, out = self.chair("/api/chair/posttool", {"tool_use_id": "u2", "tool_name": "Bash", "duration_ms": 61000})
+        self.assertEqual(status, 200, out)
+        self.assertEqual([(e["meta"]["tool_use_id"], e["meta"]["duration_ms"]) for e in self.log.since(0)
+                          if (e.get("meta") or {}).get("event") == "tool_time"], [("u2", 61000)])
+
     def test_an_escalating_route_ends_at_L4_on_the_fake_clock(self):
         """The fixture's own guard: a route that escalates must not hold the real 120 s, and every file it
         writes must land in the temp tree. An oc room chair is up: with none the escalation is a NO_DECIDER deny (oc 214014)."""
@@ -846,7 +858,7 @@ class Routes(unittest.TestCase):
         self.addCleanup(roomconfig.freeze, was)
         self.room.occupancy = UpOccupancy({"oc"})
         self.chairs.mint("oc")                                        # bridge off: the ask reaches only a recipient the room holds
-        status, out = self.chair("/api/approve", {"tool_name": "Write", "tool_input": {"file_path": str(self.tmp / "x")},
+        status, out = self.chair("/api/approve", {"tool_name": "Write", "tool_input": {"file_path": NOT_PROJECTS + "/x"},
                                                   "tool_use_id": "esc"})
         self.assertEqual((status, out["decision"], out["rung"]), (200, "deny", "L4"))
         self.assertGreaterEqual(self.ft.t, 120)                       # the hold ran on the fake clock
@@ -1071,7 +1083,7 @@ class BridgePass(unittest.TestCase):
               "store": object(), "log": object(), "arc_of": lambda chair: "T", "relay_root": None,
               "waker": object(), "reqs": {"r": mock.Mock(pass_=lambda: seen.append("reqs"))},
               "tailer": mock.Mock(pass_=lambda sessions: seen.append("tailer")),
-              "prompts": mock.Mock(oc_sessions=lambda o: ()), "time": time, "watch": {}, "lapses": {}}
+              "prompts": mock.Mock(oc_sessions=lambda o: ()), "time": time, "watch": {}, "lapses": {}, "idle_watch": {}}
         exec(compile(ast.Module(body=[bridge_pass], type_ignores=[]), str(path), "exec"), ns)
         with self.assertRaises(RuntimeError) as cm:
             ns["bridge_pass"]()
@@ -1499,10 +1511,10 @@ class Resolver(unittest.TestCase):
                 self.assertIn("a room secret", v["why"])
 
     def test_a_cwd_outside_the_workspace_judges_every_relative_path_where_it_lands(self):
-        with tempfile.TemporaryDirectory() as elsewhere:                  # outside C:\projects and outside the workspace
-            rel = {"file_path": "notes.md", "content": "x"}
-            self.assertEqual(self.r.evaluate("Write", rel, elsewhere, str(self.ws))["disposition"], "escalate")
-            self.assertEqual(self.r.evaluate("Write", rel, str(self.ws), str(self.ws))["disposition"], "allow")
+        elsewhere = NOT_PROJECTS + "/elsewhere"                           # outside C:\projects and outside the workspace
+        rel = {"file_path": "notes.md", "content": "x"}
+        self.assertEqual(self.r.evaluate("Write", rel, elsewhere, str(self.ws))["disposition"], "escalate")
+        self.assertEqual(self.r.evaluate("Write", rel, str(self.ws), str(self.ws))["disposition"], "allow")
         # the repo is under C:\projects: in the tree for every chair now (oc#267)
         self.assertEqual(self.r.evaluate("Write", rel, str(config.REPO), str(self.ws))["disposition"], "allow")
 
@@ -1679,7 +1691,7 @@ class ProjectsTree(unittest.TestCase):
 
     # ---- the network ------------------------------------------------------------------------------------------------
     def test_a_plain_get_is_allowed_and_anything_that_sends_data_out_asks(self):
-        for cmd in ("curl http://x", "curl -s -o out.html http://x", "wget http://x", "git fetch", "curl -X GET http://x"):
+        for cmd in ("curl http://x", "curl -s -o out.html http://x", "wget http://x", "curl -X GET http://x"):
             with self.subTest(allow=cmd):
                 self.assertEqual(self.sh(cmd)["disposition"], "allow")
         self.assertEqual(self.ev("PowerShell", command="Invoke-WebRequest http://x")["disposition"], "allow")

@@ -153,6 +153,23 @@ class Inventory(unittest.TestCase):
         self.assertNotIn("room/escape/secret.py", {f["path"] for f in out["files"]})
         self.assertGreaterEqual(out["skipped"].get("escaping-link", 0), 1)
 
+    def test_a_file_under_a_secret_root_is_skipped_as_a_credential_and_an_ordinary_path_is_kept(self):
+        vault = self.repo / "vault"
+        vault.mkdir()
+        (vault / "note.py").write_text("n = 1\n", encoding="utf-8")
+        with mock.patch.object(scan.resolve, "secret_roots", return_value=(scan.resolve.real(str(vault)),)):
+            out = scan.inventory(self.repo)
+        paths = {f["path"] for f in out["files"]}
+        self.assertNotIn("vault/note.py", paths)
+        self.assertIn("room/a.py", paths)
+        self.assertEqual(out["skipped"]["credential"], 3)                        # the two by name, plus the one under the root
+
+    def test_the_secret_roots_are_read_once_per_inventory_not_once_per_file(self):
+        with mock.patch.object(scan.resolve, "secret_roots", wraps=scan.resolve.secret_roots) as roots:
+            out = scan.inventory(self.repo)
+        self.assertGreater(len(out["files"]), 2)
+        self.assertEqual(roots.call_count, 1)
+
     def test_a_directory_that_is_not_a_repo_is_an_error_and_never_an_empty_success(self):
         plain = self.root / "plain"
         plain.mkdir()

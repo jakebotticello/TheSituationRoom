@@ -15,6 +15,7 @@ from room import config, rules, transcript
 ROLES = {"eng": ("ENG",), "qc": ("QCA",), "rev": ("REV",), "oc": ("OC",), "val": ("VAL",), "desk": ("DESK",)}
 SESSION, OTHER = "58e95a3d-349d-4b6a-ad10-4b2d94874ced", "11111111-2222-3333-4444-555555555555"
 SPILL = "mcp-room-phase-1792170048038.txt"
+SHORT_SLUG = "C--w"
 
 
 class Base(unittest.TestCase):
@@ -25,7 +26,13 @@ class Base(unittest.TestCase):
         self.repo = self.tmp / "work"
         (self.repo / "_scratch").mkdir(parents=True)
         self.projects = self.tmp / "home" / ".claude" / "projects"
-        self.slug = transcript.slug(os.path.normpath(str(self.repo)))
+        # P23-274 G2: the slug repeats this fixture's long temp dir, so projects/<slug>/<session>/tool-results passed Windows' directory
+        # limit (2T+78 chars). This fixture's own workspace gets a short slug; every other path keeps the real mapping.
+        real, workspace = transcript.slug, os.path.normpath(str(self.repo))
+        patch = mock.patch.object(transcript, "slug", lambda cwd: SHORT_SLUG if cwd == workspace else real(cwd))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.slug = transcript.slug(workspace)
         self.results = self.projects / self.slug / SESSION / "tool-results"
         self.results.mkdir(parents=True)
         (self.results / SPILL).write_text("{}\n", encoding="utf-8")

@@ -52,7 +52,9 @@ class Base(unittest.TestCase):
         self.tasks.status.return_value = {"up": False, "occupied": False, "error": None, "task_state": "Ready"}
         self.tasks.launch_restart.return_value = {"op_id": "op1", "room_id": "alpha"}
         self.tasks.read_receipt.return_value = {"state": "ok"}
-        for target, value in (("registry.load", lambda: {k: dict(v) for k, v in self.rooms.items()}),):
+        # registry.listing stats the machine's real rooms.json before it loads, so it is stubbed with the same in-memory rooms: no route test reads that machine's registry
+        for target, value in (("registry.load", lambda: {k: dict(v) for k, v in self.rooms.items()}),
+                              ("registry.listing", lambda *path: {k: dict(v) for k, v in self.rooms.items()})):
             patcher = mock.patch(f"room.switchboard_rooms.{target}", side_effect=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -66,7 +68,7 @@ class Base(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.row = {"id": "alpha", "port": 8791, "up": True, "boot_id": "b1", "code_ref": "abc", "error": None}
-        patcher = mock.patch("room.switchboard_rooms.switchboard.room_row", side_effect=lambda entry: dict(self.row))
+        patcher = mock.patch("room.switchboard_rooms.switchboard.room_row", side_effect=lambda entry, listening=None: dict(self.row))
         patcher.start()
         self.addCleanup(patcher.stop)
         patcher = mock.patch("room.switchboard_rooms.credential_watch")      # a route test starts no watcher thread
@@ -176,14 +178,16 @@ class Auth(Base):
 class Projects(Base):
     def test_the_list_carries_the_editable_row_and_the_probe_but_no_folder_paths(self):
         self.rooms["beta"] = dict(ENTRY, id="beta", display_name="Beta", port=8792, hidden=True, canon_foundation="C:/f/beta")
+        marked = {"since": 900.5, "by": "jake"}
         with mock.patch("room.switchboard_rooms.switchboard.room_row",           # Base's probe answers as alpha for every entry
-                        side_effect=lambda entry: dict(self.row, id=entry["id"], port=entry["port"])):
+                        side_effect=lambda entry, listening=None: dict(self.row, id=entry["id"], port=entry["port"], **({"parked": marked} if entry["id"] == "beta" else {}))):
             status, body = self.call("GET", "/api/projects")
         self.assertEqual(status, 200)
         by_id = {row["id"]: row for row in body["projects"]}
         self.assertEqual(set(by_id), {"alpha", "beta"})                                  # a hidden room is listed too
         self.assertEqual(set(by_id["alpha"]), {"id", "display_name", "arc", "port", "hidden", "canon_foundation",
-                                               "up", "boot_id", "code_ref", "error", "boot_failure"})
+                                               "up", "boot_id", "code_ref", "error", "boot_failure", "parked"})
+        self.assertEqual((by_id["alpha"]["parked"], by_id["beta"]["parked"]), (None, marked))
         self.assertEqual((by_id["beta"]["canon_foundation"], by_id["beta"]["hidden"], by_id["beta"]["up"]), ("C:/f/beta", True, True))
         text = json.dumps(body)
         self.assertNotIn("project_dir", text)
@@ -195,7 +199,7 @@ class Projects(Base):
         failed = {"reason": "room: not booting: bad room.toml", "since": "2026-11-25T01:02:03+00:00"}
         self.rooms["beta"] = dict(ENTRY, id="beta", display_name="Beta", port=8792)
         with mock.patch("room.switchboard_rooms.switchboard.room_row",
-                        side_effect=lambda entry: dict(self.row, id=entry["id"], port=entry["port"], up=False,
+                        side_effect=lambda entry, listening=None: dict(self.row, id=entry["id"], port=entry["port"], up=False,
                                                        **({"boot_failure": failed} if entry["id"] == "beta" else {}))):
             status, body = self.call("GET", "/api/projects")
         by_id = {row["id"]: row for row in body["projects"]}
@@ -769,7 +773,8 @@ class Lifecycle(Base):
                 self.tasks.proof_many.side_effect = fail
                 status, body = self.call("POST", "/api/rooms/stop", {"id": "alpha"})
                 self.assertEqual(status, 409, body)
-                self.assertIn(f"its seat processes could not be read ({why}); none was ended", body["error"])
+                self.assertIn(f"daemon stop step completed; task Disabled; seat census unreadable ({why}); this reap ended no seats; "
+                              "stopped state not proved", body["error"])
                 self.assertNotIn("stopped", body)
 
     def test_a_stop_whose_proof_fails_is_a_named_409_and_never_a_stopped_echo(self):

@@ -120,6 +120,8 @@ class Seating:
             rows = dict(self._rows)                       # built, saved, then published (A1): a failed save changes nothing
             # A burned candidate's number stays burned across a resume: generations only move up.
             old = rows.get(echo["chair"]) or {}
+            if generation_of(old) == generation_of(row) and old.get("idle_busy"):
+                row["idle_busy"] = old["idle_busy"]
             row["generation_started_at"] = (old.get("generation_started_at") or old.get("at")) \
                 if generation_of(old) == generation_of(row) else echo.get("at")
             high = old.get("generation_high")
@@ -197,7 +199,13 @@ class Seating:
             return row
         if last.get("vacated"):
             # Its stop was proven (oc _801): empty until the next spawn, whose record replaces this row.
-            return dict(row, vacated=last["vacated"])
+            suspended = (last["vacated"].get("how") == "idle timeout" and last["vacated"].get("resume") is True
+                         and last["vacated"].get("generation") == generation_of(last) and last.get("session_id")
+                         and not last.get("fresh_required"))
+            return dict(row, vacated=last["vacated"], generation=generation_of(last),
+                        idle_busy=last.get("idle_busy"),
+                        idle_suspended=last["vacated"] if suspended else None,
+                        can=["resume", "spawn"] if suspended else row["can"])
         sid = last.get("session_id")
         if not sid:
             # A record with no session never had an occupant (a migration's first write, or its abort): empty, never
@@ -207,6 +215,7 @@ class Seating:
         prev = last.get("prev") or {}
         # `model`: the occupant's EFFECTIVE model from its spawn echo (oc#40 slice 1), None for a record from before it
         row.update(session_id=sid, spawned_at=last.get("generation_started_at") or last.get("at"),
+                   idle_busy=last.get("idle_busy"),
                    pid=last.get("pid"), cwd=last.get("workspace"),
                    generation=generation_of(last), model=last.get("model"),
                    lease={"generation": prev.get("generation")} if prev.get("lease_open") else None)

@@ -108,9 +108,26 @@ def _errors_shape(value):
 RESET_REFUSALS = ("none", "not_in_registry", "room_live", "credential_file", "service_stopped", "stop_unclean", "reset_failed")
 RESET_VERB = "broker_reset_room"
 
+# P45-16: broker_move_registry (point both service configs at the machine registry; fixed paths, no argument) and broker_registry_acl
+# (read the ruled ACEs on that registry back and grant nothing). Vocabularies pinned equal to tools/runner/runner.py's by test_runner.
+MOVE_VERB, ACL_VERB = "broker_move_registry", "broker_registry_acl"
+MOVE_REFUSALS = ("none", "already_moved", "service_stopped", "config_unreadable", "configs_differ", "move_failed")
+ACL_REFUSALS = ("none", "path_missing", "link", "read_failed")
+MOVE_SCOPE = "machine registry"                    # the one fixed scope a move approval binds, as a room id binds a reset's
+ADMIN_VERBS = (RESET_VERB, MOVE_VERB)              # the verbs that change a service or its credential: each spends one approved Desk ask
+_SERVICE_PAIR = {"broker": bool, "client": bool}
+
 
 def room_id_ok(value):
     return value in _RoomId()
+
+
+def admin_scope(verb, args):
+    """-> what an approval for `verb` is bound to: the room id of a reset (None when `args` carries no valid one), or the fixed scope of a move."""
+    if verb == RESET_VERB:
+        room = args.get("room") if isinstance(args, dict) else None
+        return room if room_id_ok(room) else None
+    return MOVE_SCOPE if verb == MOVE_VERB else None
 
 
 class RunnerError(Exception):
@@ -145,6 +162,9 @@ VERBS = {
     RESET_VERB: {"args": {"room": _RoomId()},
                  "fields": {"room": room_id_ok, "reset": bool, "refusal": _one_of(*RESET_REFUSALS),
                             "before": _STATE_PAIR, "after": _STATE_PAIR, "errors": _errors_shape, "push_outcome": str}},
+    MOVE_VERB: {"args": {}, "fields": {"moved": bool, "refusal": _one_of(*MOVE_REFUSALS), "before": _STATE_PAIR, "after": _STATE_PAIR,
+                                        "errors": _errors_shape}},
+    ACL_VERB: {"args": {}, "fields": {"refusal": _one_of(*ACL_REFUSALS), "folder": _SERVICE_PAIR, "file": _SERVICE_PAIR}},
 }
 
 

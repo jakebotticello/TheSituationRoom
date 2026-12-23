@@ -155,9 +155,12 @@ class _Tail:
 
 
 class Activity:
-    def __init__(self, store, adapters, on_turn_end=None, ring=RING):
+    def __init__(self, store, adapters, on_turn_end=None, ring=RING, on_turn_time=None):
         self.store, self.adapters = store, adapters or {}
         self.on_turn_end = on_turn_end or (lambda chair, generation, turn, text: None)
+        # P54-3c: every finished turn's elapsed time, text or not, a conversation holder or not (the Agent Hours card's Claude
+        # source). `ts`, `uuid` and `session_id` are the transcript line's own: the turn's identity, for a backfill to dedupe on.
+        self.on_turn_time = on_turn_time or (lambda chair, generation, turn, duration_ms, ts, uuid, session_id: None)
         self.ring = ring
         self._lock = threading.Lock()
         self._rings = {}            # chair -> deque of items
@@ -313,6 +316,8 @@ class Activity:
         content = msg.get("content")
         if t == "system" and d.get("subtype") == "turn_duration":
             text, tail.last_text = tail.last_text, None
+            if live and "durationMs" in d:
+                self.on_turn_time(chair, generation, tail.turn, d["durationMs"], ts, d.get("uuid"), tail.session_id)
             if text and live:
                 self.on_turn_end(chair, generation, tail.turn, text)
             return

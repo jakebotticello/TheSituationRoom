@@ -11,6 +11,8 @@ import time
 
 import msvcrt
 
+from . import ports
+
 
 TSAR_PORT = 8787
 REPLACE_RETRY_S, REPLACE_RETRY_STEP_S = 1.0, 0.05      # _write's retry of a replace blocked by a reader's open handle
@@ -146,6 +148,26 @@ def load(path=None):
     return _read(pathlib.Path(path or PATH))["rooms"]
 
 
+def listing(path=None):
+    """The rooms a reader that only LISTS them (the Projects page, the push and disk pollers) shows: {} when the registry file is PROVEN
+    absent (a fresh machine: nothing registered yet, P56-11), else load(). Proven absence is a lookup that answers FileNotFoundError;
+    a denied or otherwise failing lookup, a broken link, a folder in its place and a file that will not read or validate all refuse by
+    name, as load() does. No other reader changes: load, get, stored and _write stay strict."""
+    path = pathlib.Path(path or PATH)
+    return {} if _proven_absent(path) else load(path)
+
+
+def _proven_absent(path):
+    """True only when the lookup itself answers FileNotFoundError; a denied or otherwise failing lookup refuses by name."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        raise RegistryError(f"{path} will not read: {exc}") from exc
+    return False
+
+
 def get(room_id, path=None):
     try:
         return load(path)[room_id]
@@ -190,12 +212,37 @@ def _write(path, data):
     if not path.is_file():      # a writer changes the registry; only the import creates it
         raise RegistryError(f"{path} is missing; the registry is created only by `python -m room.registry_import`")
     _validate(data)
+    temp = _stage(path, data)
+    try:
+        _replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def _stage(path, data):
+    """Write `data` to a temp file beside `path` and return its name; the caller publishes it and removes what is left."""
     fd, temp = tempfile.mkstemp(prefix="rooms-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, indent=2)
             stream.write("\n")
-        _replace(temp, path)
+    except BaseException:
+        os.unlink(temp)
+        raise
+    return temp
+
+
+def _publish_first(path, data):
+    """P56-12: publish the machine's FIRST registry, already holding its first room, in one no-overwrite step. os.rename refuses an
+    existing destination on Windows, so a registry that appeared since the caller proved the file absent (the import, another writer)
+    is never replaced: it refuses by name. No empty registry is ever visible."""
+    _validate(data)
+    temp = _stage(path, data)
+    try:
+        os.rename(temp, path)
+    except FileExistsError:
+        raise RegistryError(f"{path} appeared while the first room was being created; nothing was written, retry") from None
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
@@ -305,7 +352,9 @@ def create(display_name, project_dir, canon_foundation=None, arc=None, path=None
     Without an arc, a registered project_dir is refused, and a generated id whose retired home cannot be reused is skipped (_home_burned).
     `base` (no arc only) is the name the generated id starts from, in place of the folder's; a given arc ignores it.
     An explicit arc whose home is retired and unusable keeps the named refusal below. A retired home that _retired_reuse allows leaves retired_homes in the
-    write that adds the row, and a line saying so goes on the `notes` list when one is passed."""
+    write that adds the row, and a line saying so goes on the `notes` list when one is passed.
+    P56-12: when the registry file is PROVEN absent (a fresh machine), the first room publishes the registry with that room in one
+    no-overwrite step (_publish_first); a registry that is corrupt, invalid, a folder or unreadable still refuses by name."""
     path = pathlib.Path(path or PATH)
     name = valid_display_name(display_name)
     project_dir = _path(project_dir, "project_dir", exists=True)
@@ -313,7 +362,8 @@ def create(display_name, project_dir, canon_foundation=None, arc=None, path=None
     if arc is not None and (not isinstance(arc, str) or not arc.isascii() or not ID.fullmatch(arc.lower())):
         raise RegistryError(f"arc must be letters, digits and underscore, starting with a letter, up to 64 characters: {arc!r}")
     with _locked(path):
-        data = _read(path)
+        first = _proven_absent(path)        # P56-12: a fresh machine's first room publishes the registry itself, below
+        data = {"version": 1, "rooms": {}} if first else _read(path)
         rooms = data["rooms"]
         if len(rooms) >= MAX_ROOMS:
             raise RegistryError(f"at most {MAX_ROOMS} rooms")
@@ -347,7 +397,11 @@ def create(display_name, project_dir, canon_foundation=None, arc=None, path=None
             raise RegistryError(f"room_home may not be inside or above a registered project folder: {home}")
         if not was_retired and pathlib.Path(home).exists() and any(pathlib.Path(home).iterdir()):
             raise RegistryError(f"room_home already contains data: {home}")
-        used_ports = {r["port"] for r in rooms.values()}
+        try:
+            product_ports = set(ports.load().values())        # the switchboard's and the Steward's saved pair (P56-2): a room never takes one
+        except ports.PortsError as exc:
+            raise RegistryError(str(exc)) from None
+        used_ports = {r["port"] for r in rooms.values()} | product_ports
         port = next((p for p in range(TSAR_PORT + 1, 65536) if p not in used_ports and _port_free(p)), None)
         if port is None:
             raise RegistryError("no free room port")
@@ -356,7 +410,7 @@ def create(display_name, project_dir, canon_foundation=None, arc=None, path=None
         rooms[room_id] = entry
         if was_retired:
             data["retired_homes"] = [h for h in data["retired_homes"] if _key(h) != _key(home)]
-        _write(path, data)
+        (_publish_first if first else _write)(path, data)
         if was_retired and notes is not None:       # after the write: a failed write never claims a reuse that did not happen
             notes.append(f"retired room home reused ({reuse})")
         return dict(entry)

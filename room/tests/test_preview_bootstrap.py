@@ -30,6 +30,7 @@ class Machine:
         self.codex_status = (0, "Logged in using ChatGPT")        # `codex login status`: exit 0 and a line on stderr when logged in (read from its source)
         self.local = base / "local" / "TSaR"
         self.install_code = 0
+        self.pick = None                                         # the alternate switchboard port a fake install picks and saves (None: the default)
         self.pin_code = 0
         self.room_up, self.restart_code, self.status_text, self.status_code, self.stop_done, self.widen_code = False, 0, None, 0, False, 0      # the bundled room's lifecycle owner, and the widen writer
         self.register_room = True                                # the host registers the bundled room on the clone when the install starts it
@@ -69,12 +70,19 @@ class Machine:
             if self.install_code:
                 return self.install_code, "boom"
             self.ref = SHA
-            self.ports.add(bootstrap.HOST_PORT)
+            saved = self.local / "machine" / "ports.json"        # ports.resolve: a saved pair is kept, a held default gets another pair saved
+            kept = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() and not self.pick else None
+            port = self.pick or (kept["switchboard"] if kept else bootstrap.HOST_PORT)
+            if self.pick:                                        # only the picked host listens
+                self.machine_file("ports.json", {"switchboard": port, "steward": port + 1})
+                self.ports.discard(bootstrap.HOST_PORT)
+            self.ports.add(port)
             trigger = json.loads((self.local / "machine" / "bundled_room.json").read_text(encoding="utf-8"))
             self.machine_file("bundled_room.json", {**trigger, "state": "seeded"})
             if self.register_room:
                 self.machine_file("rooms.json", {"version": 1, "rooms": {"tsar": {"project_dir": str(self.base / "clone")}}})
-            return 0, json.dumps({"action": "installed", "sha": SHA})
+            chosen = {"switchboard": port, "steward": port + 1, "source": "picked" if self.pick else "saved" if kept else "default"}
+            return 0, json.dumps({"action": "installed", "sha": SHA, "ports": chosen})
         if tail[:2] == ["-m", "room.bundled_room"] and tail[2] == "widen":
             if self.widen_code:
                 return self.widen_code, "refused"
@@ -206,14 +214,29 @@ class FreshRun(Base):
 
 
 class Conflicts(Base):
-    def test_a_held_port_with_no_install_is_a_named_refusal_and_nothing_runs(self):
-        self.machine.ports.add(bootstrap.HOST_PORT)
+    def test_a_held_default_port_with_no_install_is_not_refused_and_the_install_picks_another(self):
+        self.machine.ports.add(bootstrap.HOST_PORT)               # a stranger holds 8780; room.install routes around it
+        self.machine.pick = 8775
+        report = bootstrap.run(self.machine.ctx())
+        self.assertEqual(report.code, 0)
+        self.assertEqual(self.machine.stage_results(report)["check"], "skipped")
+        self.assertTrue([c for c in self.machine.calls if c[1:3] == ["-m", "room.install"] and "--status" not in c])
+
+    def test_the_install_row_reports_the_ports_it_chose_or_kept(self):
+        self.machine.pick = 8775
         ctx = self.machine.ctx()
-        report = bootstrap.run(ctx)
-        self.assertEqual((report.code, list(report.rows)), (1, ["check"]))
-        self.assertIn("held", report.rows["check"]["detail"])
-        self.assertFalse([c for c in self.machine.calls if c[1:3] == ["-m", "room.init"]])
-        self.assertEqual(self.state(ctx)["stages"]["check"]["result"], "refused")
+        bootstrap.run(ctx)
+        self.assertEqual(self.state(ctx)["stages"]["install"]["detail"], "host port 8775, steward port 8776 (chosen)")
+        self.machine.pick = None
+        ctx = self.machine.ctx()
+        bootstrap.run(ctx)
+        self.assertEqual(self.state(ctx)["stages"]["install"]["detail"], "host port 8775, steward port 8776 (kept)")      # a second install keeps the saved pair
+
+    def test_the_host_probe_follows_the_port_the_install_saved_not_the_default(self):
+        self.machine.pick = 8775                                  # only 8775 listens after the install: 8780 does not
+        report = bootstrap.run(self.machine.ctx())
+        self.assertEqual((report.code, self.machine.ports), (0, {8775}))
+        self.assertEqual(self.machine.stage_results(report)["host"], "skipped")
 
     def test_an_installed_version_that_is_not_part_of_this_clone_is_refused_and_not_replaced(self):
         self.machine.ref = OTHER
@@ -279,6 +302,18 @@ class Failures(Base):
         report = bootstrap.run(self.machine.ctx(runner=selects_then_fails))
         self.assertEqual(report.code, 2)
         self.assertIn(f"requested {SHA[:8]}, selected {SHA[:8]}, host answering", report.rows["install"]["detail"])
+
+    def test_the_failure_report_reads_the_host_on_the_port_the_install_saved(self):
+        real = self.machine.runner
+        self.machine.pick = 8775
+
+        def picks_then_fails(argv, timeout=None, cwd=None, env=None):
+            out = real(argv, timeout, cwd, env)
+            return (1, "steward move failed") if argv[1:3] == ["-m", "room.install"] and "--status" not in argv else out
+
+        report = bootstrap.run(self.machine.ctx(runner=picks_then_fails))
+        self.assertEqual(report.code, 2)
+        self.assertIn(f"selected {SHA[:8]}, host answering", report.rows["install"]["detail"])
 
     def test_an_unreadable_status_after_a_failed_install_says_the_selection_is_unconfirmed(self):
         real = self.machine.runner

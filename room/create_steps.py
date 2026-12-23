@@ -12,7 +12,7 @@ import pathlib
 import re
 import uuid
 
-from . import canon, card_step, create_flow, jsonstore, registry, room_tasks, roomconfig, roster_seed, scaffold_text, steward_link, switchboard_creds, worktrees
+from . import canon, card_step, create_copy, create_flow, jsonstore, registry, room_tasks, roomconfig, roster_seed, scaffold_text, steward_link, switchboard_creds, worktrees
 from .card_step import CardStep
 from .create_flow import STEP_NAMES, Result, Step, StepError, done, failed, skipped, waiting
 from .git_step import GitStep
@@ -257,18 +257,22 @@ class Boot(Step):
 
     def readback(self, ctx, intent):
         try:
-            bad = [role for role, mine, theirs in credential_pairs(intent["room_id"])
-                   if (held := switchboard_creds.read_token(mine)) is None or held != switchboard_creds.read_token(theirs)]
-            return {"linked": steward_link.Links().paired(intent["room_id"]), "pairs_not_valid": bad}
+            missing, bad = [], []              # P54-5: a copy that is not there yet is a normal wait; "not valid" is for copies that are both there and do not match
+            for role, mine, theirs in credential_pairs(intent["room_id"]):
+                if not (os.path.exists(mine) and os.path.exists(theirs)):
+                    missing.append(role)
+                elif (held := switchboard_creds.read_token(mine)) is None or held != switchboard_creds.read_token(theirs):
+                    bad.append(role)
+            return {"linked": steward_link.Links().paired(intent["room_id"]), "pairs_not_valid": bad, "pairs_missing": missing}
         except Exception as exc:
             return {"unknown": type(exc).__name__}
 
     def verdict(self, ctx, intent, applied, observed):
-        if observed.get("linked") is True and not observed.get("pairs_not_valid"):
+        if observed.get("linked") is True and not observed.get("pairs_not_valid") and not observed.get("pairs_missing"):
             return done({"link": "whole", "credentials": "both pairs valid"})
         why = (f"the link or credentials could not be read ({observed['unknown']})" if "unknown" in observed
                else f"the credential pair is not valid and matching: {', '.join(observed['pairs_not_valid'])}" if observed.get("pairs_not_valid")
-               else "the credentials and Steward link are not issued yet")
+               else create_copy.BOOT_NOT_ISSUED)
         if not applied.get("armed") or applied.get("epoch") != EPOCH or ctx.resume:
             return Result("waiting", f"{why}; the boot watcher is being armed", None, None, True)
         return waiting(why)

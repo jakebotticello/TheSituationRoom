@@ -125,6 +125,29 @@ describe("Language panel", () => {
     expect(asked).toHaveLength(1);
   });
 
+  it("asks every question of the file and revision now open, and an answer does not outlive its revision", async () => {
+    const quiet = {status: "ok" as const, locations: [], symbols: []};
+    const {place, asked, press, draw} = await show({symbols: quiet, hover: {...quiet, hover: "def load"}});
+    const earlier = {repo: "tsar", commit: "c".repeat(40)};
+    await press("Hover of the position");
+    expect(asked.at(-1)).toEqual({rev, path: "room/loader.py", query: "hover", line: 4, column: 1});
+    expect(place.querySelector(".cb-lsp-answer")).not.toBeNull();
+    await draw({...source, path: "room/main.py"});                                 // another file of the same revision
+    await press("List symbols");
+    await press("Hover of the position");
+    expect(asked.slice(-2)).toEqual([
+      {rev, path: "room/main.py", query: "symbols"},
+      {rev, path: "room/main.py", query: "hover", line: 4, column: 1}]);
+    await draw({...source, path: "room/main.py", side: "base", pin: earlier});     // the same file at the other revision
+    expect(place.textContent).not.toContain("Asked:");
+    expect(place.querySelector(".cb-lsp-answer")).toBeNull();
+    await press("List symbols");
+    await press("Hover of the position");
+    expect(asked.slice(-2)).toEqual([
+      {rev: earlier, path: "room/main.py", query: "symbols"},
+      {rev: earlier, path: "room/main.py", query: "hover", line: 4, column: 1}]);
+  });
+
   it("asks the room nothing without an opened source link", async () => {
     const {place, bridge} = await show({}, ready, null);
     expect(place.textContent).toContain("Open a source link");

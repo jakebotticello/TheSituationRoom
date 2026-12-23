@@ -16,7 +16,7 @@ import time
 import unittest
 import unittest.mock
 
-from room import adapter, codex, config, db, mcp, seating, spawn, steward
+from room import adapter, chair_tmp, codex, config, db, mcp, seating, spawn, steward
 from room.adapter import REFUSED, VERBS, AdapterError, ClaudeAdapter, SpawnRequest, Unsupported
 from room.tests.test_codex import FAKE, wait_for
 
@@ -118,6 +118,10 @@ class CodexRig:
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = pathlib.Path(self._tmp.name)
+        chairs = unittest.mock.patch.object(config, "CHAIRS_ROOT", self.dir / "chairs")     # a Codex spawn makes the chair's temp root there
+        chairs.start()
+        self.addCleanup(chairs.stop)
+        (self.dir / "chairs").mkdir()
         env = dict(os.environ, FAKE_LOG=str(self.dir / "fake.jsonl"), CODEX_HOME=str(self.dir / "codex_home"))
         self.gate, self.answer, self.judged, self.sessions = threading.Event(), "deny", [], []
         self.gate.set()
@@ -374,7 +378,8 @@ class CodexVerbs(CodexRig, unittest.TestCase):
 
     def test_the_echo_carries_the_old_keys(self):
         echo, h = self.spawn()
-        self.assertEqual(set(echo), {"chair", "action", "session_id", "workspace", "pid", "rollout", "at", "model", "exe", "vendor"})
+        self.assertEqual(set(echo), {"chair", "action", "session_id", "workspace", "pid", "rollout", "at", "model", "exe", "vendor", "temp", "auth_mode"})
+        self.assertEqual(echo["auth_mode"], "sub")
         self.assertEqual(echo["vendor"], "codex")              # P42-3 (385a88ae): the echo names the vendor, so the archive sweep can read it
         self.assertEqual(echo["model"], "gpt-5.6-sol")         # oc#40 slice 1: the app-server's effective model
         self.assertEqual(set(echo["exe"]), {"path", "sha256"})  # P11-14: the binary this generation launched
@@ -382,6 +387,23 @@ class CodexVerbs(CodexRig, unittest.TestCase):
         self.assertEqual(echo["rollout"], "C:/fake/sessions/rollout-thr-1.jsonl")
         self.assertIsInstance(h, codex.CodexChair)
         self.assertEqual(h.room_url, f"{ORIGIN}/mcp")
+
+    def test_the_app_server_starts_with_the_chairs_own_temp_root(self):
+        """P23-269 S2a: the factory is handed TEMP, TMP and TMPDIR for <chairs>/x1/work/tmp/g4/tmp, and the echo carries a temp word."""
+        seen, inner = [], self.fleet.factory
+        self.fleet.factory = lambda *a, **kw: seen.append(kw.get("env")) or inner(*a, **kw)
+        with unittest.mock.patch.object(chair_tmp, "_git_above", lambda path: None):      # seam_run's TEMP sits under the repo's .git
+            echo, _ = self.spawn(g=4)
+        expected = str(self.dir / "chairs" / "x1" / "work" / "tmp" / "g4" / "tmp")
+        self.assertEqual([seen[0][name] for name in spawn.TEMP_NAMES], [expected] * 3)
+        self.assertIn("temp", echo)
+
+    def test_a_temp_root_that_cannot_be_made_is_named_and_the_spawn_goes_on(self):
+        seen, inner = [], self.fleet.factory
+        self.fleet.factory = lambda *a, **kw: seen.append(kw.get("env")) or inner(*a, **kw)
+        with unittest.mock.patch.object(chair_tmp, "prepare", lambda *a: {"skipped": "no room for it"}):
+            echo, _ = self.spawn()
+        self.assertEqual((seen, echo["temp"]), ([None], {"skipped": "no room for it"}))
 
     def test_the_thread_is_named_with_the_claude_session_name_and_the_generation(self):
         """P37-22: the Codex thread's name is spawn._session_name(spawn.key(<ID>-cx, generation), room), as a Claude chair's."""

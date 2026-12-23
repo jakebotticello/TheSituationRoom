@@ -1,4 +1,4 @@
-"""Spawn a Claude chair into a Windows Terminal pane. One function: `spawn_chair(spec) -> echo`.
+"""spawn.py v1.1: spawn a Claude chair. One function: `spawn_chair(spec) -> echo`.
 
     from room.spawn import spawn_chair, SpawnError
     echo = spawn_chair({"chair": "c1", "room_mcp": {...}, "hook_env": {...}})
@@ -34,10 +34,10 @@ import uuid
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import cli_path, config, preview_setup
+    from . import api_keys, auth_mode, cli_path, config, preview_setup
 else:            # run as a script (the chair's statusline command), where the repo root is not on sys.path
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-    from room import cli_path, config, preview_setup
+    from room import api_keys, auth_mode, cli_path, config, preview_setup
 
 if __package__ in (None, ""):          # run as a script for the statusline: no room imports needed then
     stamp = None
@@ -78,7 +78,9 @@ PERMISSION_MODE = "dontAsk"
 CHAIR_TEXT = ROOM / "chair_instructions.md"
 
 SPEC_KEYS = ("chair", "room_mcp", "hook_env", "resume", "workspace", "generation", "window", "autocompact",
-             "remote_control", "terminal", "model", "desk", "remote_name", "mods", "mail", "stream", "chrome", "lean", "agent") + config.LAUNCH_PERMISSIONS
+             "remote_control", "terminal", "model", "desk", "remote_name", "mods", "mail", "stream", "chrome", "lean", "agent",
+             "temp_env", "temp_skipped", "key_control") + config.LAUNCH_PERMISSIONS
+TEMP_NAMES = ("TEMP", "TMP", "TMPDIR")     # the chair's own temp root (room/chair_tmp.py): the only names temp_env may carry
 MAILS = ("hook", "native")      # a chair's mail mode for ONE launch: the same snapshot writes its env, its hooks and its echo
 # The one mod a seat's `mods` flag loads (mods pilot, oc g182): a fixed folder in the repo, never a path the flag names.
 MODS_DIR = ROOM / "mods" / "room-receipts"
@@ -131,6 +133,12 @@ def validate(spec):
     env = spec.get("hook_env", {})
     if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
         raise SpawnError("hook_env must map strings to strings")
+    temp = spec.get("temp_env", {})
+    if (not isinstance(temp, dict) or not set(temp) <= set(TEMP_NAMES)
+            or not all(isinstance(v, str) and os.path.isabs(v) for v in temp.values())):
+        raise SpawnError(f"temp_env must map only {list(TEMP_NAMES)} to absolute paths, got {temp!r}")
+    if not isinstance(spec.get("temp_skipped", ""), str):
+        raise SpawnError("temp_skipped must be a string")
     resume = spec.get("resume")
     if resume is not None and (not isinstance(resume, str) or not UUID_RE.fullmatch(resume)):
         raise SpawnError(f"resume must be a session uuid, got {resume!r}")
@@ -162,6 +170,8 @@ def validate(spec):
         raise SpawnError(f"stream must be true or false (a daemon-owned stream-json process, Wake C), got {st!r}")
     if st and (mail == "native" or spec.get("terminal")):
         raise SpawnError("a stream chair has no pane and takes its mail by hook: native mail and a terminal need the pane")
+    if "key_control" in spec and spec["key_control"] != "red":
+        raise SpawnError(f"key_control must be \"red\" (the fixed fake-key control; api mode only), got {spec['key_control']!r}")
     rn = spec.get("remote_name")
     if rn is not None and (not isinstance(rn, str) or not REMOTE_NAME_RE.fullmatch(rn)):
         raise SpawnError(f"remote_name must be 1-64 of [A-Za-z0-9_.-] (the seat label and generation), got {rn!r}")
@@ -233,8 +243,44 @@ def find_wallaby():
     return entry
 
 
-def chair_files(chair, cdir, room_mcp, hook_env, wallaby, python, hooks=(HOOK_PRE, HOOK_POST), remote_control=False,
-                desk=False, edit_skills=False, configs=False, use_disk=False, mail="hook", stream=False):
+# P55-14 (orch room:1525665): a tsar Claude chair's two stdio MCP helpers run on pythonw.exe, which gets no conhost each.
+# Tsar only: a savings-only change leaves other rooms' chairs as they were. Hooks and the status line stay on python.exe.
+HELPER_ROOM = "tsar"
+
+
+def _windowless(command):
+    """The pythonw.exe beside `command` when that is an absolute python.exe with one, else None: the helper keeps `command`."""
+    exe = pathlib.Path(command)
+    quiet = exe.with_name("pythonw.exe")
+    return str(quiet) if exe.is_absolute() and exe.name.lower() == "python.exe" and quiet.is_file() else None
+
+
+def _mcp_config(room_id, wallaby, python):
+    """The mcp.json map: the room shim and the canon server, windowless in HELPER_ROOM."""
+    # S3b: the room's MCP is a stdio shim that proves the room before the bearer goes (room/chair_mcp.py). It reads ROOM_URL, ROOM_ID,
+    # ROOM_CHAIR and ROOM_CHAIR_TOKEN from the settings `env` (measured to reach a stdio child, P36-11 D); mcp.json holds no token.
+    servers = {"room": {"type": "stdio", "command": python, "args": [str(ROOM / "chair_mcp.py")]}, "tsar": wallaby}
+    if room_id == HELPER_ROOM:
+        canon = any(pathlib.Path(a).name.lower() == "canon_stdio.py" for a in wallaby.get("args") or ())
+        for name in ("room", "tsar") if canon else ("room",):
+            if quiet := _windowless(servers[name]["command"]):
+                servers[name] = {**servers[name], "command": quiet}
+    return {"mcpServers": servers}
+
+
+KEY_HELPER = ROOM / "key_helper.py"
+
+
+def api_key_helper(python, chair, generation, session_id, red=False):
+    """The apiKeyHelper command of an API-mode Claude chair: absolute and quoted, because the chair's cwd cannot import this
+    package. It carries the launch's own chair, generation and session, so the helper's receipt matches the spawn echo."""
+    gen = "none" if generation is None else int(generation)
+    return (f'"{python}" "{KEY_HELPER}" claude --chair {chair} --gen {gen} --session {session_id}' + (" --red" if red else ""))
+
+
+def chair_files(_chair,cdir, room_mcp, hook_env, wallaby, python, hooks=(HOOK_PRE, HOOK_POST), remote_control=False,
+                desk=False, edit_skills=False, configs=False, use_disk=False, mail="hook", stream=False, temp_env=None,
+                autocompact=None, api_helper=None):
     """Write settings.json and mcp.json. Returns {settings, mcp_config, status}: status.json is NOT
     written here, the chair's statusline writes it once Claude draws its prompt, past the trust dialog
     and before any turn (adapter.readiness reads it as that sign). Both config files are
@@ -249,7 +295,7 @@ def chair_files(chair, cdir, room_mcp, hook_env, wallaby, python, hooks=(HOOK_PR
         "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [hook(hooks[0])]}],
                   "PostToolUse": [{"matcher": "*", "hooks": [hook(hooks[1])]}],
                   "UserPromptSubmit": [{"hooks": [hook(HOOK_PROMPT)]}], "Stop": [{"hooks": [hook(HOOK_STOP)]}]},
-        "env": {**hook_env, "ROOM_CHAIR_DIR": str(cdir)},   # the PostToolUse hook keeps its stamp here
+        "env": {**hook_env, **(temp_env or {}), "ROOM_CHAIR_DIR": str(cdir)},   # the PostToolUse hook keeps its stamp here; temp_env is the chair's own temp root
         # Auto-memory is the owner's (their setting, default on): a chair in tsar reads the seats' shared MEMORY.md like any seat.
         # Remote Control only where room.toml says `remote_control = true` (oc#18, owner room:5324: OC from their phone).
         # Every other chair registers no bridge (measured 9-23: none for a fresh spawn with both keys off). These are
@@ -257,6 +303,10 @@ def chair_files(chair, cdir, room_mcp, hook_env, wallaby, python, hooks=(HOOK_PR
         "remoteControlAtStartup": bool(remote_control),
         "disableRemoteControl": not remote_control,
     }
+    if api_helper:
+        # API mode: Claude Code asks a human to approve an ANTHROPIC_API_KEY in its env, so the key comes from this command instead
+        # (room/key_helper.py) and the child env carries none (auth_mode.for_launch).
+        settings["apiKeyHelper"] = api_helper
     if stream:
         # Wake C: room/stream.py matches each submitted message to its UserPromptSubmit by this hook's stderr line.
         settings["hooks"]["UserPromptSubmit"].append({"hooks": [hook(HOOK_STREAMRX)]})
@@ -270,6 +320,15 @@ def chair_files(chair, cdir, room_mcp, hook_env, wallaby, python, hooks=(HOOK_PR
         # PushNotification skips a phone push while the terminal looks in use, and the room's typed wakes are keyboard
         # input, so a woken chair never paged the owner (cc1 room:144854, oc room:144968).
         settings["env"]["CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK"] = "1"
+    if autocompact:
+        # The same window as the launch's --autocompact, as the env var that outranks it and the CLI's own `auto` default (about
+        # 400K on 1M models since 2.1.334). Plain tokens: a bare number reads as tokens on every version. Only this chair's file,
+        # never the owner's settings or the daemon's environment (P55-19; read-only evidence room:1481333, 1481443).
+        settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(int(autocompact[:-1]) * 1000)
+        # Idle compaction is a second trigger the window does not govern: after a long idle it compacts a conversation over
+        # CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS (default 200000), so an idle chair compacted at 200-375K under a 950K window.
+        # The same plain-token window keeps an idle chair compacting no earlier than a busy one (a whole number; no `k`).
+        settings["env"]["CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"] = settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]
     if use_disk:
         # This broadens Claude's own filesystem scope at the next spawn. The room hook still judges every write,
         # including secret and config fences, and a revoke takes effect at the next call (oc g94 room:81811).
@@ -280,10 +339,7 @@ def chair_files(chair, cdir, room_mcp, hook_env, wallaby, python, hooks=(HOOK_PR
         if configs:
             dirs += [str(pathlib.Path.home() / ".claude"), str(pathlib.Path.home() / ".codex")]
         settings["permissions"] = {"additionalDirectories": dirs}
-    # S3b: the room's MCP is a stdio shim that proves the room before the bearer goes (room/chair_mcp.py). It reads ROOM_URL, ROOM_ID,
-    # ROOM_CHAIR and ROOM_CHAIR_TOKEN from the settings `env` above (measured to reach a stdio child, P36-11 D); mcp.json holds no token.
-    mcp = {"mcpServers": {"room": {"type": "stdio", "command": python, "args": [str(ROOM / "chair_mcp.py")]},
-                          "tsar": wallaby}}
+    mcp = _mcp_config(hook_env.get("ROOM_ID"), wallaby, python)
     files = {"settings": cdir / "settings.json", "mcp_config": cdir / "mcp.json", "status": status}
     files["settings"].write_text(json.dumps(settings, indent=1), encoding="utf-8")
     files["mcp_config"].write_text(json.dumps(mcp, indent=1), encoding="utf-8")
@@ -327,6 +383,28 @@ LEAN_DISALLOWED = "Artifact,Workflow,ReportFindings,ScheduleWakeup,SendFeedback"
 def disallowed(lean, agent):
     """The one --disallowedTools value: AskUserQuestion alone unless the room is lean."""
     return DISALLOWED if not lean else f"{DISALLOWED},{LEAN_DISALLOWED}" + ("" if agent else ",Agent")
+
+
+def _temp_echo(spec, files):
+    """Where the chair's temp redirect stands for this launch, read back from the settings.json just written (never from the spec):
+    {"temp": {"names": [...], "dir": the TEMP value}}, or {"temp": {"skipped": why}} when the room made none, or {} for a spec from before it."""
+    if spec.get("temp_skipped"):
+        return {"temp": {"skipped": spec["temp_skipped"]}}
+    if "temp_env" not in spec:
+        return {}
+    written = json.loads(pathlib.Path(files["settings"]).read_text(encoding="utf-8")).get("env", {})
+    names = [name for name in TEMP_NAMES if name in written]
+    return {"temp": {"names": names, "dir": written.get("TEMP")}}
+
+
+def _helpers_echo(spec, files):
+    """A tsar chair's MCP helpers still on a console interpreter, read back from the mcp.json just written:
+    {"console_helpers": [server names]}, or {} when both run windowless or the room is another one."""
+    if spec.get("hook_env", {}).get("ROOM_ID") != HELPER_ROOM:
+        return {}
+    servers = json.loads(pathlib.Path(files["mcp_config"]).read_text(encoding="utf-8"))["mcpServers"]
+    names = [name for name, s in servers.items() if pathlib.Path(s["command"]).name.lower() != "pythonw.exe"]
+    return {"console_helpers": names} if names else {}
 
 
 def _tools_echo(spec):
@@ -411,8 +489,8 @@ def _launch_headless(argv, err_path, env=None):
     """The shim with no console, no window and no pipes back to the daemon: its only channels are its named pipe and its
     files, so the daemon ending never reaches it through a closed handle (the Codex app-server dies exactly that way).
     Anything it prints before its own error handling runs lands in `err_path`. `env` (a Codex pane's whole child environment,
-    room/codex_spawn.py) is the shim's, and the shim hands it on to its vendor child; None is the daemon's, as every Claude
-    launch is. -> the Popen (the room keeps the shim's identity from its report, not this object)."""
+    room/codex_spawn.py) is the shim's, and the shim hands it on to its vendor child; None is the daemon's.
+    -> the Popen (the room keeps the shim's identity from its report, not this object)."""
     with open(err_path, "ab") as err:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=err, stderr=err, close_fds=True, env=env,
                                 creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
@@ -482,6 +560,12 @@ def spawn_chair(spec, *, launch=None, claude=None, python=None, wallaby=None, ch
     validate(spec)
     if spec.get("terminal"):
         headless = False                      # The owner's diagnostic: a WT pane for THIS spawn (oc#16 b2); nothing is stored
+    try:
+        billing, child_env = auth_mode.ModeStore().for_launch(
+            "claude", os.environ, unsupported=None if headless else "Claude terminal (wt new-tab)",
+            key_control=spec.get("key_control"))
+    except (auth_mode.ModeError, api_keys.KeyStoreError) as e:
+        raise SpawnError(str(e)) from None
     # 🔴 A stubbed launch writing under the real chairs root rotates a live chair's inject.key, and that
     # pane can never be driven again. Tests pass their own root; anything else is refused by name.
     if launch is not None:
@@ -519,11 +603,14 @@ def spawn_chair(spec, *, launch=None, claude=None, python=None, wallaby=None, ch
         trusted = (trust or seat_trust.seat_trust)(workspace, pathlib.Path(chairs or CHAIRS))
     launch_scopes = {name: spec.get(name, False) for name in config.LAUNCH_PERMISSIONS}
     mail = spec.get("mail", "hook")
+    session_id = resume or str(uuid.uuid4())        # before chair_files: an API chair's helper command carries it
+    helper = (api_key_helper(python, chair, generation, session_id, spec.get("key_control") == "red")
+              if billing == "api" else None)
     files = chair_files(chair, cdir, spec["room_mcp"], _hook_env(spec, claude), wallaby, python, hooks,
-                        spec.get("remote_control", False), spec.get("desk", False), mail=mail, **launch_scopes)
+                        spec.get("remote_control", False), spec.get("desk", False), mail=mail, temp_env=spec.get("temp_env"),
+                        autocompact=spec.get("autocompact"), api_helper=helper, **launch_scopes)
     # A fresh injection key per spawn: a pane from an earlier spawn can never be driven by this one.
     (cdir / "inject.key").write_text(secrets.token_hex(32), encoding="ascii")
-    session_id = resume or str(uuid.uuid4())
     nonce = secrets.token_hex(8)
     # A restored layout puts the chair back in the WT window it was saved in (room.layout); else the room's window.
     # A headless chair has no window: a layout's window is accepted, ignored, and the echo says so (oc _675 P2).
@@ -542,11 +629,13 @@ def spawn_chair(spec, *, launch=None, claude=None, python=None, wallaby=None, ch
             "workspace": str(workspace), "pid": None, "child_pid": None, "at": stamp(), "generation": generation,
             **({"mail": mail} if mail != "hook" else {}),      # no key is the hook, as every launch before native was
             **({"trust": trusted} if trusted else {}),
-            **_tools_echo(spec)}
+            **_temp_echo(spec, files),
+            **_helpers_echo(spec, files),
+            **_tools_echo(spec), "auth_mode": billing, **({"key_control": spec["key_control"]} if "key_control" in spec else {})}
     if headless and spec.get("window"):
         echo["window_ignored"] = spec["window"]
     if launch is None:
-        launch = (lambda a: _launch_headless(a, err_path)) if headless else _launch
+        launch = (lambda a: _launch_headless(a, err_path, child_env)) if headless else _launch
     try:
         launch(argv)
     except OSError as e:
@@ -581,6 +670,10 @@ def stream_launch(spec, *, claude=None, python=None, wallaby=None, chairs=None, 
     is untouched (it is the rollback), and this reuses its pieces: validate, chair_files, vendor_argv. -> {argv, cwd, env,
     session_id, cdir, echo}; raises SpawnError. The caller (room/stream.py) starts the process and owns its pipes."""
     validate(spec)
+    try:
+        billing, env = auth_mode.ModeStore().for_launch("claude", os.environ, key_control=spec.get("key_control"))
+    except (auth_mode.ModeError, api_keys.KeyStoreError) as e:
+        raise SpawnError(str(e)) from None
     missing = [str(h) for h in (*hooks, HOOK_STREAMRX) if not pathlib.Path(h).is_file()]
     if missing:
         raise SpawnError(f"hook missing: {', '.join(missing)}")
@@ -595,18 +688,23 @@ def stream_launch(spec, *, claude=None, python=None, wallaby=None, chairs=None, 
     wallaby = wallaby if wallaby is not None else find_wallaby()
     workspace.mkdir(parents=True, exist_ok=True)
     launch_scopes = {name: spec.get(name, False) for name in config.LAUNCH_PERMISSIONS}
-    files = chair_files(chair, cdir, spec["room_mcp"], _hook_env(spec, claude), wallaby, python or sys.executable, hooks,
-                        spec.get("remote_control", False), spec.get("desk", False), stream=True, **launch_scopes)
-    session_id = resume or str(uuid.uuid4())
+    python = python or sys.executable
+    session_id = resume or str(uuid.uuid4())        # before chair_files: an API chair's helper command carries it
+    helper = (api_key_helper(python, chair, generation, session_id, spec.get("key_control") == "red")
+              if billing == "api" else None)
+    files = chair_files(chair, cdir, spec["room_mcp"], _hook_env(spec, claude), wallaby, python, hooks,
+                        spec.get("remote_control", False), spec.get("desk", False), stream=True, temp_env=spec.get("temp_env"),
+                        autocompact=spec.get("autocompact"), api_helper=helper, **launch_scopes)
     argv = [*vendor_argv(claude, session_id, resume, files, rkey, spec["model"], spec.get("remote_name"),
                          spec.get("autocompact"), spec.get("mods", False), room=config.PROJECT,
                          chrome=spec.get("chrome", True), lean=spec.get("lean", False),
                          agent=spec.get("agent", False)), *STREAM_FLAGS]
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_CHILD_SESSION"}
+    env.pop("CLAUDE_CODE_CHILD_SESSION", None)
     env["CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"] = "1"     # -p writes no transcript otherwise, and the tile reads it
     echo = {"chair": chair, "action": "resume" if resume else "spawn", "session_id": session_id, "model": spec["model"],
             "argv": argv, "files": {k: str(v) for k, v in files.items()}, "host": "stream", "workspace": str(workspace),
-            "pid": None, "at": stamp(), "generation": generation, **_tools_echo(spec)}
+            "pid": None, "at": stamp(), "generation": generation, **_temp_echo(spec, files), **_helpers_echo(spec, files),
+            **_tools_echo(spec), "auth_mode": billing, **({"key_control": spec["key_control"]} if "key_control" in spec else {})}
     return {"argv": argv, "cwd": str(workspace), "env": env, "session_id": session_id, "cdir": cdir, "echo": echo}
 
 

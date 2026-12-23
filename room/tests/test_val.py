@@ -5,6 +5,7 @@ Desk. VAL gets OC's cap and seam, never OC's lease, and its seat runs Sonnet 5 1
 
     python -m unittest room.tests.test_val
 """
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -163,6 +164,22 @@ class Reattach(Rig):
             self.assertEqual((third["decision"], third["rung"]), ("deny", "L4"), third)    # the grant was spent once
             self.assertEqual(len(self.asks()), 2)
 
+    def test_a_late_grant_still_joins_when_the_hot_events_no_longer_hold_the_ask(self):
+        """The held ask is known to the Store whether or not its row is still hot: an evicted one is not gone."""
+        class Evicted(dict):
+            gone = None
+
+            def __contains__(self, key):
+                return key != self.gone and super().__contains__(key)
+        with self.fingerprint("fp", "fp"):
+            a = self.approvals()
+            first = self.decide(a)
+            self.late(first["ask"])
+            self.room.store.events = Evicted(self.room.store.events)
+            self.room.store.events.gone = first["ask"]
+            second = self.decide(a, tu="t2")
+        self.assertEqual((second["decision"], second["ask"], len(self.asks())), ("allow", first["ask"], 1), second)
+
     def test_a_retry_while_the_ask_is_still_open_does_not_raise_a_second_ask(self):
         with self.fingerprint("fp", "fp"):
             a = self.approvals()
@@ -292,7 +309,10 @@ class Reattach(Rig):
 
     def test_the_tree_fingerprint_moves_with_a_changed_file_and_is_none_outside_git(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertIsNone(approve.tree_fingerprint(d))
+            # The seam's TEMP lies inside the checkout (P23-265), so git would find that repo above `d`: a ceiling at d's parent
+            # makes `d` the top of the search, as a temp dir outside any repo was.
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": pathlib.Path(d).parent.as_posix()}):
+                self.assertIsNone(approve.tree_fingerprint(d))
             subprocess.run(["git", "init", "-q", d], check=True)
             subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
                             "commit", "-q", "--allow-empty", "-m", "x"], check=True)

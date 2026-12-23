@@ -113,13 +113,13 @@ class SearchOutsideTheLock(unittest.TestCase):
                                      "kind": "say", "body": f"event {n}", "read_by": []})
         self.head = self.store.seq
 
-    def search_with_a_write_during_the_text_test(self, call):
-        """Run `call` with a republish of room:11 and a new room:99 written from another thread at the first q test."""
+    def search_with_a_write_during_the_text_test(self, call, republish="room:11"):
+        """Run `call` with a republish of `republish` (room:11) and a new room:99 written from another thread at the first q test."""
         done = []
         real = store_module.matches
 
         def write():
-            self.store.upsert_event(dict(self.store.events["room:11"], read_by=["cc1"]))
+            self.store.upsert_event(dict(self.store.events[republish], read_by=["cc1"]))
             self.store.upsert_event({"id": "room:99", "arc": "A", "from": "oc", "to": ["jake"], "kind": "say",
                                      "body": "event 1 late", "read_by": []})
             done.append(True)
@@ -142,6 +142,30 @@ class SearchOutsideTheLock(unittest.TestCase):
         later = self.store.events_since(self.head)
         self.assertEqual([(e["id"], e["seq"], e["read_by"]) for e in later],
                          [("room:11", self.head + 1, ["cc1"]), ("room:99", self.head + 2, [])])
+
+    def between_windows(self, republish, extra_rows):
+        """C4 residual: `republish` is republished at the first text test, while the walk is on the top window (SPINE_WINDOW 5).
+        It sits in a later window, so this call leaves it out and the reader gets it as a live append, with no id twice and the
+        page oldest first."""
+        for row in extra_rows:
+            self.store.upsert_event({"arc": "A", "from": "oc", "to": ["jake"], "kind": "say", "read_by": [], **row})
+        head = self.store.seq
+        with unittest.mock.patch.object(store_module, "SPINE_WINDOW", 5):
+            got = self.search_with_a_write_during_the_text_test(
+                lambda: self.store.events_before(head + 1, 50, arc="A", q="event"), republish)
+        ids = [e["id"] for e in got]
+        self.assertEqual(len(ids), len(set(ids)), "no id twice")
+        self.assertEqual([e["seq"] for e in got], sorted(e["seq"] for e in got), "oldest first")
+        self.assertNotIn(republish, ids, "republished after its window was copied: it left this range")
+        self.assertIn(republish, [e["id"] for e in self.store.events_since(head)], "and arrives as a live append")
+
+    def test_a_rowid_row_republished_between_windows_leaves_the_lower_range_in_order_without_a_duplicate(self):
+        self.between_windows("room:11", [])
+
+    def test_a_relay_row_republished_between_windows_leaves_the_lower_range_in_order_without_a_duplicate(self):
+        # relay-a sits below five newer rows, so it is in the second window when the walk is on the first
+        self.between_windows("relay-a", [{"id": "relay-a", "body": "event relay"}]
+                             + [{"id": f"room:{n}", "body": f"event {n}"} for n in range(21, 26)])
 
     def test_since_returns_the_call_snapshot_too(self):
         got = self.search_with_a_write_during_the_text_test(lambda: self.store.events_since(10, 50, q="event 1"))

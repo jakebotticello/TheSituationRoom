@@ -59,10 +59,11 @@ out.activeRooms = await evaluate(probe(".active-rooms .team-scroll", `{ const {r
   const cur = await api.get('/api/rooms'); const extra = {...cur.rooms[0], id: 'probe_room', display_name: 'Probe room', arc: 'probe_room', status: {up: true}};
   room.emit('rooms', {...cur, rooms: [...cur.rooms, extra]}); }`, 8, 4));
 // 4. The usage gauges scroll SIDEWAYS. The fixture has no usage reporters, so the probe gives the page twelve windows, caps the strip
-//    to 60px wide and repaints through the page's own "usage" handler (paintUsage replaces #usage's html every time).
+//    to 60px wide and repaints through the page's own "usage" handler (paintUsage replaces #usage's html when it changed, G97, so the probe
+//    moves one window's percentage by a point first).
 await send("Page.navigate", {url: base}); await sleep(2500);
 const windows = Array.from({length: 12}, (_, i) => `{id: 'w${i}', label: 'w${i}', used_pct: ${10 + i}, minutes: 300, resets_at: Date.now() / 1000 + 3600}`).join(",");
-out.usageGauges = await evaluate(probe("#usage .usage-gauges", `{ const {room} = await import('/web/room.js'); room.emit('usage'); }`, 60, 20, "x",
+out.usageGauges = await evaluate(probe("#usage .usage-gauges", `{ const {room} = await import('/web/room.js'); room.state.usage.reporters[0].windows[0].used_pct += 1; room.emit('usage'); }`, 60, 20, "x",
   `{ const {room} = await import('/web/room.js'); room.state.usage = {reporters: [{id: 'probe', label: 'P', read_at: new Date().toISOString(), refresh: 'on_turn', windows: [${windows}]}]}; room.emit('usage'); }`));
 const failures = [];
 for (const [name, v] of Object.entries(out)) {

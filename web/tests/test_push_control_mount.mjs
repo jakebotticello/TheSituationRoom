@@ -3,7 +3,7 @@
 // only while the card is on screen with a live countdown: it stops on another view, a hidden document, a folded Control pane and a narrow region that is not shown, and
 // it waits for a pressed pointer and for selected text; coming back repaints from the clock before any button shows. A countdown reaching zero asks for one fresh read.
 // Run through the runner against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1 --directory <worktree>
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/run_page.mjs test_push_control_mount.mjs "http://127.0.0.1:8799/web/index.html?fixtures=1"
 import {CDP_PORT} from "./cdp_port.mjs";
 import {isFixturesUrl} from "./fixtures_url.mjs";

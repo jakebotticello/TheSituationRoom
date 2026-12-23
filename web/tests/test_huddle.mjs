@@ -4,7 +4,7 @@
 // and shows only what the daemon echoed, and refuses to send with nobody ticked. The owner's bubble is plain and on the right; a
 // chair's is on the left with its seat label and its seat colour as a stripe, the same colour its Activity rows carry.
 // Run against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1   (in the worktree root)
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_huddle.mjs http://127.0.0.1:8799/web/index.html?fixtures=1 <cdp port>
 import {record} from "../tools/testboard.mjs";
 import {CDP_PORT} from "./cdp_port.mjs";
@@ -31,8 +31,12 @@ await send("Network.setCacheDisabled", {cacheDisabled: true});   // the bytes un
 await send("Page.navigate", {url: base});
 for (let i = 0; i < 40; i++) { if (await ev(`import('/web/room.js').then(({room}) => Boolean(room.state && room.arc))`)) break; await sleep(250); }
 const body = `document.querySelector('.oc-panel > .body')`, header = `document.querySelector('.oc-panel > header')`;
-// A CSS colour as the browser computes it, so a hex from the fixture compares with a computed rgb().
-const rgb = `((c) => { const s = document.createElement('i'); s.style.color = c; document.body.append(s); const v = getComputedStyle(s).color; s.remove(); return v; })`;
+// A CSS colour as its 8-bit "r,g,b", whatever form the browser writes it in (a fixture hex, rgb(), or the color(srgb ...) a color-mix() computes to);
+// null when it does not parse, so a bad value fails the compare rather than matching another.
+const rgb = `((c) => { const k = document.createElement('canvas').getContext('2d'); k.fillStyle = '#010203'; k.fillStyle = c; k.fillRect(0, 0, 1, 1);
+  const v = [...k.getImageData(0, 0, 1, 1).data].slice(0, 3).join(); return v === '1,2,3' ? null : v; })`;
+// Which side of its feed a bubble sits on: the browser names align-self differently from one release to the next, the position does not move.
+const centre = `((e) => { const r = e.getBoundingClientRect(); return r.left + r.width / 2; })`;
 // The seat colour Settings shows for a role: the fixture's room.toml profile, read at run time, never a hex written here.
 const profile = (role) => `import('/web/room.js').then(({room}) => ${rgb}(room.state.config.roles['${role}'].color))`;
 try {
@@ -52,7 +56,7 @@ try {
   const split = await ev(`(() => { const h = document.querySelector('.huddle'); return {split: !!h.querySelector('[data-chair-split] > .activity-lane + .transcript-divider + .conversation-lane'),
     cards: h.querySelectorAll('.huddle-card, .huddle-split, .huddle-lane').length}; })()`);
   check("the Huddle is the Orchestrator's Activity | divider | Conversation split, not its own cards", split.split && !split.cards, split);
-  const ticks = await ev(`[...document.querySelectorAll('.huddle-tick')].map((l) => ({chair: l.querySelector('input').value, label: l.textContent.trim(), color: getComputedStyle(l).color}))`);
+  const ticks = await ev(`[...document.querySelectorAll('.huddle-tick')].map((l) => ({chair: l.querySelector('input').value, label: l.textContent.trim(), color: ${rgb}(getComputedStyle(l).color)}))`);
   check("a tick box per live chair, none for a vacant one", ticks.some((x) => x.chair === "eng_cc1") && ticks.some((x) => x.chair === "oc") && !ticks.some((x) => x.chair === "c1"), ticks);
   const ocTick = ticks.find((x) => x.chair === "oc"), ccTick = ticks.find((x) => x.chair === "eng_cc1");
   check("each tick reads as its seat label in its Settings colour", ocTick?.label === "OC_cc" && ocTick.color === await ev(profile("OC"))
@@ -88,20 +92,20 @@ try {
 
   await ev(`(() => { const m = document.querySelector('.huddle [data-msg]'); m.value = 'status, both of you'; document.querySelector('.huddle [data-send]').click(); })()`); await sleep(700);
   const mine = await ev(`(() => { const b = document.querySelector('.huddle [data-conversation] .ln'); return b && {text: b.textContent, user: b.classList.contains('user'),
-    stamp: !!b.querySelector('.t'), stripe: getComputedStyle(b).borderLeftWidth, right: getComputedStyle(b).alignSelf,
+    stamp: !!b.querySelector('.t'), stripe: getComputedStyle(b).borderLeftWidth, right: ${centre}(b) > ${centre}(b.parentElement),
     note: document.querySelector('.huddle .result').textContent, left: document.querySelector('.huddle [data-msg]').value}; })()`);
   check("The owner's message is a plain right-aligned bubble: no name, no time, no stripe", mine && mine.text.trim() === "status, both of you"
-    && mine.user && !mine.stamp && mine.stripe === "0px" && mine.right === "flex-end", mine);
+    && mine.user && !mine.stamp && mine.stripe === "0px" && mine.right, mine);
   check("the box says where it went and clears", mine && /→ (eng_cc1, oc|oc, eng_cc1)$/.test(mine.note) && mine.left === "", mine);
 
   // A chair's reply, as the daemon appends it: every member's copy opens with the routing prefix.
   await ev(`import('/web/room.js').then(({room}) => room.emit('append', {id: 'room:990001', seq: 990001, ts: new Date().toISOString(), arc: room.arc, from: 'oc', to: ['jake', 'eng_cc1'],
     kind: 'say', meta: {huddle: true}, body: '[huddle with jake, oc, eng_cc1: reply with to="huddle"]\\nall green here'}))`); await sleep(200);
   const reply = await ev(`(() => { const b = document.querySelector('.huddle [data-conversation] .ln[data-id="room:990001"]'); return b && {text: b.textContent, assistant: b.classList.contains('assistant'),
-    who: b.querySelector('.huddle-who')?.textContent, whoColor: getComputedStyle(b.querySelector('.huddle-who')).color, stripe: getComputedStyle(b).borderLeftColor,
-    width: getComputedStyle(b).borderLeftWidth, left: getComputedStyle(b).alignSelf}; })()`);
+    who: b.querySelector('.huddle-who')?.textContent, whoColor: ${rgb}(getComputedStyle(b.querySelector('.huddle-who')).color), stripe: ${rgb}(getComputedStyle(b).borderLeftColor),
+    width: getComputedStyle(b).borderLeftWidth, left: ${centre}(b) < ${centre}(b.parentElement)}; })()`);
   const ocColor = await ev(profile("OC"));
-  check("a chair's reply is a left bubble named by its seat label, routing prefix cut", reply && reply.assistant && reply.left === "flex-start"
+  check("a chair's reply is a left bubble named by its seat label, routing prefix cut", reply && reply.assistant && reply.left
     && reply.who === "OC_cc" && /all green here/.test(reply.text) && !/huddle with/.test(reply.text), reply);
   check("its stripe and name are its Settings seat colour", reply && reply.width === "3px" && reply.stripe === ocColor && reply.whoColor === ocColor, {reply, ocColor});
 
@@ -110,7 +114,7 @@ try {
   let rows = [];
   const activityOf = (chair) => rows.filter((r) => r.chair === chair && !/no activity stream/.test(r.text));
   for (let i = 0; i < 20 && !activityOf("eng_cc1").length; i++) { await sleep(250);
-    rows = await ev(`[...document.querySelectorAll('.huddle [data-activity] > [data-chair]')].map((n) => ({chair: n.dataset.chair, title: n.title, stripe: getComputedStyle(n).borderLeftColor, text: n.textContent}))`); }
+    rows = await ev(`[...document.querySelectorAll('.huddle [data-activity] > [data-chair]')].map((n) => ({chair: n.dataset.chair, title: n.title, stripe: ${rgb}(getComputedStyle(n).borderLeftColor), text: n.textContent}))`); }
   const ccRows = activityOf("eng_cc1"), ccColor = await ev(profile("CC"));
   check("the eng_cc1 Activity rows carry its seat label and Settings colour", ccRows.length && ccRows.every((r) => r.title === "CC_cc" && r.stripe === ccColor), {rows: rows.slice(0, 6), ccColor});
 

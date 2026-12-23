@@ -152,13 +152,29 @@ describe("a drawing from outside this room", () => {
     expect(held.current()).toBe("draw");
   });
 
-  it("is framed once the reader enables that block, and only that block", async () => {
-    const held = open<AnimationBlock>("an1", outside);
-    expect(held.all("iframe")).toEqual([]);
-    await held.click(held.button("Enable"));
-    expect(held.frame().getAttribute("sandbox")).toBe("allow-scripts");
-    expect(open<AnimationBlock>("an1", outside).all("iframe")).toHaveLength(1);
-    expect(open<ClipBlock>("cl1", outside).all("iframe")).toEqual([]);
+  it("offers nothing that frames it, for every drawing kind", () => {
+    for (const id of ["dg1", "an1", "cl1"]) {
+      const held = open<DiagramBlock | AnimationBlock | ClipBlock>(id, outside);
+      expect(held.all("iframe"), id).toEqual([]);
+      expect(held.body.textContent, id).toContain("Imported and shared drawings are not run.");
+      expect(held.all<HTMLButtonElement>("button").map((one) => one.textContent?.trim()), id).not.toContain("Enable");
+      expect(held.all(".cbi-outside button"), id).toEqual([]);
+    }
+  });
+
+  it("puts none of the drawing's own text in the page", () => {
+    const hostile = {markup: '<img src=x onerror="alert(1)"><circle id="mark-tag">', style: "body{background:url(//mark-style.test/x)}",
+      script: "fetch('//mark-script.test/')"};
+    const held = open<DiagramBlock>("dg1", {...outside, before: [{op: "update", id: "dg1", set: {drawing: hostile}}]});
+    for (const mark of ["mark-tag", "mark-style", "mark-script", "onerror"]) expect(held.body.innerHTML).not.toContain(mark);
+    expect(held.all("img, script, style, iframe")).toEqual([]);
+  });
+
+  it("stays unframed when the board is read back from storage", () => {
+    const reopened = readBoard(JSON.parse(JSON.stringify(show<DiagramBlock>("dg1", {...outside, modules}).board())));
+    expect(reopened.origin).toBe("imported");
+    const again = open<DiagramBlock>("dg1", {origin: reopened.origin});
+    expect(again.all("iframe")).toEqual([]);
   });
 
   it("a board drawn here is framed with nothing to press", () => {

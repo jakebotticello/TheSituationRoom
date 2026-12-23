@@ -12,6 +12,7 @@ from unittest import mock
 
 from room import config, registry, resolve, rules
 from room.tests import rootfix
+from room.tests.outside_topology import outside_topology
 from room.tests.registry_fixture import isolated_registry
 from room.tests.test_roles import Frozen
 
@@ -69,7 +70,6 @@ DEFAULT_ALLOWED = [
     "git -C . --git-dir gd --work-tree . diff --stat",
     # P36-40 controls: a quoted-space option value on a read, and text that only names a verb, stay default
     'git -c k="a b" status',
-    'git -c k="a b" log --oneline -3',
     'git -c k="a b" diff --stat',
     'git --git-dir="a b" status',
     'git -c k="a b" stash list',
@@ -81,6 +81,7 @@ DEFAULT_ALLOWED = [
 ]
 # What still stops, whoever asks (a chair without DESK, here every chair but cc1).
 STILL_STOPPED = {
+    'git -c k="a b" log --oneline -3': "escalate",
     r"python tools\seam_run.py; git -C . commit -m x": "deny",            # a commit, and a test-run form
     r"python tools\seam_run.py | Out-File x": "deny",                      # not the one form that asks VAL
     r"python 'c:\projects\sample\claude-hooks\changelog_note.py' x; Remove-Item y": "deny",   # a delete in a chain
@@ -312,6 +313,28 @@ class GitConfigGlobals(Frozen):
                     got = self.ev(command, tool)
                     self.assertEqual((got["disposition"], got["class"]), ("allow", "default"), got)
 
+    def test_quoted_query_flags_in_write_values_still_reach_the_config_gate(self):
+        tails = ('core.sshCommand "ssh -l root"', 'core.pager "x --list "', 'core.pager "a --get b"')
+        for self.held in (("ENG",), ("DESK",), ("OC",)):
+            for tool in ("Bash", "PowerShell"):
+                for head in ("git", "git -C fixture"):
+                    for tail in tails:
+                        command = f"{head} config {tail}"
+                        with self.subTest(held=self.held, tool=tool, command=command):
+                            got = self.ev(command, tool)
+                            want = ("deny" if self.held == ("OC",) else "escalate", "config surface")
+                            self.assertEqual((got["disposition"], got["class"]), want, got)
+
+    def test_bare_and_single_c_query_actions_still_pass(self):
+        for self.held in (("ENG",), ("DESK",), ("OC",)):
+            for tool in ("Bash", "PowerShell"):
+                for head in ("git", "git -C fixture"):
+                    for query in ("--get core.example", "--list", "-l"):
+                        command = f"{head} config {query}"
+                        with self.subTest(held=self.held, tool=tool, command=command):
+                            got = self.ev(command, tool)
+                            self.assertEqual((got["disposition"], got["class"]), ("allow", "default"), got)
+
     def test_legacy_regex_is_an_unchanged_floor(self):
         writes = ("git config core.example fixture", "git -C fixture config core.example fixture",
                   "(git config core.example fixture)", "$(git config core.example fixture)",
@@ -324,16 +347,22 @@ class GitConfigGlobals(Frozen):
                         rules, "_git_config_write", return_value=False, create=True):
                     got = self.ev(command, tool)
                     self.assertEqual((got["disposition"], got["class"]), ("escalate", "config surface"), got)
-        for command in ("git config --get core.example", "git config --list",
-                        "git config core.example --get", "git config --show-origin"):
+        for command in ("git config --get core.example", "git config --list"):
             self.assertIsNone(rules.GIT_CONFIG_WRITE.search(command))
             got = self.ev(command)
             self.assertEqual((got["disposition"], got["class"]), ("allow", "default"), got)
+        for command in ("git config core.example --get", "git config --show-origin"):
+            self.assertIsNone(rules.GIT_CONFIG_WRITE.search(command))
+            for tool in ("Bash", "PowerShell"):
+                with self.subTest(command=command, tool=tool):
+                    got = self.ev(command, tool)
+                    self.assertEqual((got["disposition"], got["class"]), ("escalate", "config surface"), got)
 
 
 class EngDefault(Frozen):
     def setUp(self):
         super().setUp()
+        outside_topology(self)          # the seam's sandbox lies under the checkout (P23-265); a live room's home does not
         self.r = rules.Rules(config.RULES)
         self.assertIsNotNone(self.r.current(), self.r.error)
 
@@ -351,7 +380,7 @@ class EngDefault(Frozen):
         lookalikes = (r'''\"state\":\"started\"''', r'''\"state\"''', r'''\"state\":/x''',
                       r'''x\"state\": ''', r'''/\"state\": ''', r'''\\\"state\\\": ''',
                       r'''\"state\file\": 1''', r'''Get-Content "state\"''',
-                      f'Get-Content {config.ROOM_HOME.as_posix()}/st""ate/x')
+                      f'Get-Content {pathlib.Path(config.STATE).parent.as_posix()}/st""ate/x')   # <home>/state, whatever home holds STATE
         for text in lookalikes:
             with self.subTest(text=text):
                 self.assertEqual(self.ev("cc2", text)["disposition"], "deny")
@@ -698,8 +727,9 @@ PYTHON_READ = ("Get-CimInstance Win32_Process -Filter \"Name = 'python.exe'\" | 
                "Format-Table ProcessId,CommandLine -AutoSize")
 RESTART_READ = "; ".join((PORT_READ, CHROME_READ, PYTHON_READ))
 
-# Raw Bash command recorded by the room; only the fixture PID is varied in the positive controls.
-WRAPPED_SERVER_STOP = "\"C:\\\\Users\\\\someone\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\pwsh.exe\" -Command \"Get-CimInstance Win32_Process -Filter \\\"Name = 'python.exe' AND (ProcessId = 55772)\\\" | Where-Object { \"'$_.CommandLine -match '\"'\"'^(?:\"[A-Za-z]:[''^\"]*'\"\\\\\\\\python\\\\.exe\\\"|[A-Za-z]:[\"'^'\"\\\\s\\\"]*\\\\\\\\python\\\\.exe|python(?:\\\\.exe)?) -m http\\\\.server (?\"'!8787 )'\"\\\\d{4,5} --bind 127\\\\.0\\\\.0\\\\.1 --directory (?:\\\"C:[\\\\\\\\/]projects[\\\\\\\\/]sample[\\\\\\\\/]tsar[\\\\\\\\/]_scratch[\\\\\\\\/]wt[\\\\\\\\/][\\\\w-][\\\\w.-]*\\\"|C:[\\\\\\\\/]projects[\\\\\\\\/]sample[\\\\\\\\/]tsar[\\\\\\\\/]_scratch[\\\\\\\\/]wt[\\\\\\\\/][\\\\w-][\\\\w.-]*)\"'$'\"' } | ForEach-Object { Stop-Process -Id \"'$_.ProcessId }'"
+# Raw Bash command recorded by the room, plus the filter's serve.py alternative (orch#562) in the same quoting (not yet recorded);
+# only the fixture PID is varied in the positive controls.
+WRAPPED_SERVER_STOP = "\"C:\\\\Users\\\\someone\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\pwsh.exe\" -Command \"Get-CimInstance Win32_Process -Filter \\\"Name = 'python.exe' AND (ProcessId = 55772)\\\" | Where-Object { \"'$_.CommandLine -match '\"'\"'^(?:\"[A-Za-z]:[''^\"]*'\"\\\\\\\\python\\\\.exe\\\"|[A-Za-z]:[\"'^'\"\\\\s\\\"]*\\\\\\\\python\\\\.exe|python(?:\\\\.exe)?) (?:-m http\\\\.server|(?:C:[\\\\\\\\/]projects[\\\\\\\\/]sample[\\\\\\\\/]tsar|C:[\\\\\\\\/]projects[\\\\\\\\/]sample[\\\\\\\\/]tsar[\\\\\\\\/]_scratch[\\\\\\\\/]wt[\\\\\\\\/][\\\\w-][\\\\w.-]*)[\\\\\\\\/]web[\\\\\\\\/]tests[\\\\\\\\/]serve\\\\.py) (?\"'!8787 )'\"\\\\d{4,5} --bind 127\\\\.0\\\\.0\\\\.1 --directory (?:\\\"C:[\\\\\\\\/]projects[\\\\\\\\/]sample[\\\\\\\\/]tsar[\\\\\\\\/]_scratch[\\\\\\\\/]wt[\\\\\\\\/][\\\\w-][\\\\w.-]*\\\"|C:[\\\\\\\\/]projects[\\\\\\\\/]sample[\\\\\\\\/]tsar[\\\\\\\\/]_scratch[\\\\\\\\/]wt[\\\\\\\\/][\\\\w-][\\\\w.-]*)\"'$'\"' } | ForEach-Object { Stop-Process -Id \"'$_.ProcessId }'"
 
 
 class WrappedServerStop(Frozen):
@@ -733,6 +763,7 @@ class WrappedServerStop(Frozen):
             WRAPPED_SERVER_STOP + "; whoami",
             WRAPPED_SERVER_STOP + " && whoami",
             WRAPPED_SERVER_STOP + "\nwhoami",
+            WRAPPED_SERVER_STOP.replace("serve\\\\.py", "other\\\\.py", 1),      # orch#562: another script doesn't decode
             WRAPPED_SERVER_STOP.replace("55772", "$(whoami)"),
             WRAPPED_SERVER_STOP.replace("55772", "`whoami`"),
             WRAPPED_SERVER_STOP.replace("55772", "$PID"),
@@ -778,6 +809,7 @@ class WrappedServerStop(Frozen):
 class MonitorReads(Frozen):
     def setUp(self):
         super().setUp()
+        outside_topology(self)          # the seam's sandbox lies under the checkout (P23-265); a live room's home does not
         self.policy = rules.Rules(config.RULES, roles_of=lambda _: self.held, permissions_of=lambda _: ())
         self.held = ()
 

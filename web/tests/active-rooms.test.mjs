@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
+import * as activeRoomViews from "../panels/active-rooms.js";
+import {cockpitAppearance, followTheme} from "../panels/theme_frame.js";
+import {initialAppearance} from "../switchboard/steward.mjs";
 import {activeRooms, pickerRooms, setWindowPalette, roomOrigin, cardHtml, listHtml, frameHtml, openingHtml, terminalHtml,
         STEWARD_CARDS, stewardCardsHtml, stewardCardFrameHtml, RESTART_KEY, restartOp, restartMessage, pendingRestartOp, dismissRestartResult} from "../panels/active-rooms.js";
 
@@ -70,7 +73,8 @@ test("the Steward host's pages (switchboard.css, framed as Projects) wear the co
   const sb = readFileSync(new URL("../switchboard/switchboard.css", import.meta.url), "utf8");
   const room = readFileSync(new URL("../room.css", import.meta.url), "utf8");
   const root = (css) => css.match(/:root \{([^}]*)\}/)[1];
-  assert.equal(root(sb).match(/--bg: (#[0-9a-f]{6})/)[1], root(room).match(/--bg: (#[0-9a-f]{6})/)[1]);
+  const bg = /--bg: (?:var\(--room-canvas, )?(#[0-9a-f]{6})/;                       // room.css reads the room palette (P53-5) with the old blue as its fallback
+  assert.equal(root(sb).match(bg)[1], root(room).match(bg)[1]);
   assert.doesNotMatch(sb, /#0e1116|#161b22|#21262d/);
 });
 
@@ -92,7 +96,7 @@ test("the Steward window's ribbon is the six Steward cards in place of Project a
   assert.match(css, /html\[data-window="steward"\] #projectProgress, html\[data-window="steward"\] #walk, html\[data-window="steward"\] #usage, html\[data-window="steward"\] #stats \{ display: none; \}/);
   assert.match(ribbon, /id="stewardMemory"[^]*id="stewardDisk"[^]*id="stewardUsage"[^]*id="stewardRulings" class="steward-slot" hidden[^]*id="projectProgress"/);   // in the ribbon, ahead of Project
   assert.match(ribbon, /id="stewardProjects"/);
-  assert.match(css, /html\[data-window="steward"\] \.status-ribbon \{ grid-template-columns: repeat\(6, minmax\(0, 1fr\)\); \}/);
+  assert.match(css, /html\[data-window="steward"\] \.status-ribbon \{ display: grid; grid-template-columns: repeat\(auto-fit, minmax\(11rem, 1fr\)\); \}/);      // P53-7: wraps
   assert.doesNotMatch(page, /steward-left|stewardLeftEl|stewardDirectivesEl/);          // and not in the left pane
   assert.match(page, /els\.left\.replaceChildren\(steward \? stewLeftEl : teamEl\)/);
   assert.doesNotMatch(page, /stewardSlots|paintStewardDirectives|stewardDirectivesHtml/);     // Orders and Goals left the ribbon: nothing binds or paints their slots
@@ -227,6 +231,58 @@ test("a Steward card frames only the switchboard's own /steward page with ?card=
     assert.doesNotMatch(bad, /<iframe/, String(origin));
     assert.match(bad, /data-steward-card-note/);
   }
+});
+
+test("Steward cards carry a complete initial appearance and binding while preserving restart context", () => {
+  const parentOrigin = "http://127.0.0.1:8781", op = {op_id: "op-1", old_boot_id: "boot-1"};
+  for (const window of [undefined, "steward"]) {
+    const root = {dataset: {theme: "light", window}, style: {getPropertyValue: () => "#2EAE73"}};
+    const appearance = cockpitAppearance(root);
+    const html = stewardCardFrameHtml("http://127.0.0.1:8780/", "steward-restart", op, appearance, parentOrigin);
+    const url = new URL(html.match(/src="([^"]+)"/)[1].replaceAll("&amp;", "&"));
+    assert.equal(url.pathname, "/steward"); assert.equal(url.searchParams.get("card"), "steward-restart");
+    assert.equal(url.searchParams.get("op"), op.op_id); assert.equal(url.searchParams.get("old"), op.old_boot_id);
+    assert.equal(url.searchParams.get("parentOrigin"), parentOrigin); assert.deepEqual(initialAppearance(url.search), appearance);
+    assert.doesNotMatch(stewardCardFrameHtml("http://evil.example:8780", "steward-restart", op, appearance, parentOrigin), /<iframe/);
+  }
+});
+
+test("the real modal caller owns one card follower and stops it before replacement or close", () => {
+  const page = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const open = page.slice(page.indexOf("function openStewardCard"), page.indexOf("// A restart outlives this page"));
+  const close = page.slice(page.indexOf("function closeRoomFrame"), page.indexOf("function buildDashboard"));
+  const root = {dataset: {theme: "light", window: "steward"}, style: {getPropertyValue: () => "#2EAE73"}};
+  const observers = [], events = [], posts = [];
+  const Observer = class {
+    constructor(cb) { this.cb = cb; observers.push(this); }
+    observe() {} disconnect() { this.stopped = true; events.push("stop"); }
+  };
+  let modal;
+  const doc = {documentElement: root, querySelector: () => modal};
+  const openModal = (html) => {
+    const listeners = new Map(), frame = {src: html.match(/src="([^"]+)"/)[1].replaceAll("&amp;", "&"),
+      contentWindow: {postMessage: (...args) => posts.push(args)},
+      addEventListener: (name, cb) => listeners.set(name, cb),
+      removeEventListener: (name, cb) => { if (listeners.get(name) === cb) listeners.delete(name); }};
+    modal = {frame, listeners, querySelector: () => frame, remove: () => { events.push("remove"); modal = null; }};
+    return modal;
+  };
+  const caller = new Function("document", "activeRooms", "room", "location", "cockpitAppearance", "followTheme", "openRoomModal",
+    `let roomFrameClick = 0, stopCardAppearance = null; ${open}\n${close}\nreturn {openStewardCard, closeRoomFrame};`)
+    (doc, activeRoomViews, {rooms: {steward: "http://127.0.0.1:8780/"}}, {origin: "http://127.0.0.1:8781"}, cockpitAppearance,
+      (frame, origin) => followTheme(frame, origin, root, Observer), openModal);
+  caller.openStewardCard("steward-settings");
+  const first = modal; first.listeners.get("load")();
+  assert.deepEqual(posts.at(-1), [{tsarTheme: "light", tsarNeutral: true}, "http://127.0.0.1:8780"]);
+  delete root.dataset.window; observers.at(-1).cb();
+  assert.equal(posts.at(-1)[0].tsarSeed, "#2EAE73"); assert.equal(modal, first, "identity update keeps the card");
+  caller.openStewardCard("steward-restart", {op_id: "op-1", old_boot_id: "boot-1"});
+  assert.deepEqual(events, ["stop", "remove"]); assert.equal(first.listeners.size, 0);
+  assert.equal(observers.filter((o) => !o.stopped).length, 1);
+  assert.equal(new URL(modal.frame.src).searchParams.get("old"), "boot-1");
+  caller.closeRoomFrame(); caller.closeRoomFrame();
+  assert.deepEqual(events, ["stop", "remove", "stop", "remove"]);
+  assert.equal(observers.filter((o) => !o.stopped).length, 0); assert.equal(modal, null);
 });
 
 test("the dashboard swaps the Build Board slot only in the Steward window, with no /api/steward call of its own for the cards", () => {

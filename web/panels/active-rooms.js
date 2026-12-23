@@ -1,6 +1,8 @@
 // Active Rooms (orch#140 S1): the Steward window's left pane, one card per room that is up, in place of the Roster. The views are pure
 // (the GET /api/rooms list in, escaped HTML out) so node can test them; index.html mounts them. A card opens that room's cockpit in
 // the Steward window's centre (S2 narrows it to the OC pane once the brief names the OC).
+import {themedSrc} from "./theme_frame.js";
+
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 
 // The same filter as the room picker: a room that is up (the Steward's own room is this one), hidden ones only when asked for.
@@ -79,12 +81,13 @@ export function restartMessage(storage, data) {
 export function dismissRestartResult(storage) { try { if (JSON.parse(storage.getItem(RESTART_KEY))?.done === true) storage.removeItem(RESTART_KEY); } catch (_) { /* unreadable: the next pending read says none */ } }
 export function pendingRestartOp(storage) { try { return restartOp(JSON.parse(storage.getItem(RESTART_KEY))); } catch (_) { return null; } }
 
-export function stewardCardFrameHtml(origin, id, op = null) {
+export function stewardCardFrameHtml(origin, id, op = null, appearance = null, parentOrigin = null) {
   const label = STEWARD_CARDS.find(([card]) => card === id)?.[1];
   const bar = `<div class="room-frame-bar"><button type="button" class="quiet" data-room-back aria-label="Close">×</button><strong>${esc(label || id)}</strong>`;
   if (!label || !/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/?$/.test(origin || ""))
     return bar + `<span class="note" data-steward-card-note>The Steward page's address is unreadable.</span></div>`;
-  return bar + `</div><iframe class="room-frame" title="${esc(label)}" src="${esc(`${origin.replace(/\/$/, "")}/steward?card=${encodeURIComponent(id)}${id === "steward-restart" && restartOp(op) ? `&op=${encodeURIComponent(op.op_id)}&old=${encodeURIComponent(op.old_boot_id)}` : ""}`)}"></iframe>`;
+  const src = `${origin.replace(/\/$/, "")}/steward?card=${encodeURIComponent(id)}${id === "steward-restart" && restartOp(op) ? `&op=${encodeURIComponent(op.op_id)}&old=${encodeURIComponent(op.old_boot_id)}` : ""}`;
+  return bar + `</div><iframe class="room-frame" title="${esc(label)}" src="${esc(appearance && parentOrigin ? themedSrc(src, appearance, parentOrigin) : src)}"></iframe>`;
 }
 
 // The bar while the OC is being asked for: no frame yet, so nothing loads twice.

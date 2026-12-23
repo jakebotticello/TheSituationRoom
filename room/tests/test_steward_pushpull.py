@@ -9,7 +9,7 @@ import threading
 import unittest
 from unittest import mock
 
-from room import db, steward_link, steward_pushpull as pp, steward_topbar as tb
+from room import db, registry, steward_link, steward_pushpull as pp, steward_topbar as tb
 from room.store import Store
 
 ARC = "S_arc"
@@ -115,6 +115,17 @@ class Pull(Base):
         self.pull.paired = paired
         self.run_pass()
         self.assertEqual((self.calls, self.events("steward_call"), self.events("steward_pushpull")), ([], [], []))
+
+    def test_the_default_room_list_is_empty_on_a_machine_with_no_registry_file_and_raises_on_a_corrupt_one(self):
+        """P56-11: a fresh machine has no rooms.json, which is no rooms to pull; a file that is there and will not read still raises."""
+        default = pp.PushPull(self.log, self.store, ARC, lambda: 0.0, lambda: False)
+        with tempfile.TemporaryDirectory() as tmp:
+            absent, bad = pathlib.Path(tmp) / "none" / "rooms.json", pathlib.Path(tmp) / "rooms.json"
+            bad.write_text("{not json", encoding="utf-8")
+            with mock.patch.object(registry, "PATH", absent):
+                self.assertEqual(default.rooms(), [])
+            with mock.patch.object(registry, "PATH", bad), self.assertRaises(registry.RegistryError):
+                default.rooms()
 
 
 class Failure(Base):

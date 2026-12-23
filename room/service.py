@@ -3,17 +3,17 @@
     service.steward(version_dir)   the descriptor room.host binds and serves
     service.lookup(room_id)        the row a caller addresses a room by: the registry's, the descriptor's for `steward`
 
-Imports only os, pathlib, coderef and registry, none of which imports room.config: room.host builds the descriptor
+Imports only os, pathlib, coderef, ports and registry, none of which imports room.config: room.host builds the descriptor
 before it binds the room's identity.
 """
 import dataclasses
 import os
 import pathlib
 
-from . import coderef, registry
+from . import coderef, ports, registry
 
 ID = "steward"
-PORT = 8781
+PORT = ports.STEWARD                                    # the machine setting (room/ports.py), else 8781
 REQUIRED = ("The_Steward.md", "Steward_Charter.md")      # canon/steward/, from the installed version
 TASK = "TSaRRoom_steward"                               # a per-room task's name for this id; the host never registers one
 

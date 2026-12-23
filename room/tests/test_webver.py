@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from unittest import mock
 
-from room import config, server
+from room import coderef, config, server
 from room.store import Store
 
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -34,13 +34,35 @@ class WebVersion(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def get(self, path):
+    def serve(self):
         srv = server.make_server(Store(), "tok", port=0)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}{path}") as r:
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def get(self, path, base=None):
+        with urllib.request.urlopen((base or self.serve()) + path) as r:
             return r.read().decode("utf-8")
+
+    def test_an_installed_release_keeps_its_boot_version_and_a_checkout_walks_every_request(self):
+        coderef.launch_ref()                   # cached before the marker is faked, so no other test reads the fake
+        marker = self.web / "tests" / "INSTALLED_REF"
+        marker.write_text("0" * 40, encoding="ascii")
+        with mock.patch.object(coderef, "MARKER", self.web / "tests" / "absent"):
+            checkout = self.serve()
+        with mock.patch.object(coderef, "MARKER", marker):
+            installed = self.serve()
+            with mock.patch.object(server, "web_version", side_effect=PermissionError("boot walk")):
+                unwalked = self.serve()
+        boot = server.web_version()
+        (self.web / "x.js").write_text("two, longer", encoding="utf-8")
+        now = server.web_version()
+        self.assertNotEqual(now, boot)
+        self.assertEqual(json.loads(self.get("/api/web-version", installed)), {"version": boot})
+        self.assertIn(f'content="{boot}"', self.get("/", installed))
+        for base in (checkout, unwalked):
+            self.assertEqual(json.loads(self.get("/api/web-version", base)), {"version": now})
 
     def test_a_web_file_moves_the_version_and_a_test_file_does_not(self):
         before = server.web_version()

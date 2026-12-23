@@ -10,7 +10,7 @@ try:
 except ImportError:
     _winapi = None
 
-from room import disk_watch, steward_watch
+from room import disk_watch, registry, steward_watch
 from room.disk_watch import DiskCheck, Limits, GB
 
 
@@ -202,6 +202,15 @@ class Measures(Rig):
         self.assertTrue(all(isinstance(r, steward_watch.Reading) for r in got))
         self.assertEqual({r.key.rsplit(":", 1)[-1] if r.key.startswith("disk:a:") else "drive": r.below for r in got},
                          {"size": False, "growth": False, "drive": True})
+
+    def test_the_default_load_reads_an_absent_registry_as_no_rooms_and_a_corrupt_one_raises(self):
+        """P56-11: on a fresh machine (no rooms.json) the survey has no rooms to count; a file that is there and will not read still raises."""
+        self.assertIs(DiskCheck().load, registry.listing)
+        self.assertEqual(registry.listing(self.dir / "none" / "rooms.json"), {})
+        bad = self.dir / "rooms.json"
+        bad.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(registry.RegistryError):
+            registry.listing(bad)
 
     def test_a_registry_that_will_not_load_raises(self):
         def load():

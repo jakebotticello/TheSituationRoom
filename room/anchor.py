@@ -6,7 +6,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from . import arcid, canon, config, db, resolve, roomconfig, starter_card, universal_local
+from . import arcid, canon, config, db, manual, resolve, roomconfig, starter_card, universal_local
 
 
 TSAR_INDEX = ("Coding_Harness_Canon.md", "foundation")      # the tsar arc's own third source, after the person's universal docs
@@ -41,6 +41,16 @@ def _is_tsar(arc):
     except (OSError, ValueError, KeyError):
         return False
     return bool(foundation) and os.path.isfile(os.path.join(foundation, TSAR_INDEX[0]))
+
+
+def _manual(chair):
+    """P57-3: the chair's manual list, whole and read now from the installed entries (not its boot copy), or None for a chair with no
+    roles. A list that will not load says so in its text; it never stops the canon anchor."""
+    cfg = roomconfig.current()
+    seat = cfg.chairs.get(chair)
+    if seat is None or not seat.roles:
+        return None
+    return manual.boot_text(list(seat.roles), config.PROJECT, seat.vendor, cfg.permissions_of(chair))
 
 
 def _gap(arc):
@@ -163,10 +173,10 @@ class Anchor:
                 mode = "full" if boot_sha else "summary" if name in coverage else "unapplied"
                 out.append((name, expected, boot_sha or coverage.get(name), mode))
         if not _is_tsar(arc) and sources["foundation"]:
-            # The chair's own identity and sop READs sit between the IMPORT and the Governor (R27): exactly this chair and
+            # The chair's own identity, sop and tools READs sit between the IMPORT and the Governor (R27, P57-2): exactly this chair and
             # generation under this room's manifests, never another file or generation. Order compare and block slice share this list.
             own = {canon.shown(os.path.abspath(config.CANON_MANIFESTS / f"{chair}_g{generation}_{kind}.md"))
-                   for kind in ("identity", "sop")}
+                   for kind in ("identity", "sop", "tools")}
             booting = [(doc, sha) for doc, sha in ordered if canon.shown(os.path.abspath(doc)) not in own]
             if [doc for doc, _ in booting[:len(out)]] != booted:
                 raise AnchorError(f"manifest {path}: {arc} universal READs are not first in boot order")
@@ -381,5 +391,8 @@ class Anchor:
             if pinned:                      # contract section 5: the anchor says which snapshot it served and that freshness is unknown
                 out["universal"] = {"id": pinned["id"], "applied_utc": pinned["table"]["applied_utc"],
                                     "freshness": universal_local.freshness(pinned)}
+            listed = _manual(chair)
+            if listed:                      # beside the canon docs, outside the card, the hashes and the due baseline
+                out["manual"] = {"name": "manual tools list", "text": listed}
             gap = _gap(arc)
             return {**out, "missing": gap} if gap else out

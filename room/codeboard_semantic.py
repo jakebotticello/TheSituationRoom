@@ -242,7 +242,7 @@ class Semantic:
                 with self._lock:
                     self._live.add(proc)
                 try:
-                    stopped = self._converse(proc, json.dumps(request).encode(), stop, take)
+                    stopped = self._converse(proc, json.dumps(request, ensure_ascii=False).encode(), stop, take)
                 finally:
                     proc.kill()
                     proc.wait()

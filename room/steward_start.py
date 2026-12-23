@@ -13,11 +13,11 @@ import pathlib
 import threading
 import time
 
-from . import coderef, service, steward, switchboard_ctl
+from . import coderef, service, steward, switchboard_ctl, switchboard_port
 from .switchboard_ctl import SCRIPT, SwitchboardError
 
 MARKER = "INSTALLED_REF"
-STEWARD_WAIT_S, PACE_S = 30.0, 0.5       # the script returns once 8780 answers; the Steward room boots after it
+STEWARD_WAIT_S, PACE_S = 30.0, 0.5       # the script returns once the switchboard answers; the Steward room boots after it
 LOCK = threading.Lock()
 
 
@@ -66,7 +66,7 @@ def start(version=None, ctl=None, clock=time.monotonic, sleep=time.sleep):
         if up is not None:
             why = _not_proved(ctl, up)
             if why is not None:
-                raise StartError(f"the host answers on 8780 but the Steward is not proved up: {why}; nothing was started")
+                raise StartError(f"the host answers on {switchboard_port.PORT} but the Steward is not proved up: {why}; nothing was started")
             return {"outcome": "already up", **_report(up)}
         ctl.preflight(version, sha, start_host=True)         # the target has the stable launcher and the task script
         ctl.runner(version / "room" / SCRIPT, "start", ctl.root)

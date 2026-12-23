@@ -2,10 +2,11 @@
 // driven with a stand-in bundle (what the host hands it, setActive and dispose around a load still in flight, a load that fails, the
 // token on `send`); then the tab itself mounts the built bundle from web/codeboard/assets, so this fails on a tree with no build.
 // Run through the runner against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1 --directory <worktree>
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/run_page.mjs test_codeboard_workspace.mjs "http://127.0.0.1:8799/web/index.html?fixtures=1"
 import {CDP_PORT} from "./cdp_port.mjs";
 import {isFixturesUrl} from "./fixtures_url.mjs";
+import {DEFAULT_SEED, fromHex, paletteVars} from "../panels/room-palette.mjs";
 
 const base = process.argv[2] || "http://127.0.0.1:8799/web/index.html?fixtures=1", port = process.argv[3] || CDP_PORT;
 if (!isFixturesUrl(base)) { console.error("ABORT: fixtures URL required"); process.exit(2); }
@@ -108,9 +109,11 @@ try {
   const dark = await ev(paint);
   await ev("document.documentElement.dataset.theme = 'light'; true");
   const lit = await ev(paint);
+  // P53-5: the fixtures room has no saved color, so the page paints the default room palette; its light card and canvas are the guide's.
+  const roomLight = paletteVars(DEFAULT_SEED, "light"), rgb = (hex) => `rgb(${fromHex(hex).join(", ")})`;
   check("stamped light, the Workspace panel turns light with dark text", dark.panel !== lit.panel
-    && lit.panel === "rgb(255, 255, 255)" && lit.text === "rgb(22, 32, 43)", {dark, lit});
-  check("...as do a share's text and the root's own tokens", lit.share === "rgb(22, 32, 43)" && lit.root === "#f3f5f8", lit);
+    && lit.panel === rgb(roomLight["--room-card"]) && lit.text === rgb(roomLight["--room-ink"]), {dark, lit});
+  check("...as do a share's text and the root's own tokens", lit.share === rgb(roomLight["--room-ink"]) && lit.root.toUpperCase() === roomLight["--room-canvas"], lit);
   await ev("document.querySelector('[data-tab=\"files\"]').click(); true");
   const files = await ev(paint);
   check("on the Files tab the panel stays light", files.panel === lit.panel, {lit, files});

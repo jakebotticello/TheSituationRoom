@@ -2,9 +2,10 @@
 
     out = steward_guest.add(guests, once, record, receipt_id, name)    mint one guest; once per receipt
     out = steward_guest.invite(guests, name)                           a read: the join prompt of a live guest
+    out = steward_guest.connector(guests, name)                        a read: the connector entry of a live guest, for a re-paste (P23-270)
 
 Target side only. The route that authenticates the Steward (steward_link.require) and binds `once`/`record` to the room log is wired in
-server.py: POST /api/steward/guest {op: add | invite, name}. There is no revoke. The answer is safe metadata and the join prompt, never a
+server.py: POST /api/steward/guest {op: add | invite | connector, name}. There is no revoke. The answer is safe metadata and the join prompt, never a
 token or a token path.
 
 One receipt id is one add. once() records the intent before the guest is minted and the outcome after, so a repeat returns the recorded
@@ -22,7 +23,7 @@ from .steward_seat import _admit, _check_receipt, _record
 ACTION = "guest_add"
 ADDED, REFUSED = "added", "refused"
 OUTCOMES = (ADDED, REFUSED)
-OPS = ("add", "invite")
+OPS = ("add", "invite", "connector")
 BY = "steward:"                     # guest_added's `by` is BY + the receipt id: the proof an add was this receipt's
 
 
@@ -67,3 +68,16 @@ def invite(guests, name):
         return {"outcome": "invited", "name": name, "prompt": guests.invite(name)["prompt"]}
     except guests_mod.GuestError as e:
         raise SeatError(409, str(e)[:200]) from None
+
+
+def connector(guests, name):
+    """-> {outcome: connector, name, room, connector}. A read: nothing is minted, rotated, stored or logged, and the entry holds no token.
+    `room` is this room's id, so a re-paste list keys on room id + guest name. Raises SeatError 400 for a bad name, 409 when the guest is not
+    live or the entry cannot be built (an installed room with no published launcher)."""
+    if not isinstance(name, str) or not guests_mod.NAME_RE.fullmatch(name):
+        raise SeatError(400, "name is 2-16 lowercase letters and digits, starting with a letter")
+    try:
+        got = guests.connector_entry(name)
+    except guests_mod.GuestError as e:
+        raise SeatError(409, str(e)[:300]) from None
+    return {"outcome": "connector", "name": name, "room": config.PROJECT, "connector": got["connector"]}

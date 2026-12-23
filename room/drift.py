@@ -369,7 +369,7 @@ class Drift:
     def _check(self, rec):
         chair, g = rec["chair"], rec["generation"]
         store = self.room.store
-        cl = claims(ledger.project(store, self.room._arc(chair), **ledger.handoff_bound(store, chair, g)),
+        cl = claims(ledger.project(store, self.room._arc(chair), own=(chair, g), **ledger.handoff_bound(store, chair, g)),
                     chair, g, rec["next"], after=ledger.prev_cursor(store, chair, g))
         if not cl:
             return {"claims": []}

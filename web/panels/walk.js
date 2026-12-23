@@ -92,15 +92,30 @@ function fitWorm(card, total) {
   card.style.setProperty("--col", `${Math.max(14, Math.min(38, Math.floor((card.clientWidth - 20 - node) / (runs - 1))))}px`);
 }
 
+// Milestones (P53-1, owner room:1457413): contiguous runs of phases, each owning the phases from its `from_phase` up to the next one's. A ledger with none
+// stored has the implicit open M1, the same constant the room writes out at the first milestone op. The board opens on the newest OPEN milestone; with
+// none open it shows the newest, labelled closed, and never reopens or relabels it. A closed milestone stays selectable.
+const IMPLICIT_M1 = {id: 1, name: "Milestone 1", from_phase: 0, closed: false};
+export const milestonesOf = (ledger) => ledger?.milestones?.length ? ledger.milestones : [IMPLICIT_M1];
+export const currentMilestone = (list) => [...list].reverse().find((m) => !m.closed) || list[list.length - 1];
+export function phasesIn(ledger, milestone) {
+  const next = milestonesOf(ledger).find((m) => m.from_phase > milestone.from_phase);
+  return [...(ledger.phases || [])].sort((a, b) => a.id - b.id).filter((p) => p.id >= milestone.from_phase && (!next || p.id < next.from_phase));
+}
+
 export function mount(el, room, projectEl) {
   el.title = "Acceptance checks come from the DB phase ledger. A phase passes when every row is checked or deferred and it is not held; OC rules rows and holds through the phase tool on the owner's word.";
-  let ledger = null, phase = null, modal = null, projectScroll = 0;
+  let ledger = null, scoped = null, phase = null, modal = null, projectScroll = 0;
   // The strip shows `shown`: the phase picked in its dropdown, else the one in progress (`phase`). A pick lives in this page only; it
   // survives repaints, and clears when the arc changes or the picked phase leaves the ledger (orch#167, owner room:658545).
-  let shown = null, picked = null, pickedArc = null, painted = "", pickOptions = "";
+  // `scoped` is the ledger cut to the chosen milestone's phases: the Project count, list and modal and the Phase picker all read it.
+  let shown = null, picked = null, pickedArc = null, painted = "", pickOptions = "", paintedProject = "", msOptions = "", msPicked = null;
   const picker = document.createElement("select");
   picker.className = "phase-pick"; picker.setAttribute("aria-label", "Show phase");
-  picker.addEventListener("change", () => { picked = Number(picker.value); shown = (ledger?.phases || []).find((p) => p.id === picked) || phase; show(); });
+  picker.addEventListener("change", () => { picked = Number(picker.value); shown = (scoped?.phases || []).find((p) => p.id === picked) || phase; show(); });
+  const msPicker = document.createElement("select");
+  msPicker.className = "milestone-pick"; msPicker.setAttribute("aria-label", "Show milestone");
+  msPicker.addEventListener("change", () => { msPicked = Number(msPicker.value); picked = null; paint(); });
   const gauge = (items, state, doneCount, unit, opts = {}) => {
     const total = items.length;
     const states = items.map((item, i) => state(i, item));
@@ -130,7 +145,7 @@ export function mount(el, room, projectEl) {
   // itself is one element, re-attached after a rewrite.
   function paintStrip(html) {
     if (html !== painted) { painted = html; el.innerHTML = html; }
-    const phases = [...(ledger?.phases || [])].sort((a, b) => a.id - b.id);
+    const phases = [...(scoped?.phases || [])].sort((a, b) => a.id - b.id);
     const options = phases.map((p) => `<option value="${esc(p.id)}">${esc(p.id)}${p.id === phase?.id ? " (current)" : ""}</option>`).join("");
     if (options !== pickOptions) { pickOptions = options; picker.innerHTML = options; }
     if (shown) picker.value = String(shown.id);
@@ -217,9 +232,9 @@ export function mount(el, room, projectEl) {
   }
 
   function openProject() {
-    if (!ledger) return;
-    const phases = [...(ledger.phases || [])].sort((a, b) => a.id - b.id);
-    const active = inProgress(ledger);
+    if (!scoped) return;
+    const phases = [...(scoped.phases || [])].sort((a, b) => a.id - b.id);
+    const active = inProgress(scoped);
     const rows = phases.map((item) => {
       const {progress, status} = projectStatus(item, active);
       const total = progress.items.length, done = progress.done, deferred = progress.deferred ? ` · ${progress.deferred} deferred` : "";
@@ -230,7 +245,7 @@ export function mount(el, room, projectEl) {
         <span class="progress-row-count">${done} of ${total} build items${deferred}</span>
       </button>`;
     }).join("");
-    showModal("Project", "Project phases", `<div class="project-phase-list">${rows}</div>`);
+    showModal("Project", "Project Phases", `<div class="project-phase-list">${rows}</div>`);
   }
 
   function projectStatus(item, active) {
@@ -253,7 +268,7 @@ export function mount(el, room, projectEl) {
         <header><span>Phase ${esc(item.phase)} · Build Item ${index + 1}</span><em>${esc(label)}</em></header>
         <h3>${esc(item.name)}${item.legacy ? '<small>Ledger name pending</small>' : ""}</h3>
         <p class="build-item-description">${esc(item.description || "Description pending in the phase ledger.")}</p>
-        <div class="acceptance-test"><span>Acceptance test</span><p>${esc(item.acceptance || "Acceptance test pending in the phase ledger.")}</p></div>
+        <div class="acceptance-test"><span>Acceptance Test</span><p>${esc(item.acceptance || "Acceptance test pending in the phase ledger.")}</p></div>
         ${entry ? evidenceHtml(entry) : ""}
       </article>`;
     }).join("");
@@ -270,22 +285,47 @@ export function mount(el, room, projectEl) {
   makeInteractive(projectEl, "Open project phases", openProject);
   makeInteractive(el, "Open current phase build items", () => openPhase());
 
+  // P54-50: the 1.9 MB ledger read is not repeated on every state refetch (an SSE nudge or the 60 s timer): a "state" load waits for the floor
+  // since the last good read and for none in flight, unless the arc changed (test_phase_picker pins that). A real change still arrives on
+  // "phases" below, unthrottled; a "phases" event missed in an SSE gap is repaired at the next state event after the floor.
+  const STATE_FLOOR_MS = 30000;
+  let lastLoad = 0, loading = 0;
   async function load() {
-    try { ledger = await api.get("/api/phases"); }
+    loading++;
+    try { ledger = await api.get("/api/phases"); lastLoad = Date.now(); }
     catch (e) { painted = ""; el.innerHTML = `<span class="bad">phases unreadable: ${esc(e.message)}</span>`; return; }
-    const phases = [...(ledger.phases || [])].sort((a, b) => a.id - b.id);
-    const passed = passedOf(ledger);
-    phase = inProgress(ledger);
+    finally { loading--; }
+    paint();
+  }
+
+  // Everything after the fetch, so the milestone dropdown repaints from the ledger it already holds.
+  function paint() {
+    if (room.arc !== pickedArc) { picked = null; msPicked = null; pickedArc = room.arc; }
+    const milestones = milestonesOf(ledger), current = currentMilestone(milestones);
+    const chosen = milestones.find((m) => m.id === msPicked) || current;
+    if (chosen === current) msPicked = null;      // a vanished pick falls back, and a pick of the default is no pick
+    const phases = phasesIn(ledger, chosen);
+    scoped = {...ledger, phases};
+    const passed = passedOf(scoped);
+    phase = inProgress(scoped);
     const passedCount = phases.filter((p) => passed.has(p.id)).length;
-    if (projectEl) projectEl.innerHTML = `<span class="telemetry-heading"><span class="telemetry-kicker">Project</span><strong>${passedCount} of ${phases.length} ${phases.length === 1 ? "phase" : "phases"}</strong></span><span class="project-line" style="--done:${phases.length ? Math.round(passedCount / phases.length * 100) : 0}%"><u></u></span>${gauge(phases.slice(0, SERPENTINE_MAX), (i, p) => projectStatus(p, phase).status, passedCount, "Phases", {serpentine: true, footer: false})}`;
-    if (projectEl) fitWorm(projectEl, phases.length);
-    if (room.arc !== pickedArc) { picked = null; pickedArc = room.arc; }
+    if (projectEl) {
+      const html = `<span class="telemetry-heading"><span class="telemetry-kicker">Project</span><strong>${passedCount} of ${phases.length} ${phases.length === 1 ? "phase" : "phases"}</strong></span><span class="project-line" style="--done:${phases.length ? Math.round(passedCount / phases.length * 100) : 0}%"><u></u></span>${gauge(phases.slice(0, SERPENTINE_MAX), (i, p) => projectStatus(p, phase).status, passedCount, "Phases", {serpentine: true, footer: false})}`;
+      // Rewritten only when it changed, so a state event never closes the milestone dropdown a hand is on; the select is one element, re-attached.
+      if (html !== paintedProject) { paintedProject = html; projectEl.innerHTML = html; }
+      const options = milestones.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}${m.closed ? " (closed)" : m === current ? " (current)" : ""}</option>`).join("");
+      if (options !== msOptions) { msOptions = options; msPicker.innerHTML = options; }
+      msPicker.value = String(chosen.id);
+      msPicker.hidden = milestones.length < 2;
+      if (msPicker.parentNode !== projectEl) projectEl.appendChild(msPicker);
+      fitWorm(projectEl, phases.length);
+    }
     shown = picked == null ? null : phases.find((p) => p.id === picked) || null;
     if (!shown) { picked = null; shown = phase; }
     show();
   }
   load();
-  room.on("state", load);
-  room.on("phases", load);          // a DB revision or export status changed: repaint without a reload
+  room.on("state", () => { if (!loading && (room.arc !== pickedArc || Date.now() - lastLoad >= STATE_FLOOR_MS)) load(); });   // an arc change still repaints at once (the pick clears in paint())
+  room.on("phases", load);         // a DB revision or export status changed: repaint without a reload
   return {openPhase};
 }

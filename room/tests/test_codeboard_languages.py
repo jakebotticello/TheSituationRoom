@@ -8,7 +8,9 @@ import pathlib
 import signal
 import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from room import codeboard_language_catalog as catalog_module
@@ -19,7 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 HEAD, OLD = "a" * 40, "b" * 40
 
 # The opened text steers it: DIE exits, HANG never answers, SLOW answers after 2 s, "BODY x" sends x as a whole message in
-# place of an answer, SPAWN starts a grandchild whose pid hover then reports.
+# place of an answer, "REPLIES n" sends n replies of which the last is the answer (with EXIT it then ends), SPAWN starts a
+# grandchild whose pid hover then reports.
 FAKE = r'''
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -67,6 +70,12 @@ while True:
         continue
     elif "HANG" in text:
         continue
+    elif text.startswith("REPLIES "):
+        for _ in range(int(text.split()[1]) - 1):
+            send(id=0, result=None)
+        send(id=message["id"], result=[])
+        if "EXIT" in text:
+            sys.exit(0)
     elif text.startswith("BODY "):
         raw(text[5:].strip().encode())
     elif "SLOW" in text:
@@ -231,10 +240,68 @@ class Services(Harness):
         self.assertIn("shut down", self.ask("symbols")["detail"])
 
     def test_an_idle_server_is_retired(self):
-        gone = self.exits(self.hover()["pid"])
+        first = self.hover()["pid"]
+        gone = self.exits(first)
         self.now[0] = languages.IDLE_S + 1
         self.service.sweep()
         self.assertTrue(gone())
+        self.assertEqual(self.service._slots, {})
+        self.assertNotEqual(self.hover()["pid"], first)
+
+    def test_a_failed_slot_is_reported_until_it_has_been_idle_and_is_then_dropped(self):
+        with mock.patch.object(languages.Server, "initialize", side_effect=KeyError("boom")):
+            self.ask("symbols")
+        self.now[0] = languages.IDLE_S
+        self.service.sweep()
+        self.assertEqual(self.states()["python"]["state"], "failed")
+        self.now[0] += 1
+        self.service.sweep()
+        self.assertEqual(self.service._slots, {})
+        self.assertEqual(self.states()["python"]["state"], "ready")
+
+    def test_a_slot_a_question_is_waiting_on_outlives_the_idle_sweep(self):
+        pid = self.hover()["pid"]
+        slot, = self.service._slots.values()
+        with ThreadPoolExecutor(1) as pool:
+            with slot.turn:                                 # another question has the server
+                waiting = pool.submit(self.hover)
+                self.until(lambda: slot.users)
+                self.now[0] = languages.IDLE_S + 1
+                self.service.sweep()
+                self.assertEqual(list(self.service._slots.values()), [slot])
+            self.assertEqual(waiting.result(30)["pid"], pid)
+
+    def until(self, true):
+        end = time.monotonic() + 10
+        while not true():
+            self.assertLess(time.monotonic(), end, "waited 10 s")
+            time.sleep(0.01)
+
+    def ask_reading_late(self, text):
+        """Asks the running server, its caller taking no reply until the reader has finished with the server."""
+        self.hover()
+        slot, = self.service._slots.values()
+        replies, get = slot.server._replies, slot.server._replies.get
+
+        def late():
+            self.until(lambda: None in list(replies.queue))
+            return get()
+
+        replies.get = late
+        self.put("replies.py", text)
+        return self.ask("symbols", "replies.py"), replies
+
+    def test_more_unread_replies_than_the_bound_retire_the_server_and_wake_its_caller(self):
+        got, replies = self.ask_reading_late(f"REPLIES {languages.REPLY_FRAMES + 1}")
+        self.assertEqual(got["status"], "unavailable", got)
+        self.assertIn("unread replies and was retired", got["detail"])
+        self.assertEqual(list(replies.queue), [None])       # what nobody can use is let go
+        self.assertEqual(self.states()["python"]["state"], "failed")
+        self.assertEqual(self.ask("symbols")["status"], "ok")
+
+    def test_replies_up_to_the_bound_are_kept_in_order_when_the_server_ends(self):
+        got, _ = self.ask_reading_late(f"REPLIES {languages.REPLY_FRAMES} EXIT")
+        self.assertEqual(got["status"], "ok", got)
 
     def test_a_full_house_retires_the_least_recently_used(self):
         self.put("main.ts", "const a = 1\n")

@@ -1,7 +1,7 @@
 // G97: the Roles tiles (web/panels/tiles.js) repaint only when a rendered input changed. Runs only against fixtures.
 // A roster push with the same rendered content writes nothing to the tiles; a changed meter tooltip, task or state repaints; a
-// resize still re-attaches the cards (and so re-measures). The writes are counted with MutationObservers on the tab strips and the
-// card container, not on the chair panels inside the cards (they poll on their own).
+// resize writes nothing (the cards are never re-attached, so a reader keeps their place). The writes are counted with
+// MutationObservers on the tab strips, the seat summaries and the card container, not on the chair panels inside the cards.
 import {CDP_PORT} from "./cdp_port.mjs";
 const base = process.argv[2] || "http://127.0.0.1:8787/?fixtures=1", port = process.argv[3] || CDP_PORT;
 if (!/[?&]fixtures=1\b/.test(base)) throw new Error("REFUSED: the tiles paint test requires fixtures=1");
@@ -38,22 +38,22 @@ const result = await send("Runtime.evaluate", {awaitPromise: true, returnByValue
   let writes = 0;
   const watch = new MutationObserver((records) => { writes += records.length; });
   watch.observe(host, {childList: true});
-  for (const strip of strips) watch.observe(strip, {childList: true, subtree: true, characterData: true, attributes: true});
+  for (const part of [...strips, ...host.querySelectorAll('.seat-summary')]) watch.observe(part, {childList: true, subtree: true, characterData: true, attributes: true});
   const count = async (act) => { watch.takeRecords(); writes = 0; await act(); await wait(60); writes += watch.takeRecords().length; return writes; };
   const out = {strips: strips.length >= 2};
   out.sameRosterTwice = await count(async () => { await push(rows); await push(rows); });
   out.unrenderedFieldIgnored = await count(() => push(rows.map((r) => ({...r, internal_counter: 5}))));
   const meterRows = rows.map((r) => r.instance === 'skipa' ? {...r, context: {...r.context, pct: 55}} : r);
   out.meterChanged = await count(() => push(meterRows));
-  out.meterTooltipShown = [...host.querySelectorAll('.seat-tab .headroom')].some((e) => /55% used/.test(e.title));
+  out.meterTooltipShown = [...host.querySelectorAll('.seat-summary .headroom')].some((e) => /55% used/.test(e.title));
   const titleRows = meterRows.map((r) => r.instance === 'skipa' ? {...r, context: {...r.context, source: 'other source'}} : r);
   out.tooltipOnlyChanged = await count(() => push(titleRows));
-  out.tooltipOnlyShown = [...host.querySelectorAll('.seat-tab .headroom')].some((e) => /other source/.test(e.title));
+  out.tooltipOnlyShown = [...host.querySelectorAll('.seat-summary .headroom')].some((e) => /other source/.test(e.title));
   const taskRows = titleRows.map((r) => r.instance === 'skipb' ? {...r, task: {text: 'a new task'}} : r);
   out.taskChanged = await count(() => push(taskRows));
-  out.taskShown = [...host.querySelectorAll('.tab-task')].some((e) => e.textContent === 'a new task');
+  out.taskShown = [...host.querySelectorAll('.seat-task')].some((e) => e.textContent === 'a new task');
   out.stateChanged = await count(() => push(taskRows.map((r) => r.instance === 'skipb' ? {...r, state: 'busy', activity: 'busy'} : r)));
-  out.resizeReattaches = await count(async () => { dispatchEvent(new Event('resize')); });
+  out.resizeWrites = await count(async () => { dispatchEvent(new Event('resize')); });
   // A saved pick that differs with every rendered field equal (a workspace switch) must repaint: pick the second ENG tab,
   // which moves ctx.ws.tiles.pick, then re-emit the same roster.
   const engRows = [...taskRows, row('skipc', 'ENG')];
@@ -63,8 +63,7 @@ const result = await send("Runtime.evaluate", {awaitPromise: true, returnByValue
   if (tab) { tab.click(); await wait(60); }
   out.pickOnlyChanged = await count(() => push(engRows));
   watch.disconnect();
-  // F1: Role feeds painted while hidden measures height 0 and would keep short-cards after the view opens. Hide it, change the card set,
-  // then open it: the cards must be measured at the real height (no short-cards, a non-selected tab laid out).
+  // Role feeds painted while the view is hidden: change the card set, then open it. Every part must lay out at its real size.
   const go = (name) => document.querySelector('.nav-item[data-go="' + name + '"]').click();
   go('dashboard'); await wait(150);
   await push([...engRows, row('skipd', 'QCA')]);
@@ -72,7 +71,6 @@ const result = await send("Runtime.evaluate", {awaitPromise: true, returnByValue
   go('workroom'); await wait(300);
   const hiddenTab = [...host.querySelectorAll('.seat-tab')].find((b) => b.getAttribute('aria-selected') === 'false');
   out.shownHeight = host.clientHeight;
-  out.shownNotShort = !host.classList.contains('short-cards');
   out.shownTabLaidOut = !!hiddenTab && hiddenTab.offsetHeight > 0;
   out.shownBodyLaidOut = [...host.querySelectorAll('.panel.tile > .body')].some((b) => b.offsetHeight > 0);
   await push(prior);
@@ -84,8 +82,8 @@ if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.
 const got = result.result.value;
 const ok = got.strips && got.sameRosterTwice === 0 && got.unrenderedFieldIgnored === 0
   && got.meterChanged > 0 && got.meterTooltipShown && got.tooltipOnlyChanged > 0 && got.tooltipOnlyShown
-  && got.taskChanged > 0 && got.taskShown && got.stateChanged > 0 && got.resizeReattaches > 0
+  && got.taskChanged > 0 && got.taskShown && got.stateChanged > 0 && got.resizeWrites === 0
   && got.pickTabFound && got.pickOnlyChanged > 0
-  && got.hiddenHeight === 0 && got.shownHeight > 300 && got.shownNotShort && got.shownTabLaidOut && got.shownBodyLaidOut && !logs.length;
-console.log(`${ok ? "PASS" : "FAIL"} tiles paint skips an unchanged roster and repaints a changed meter, tooltip, task, state and a resize :: ${JSON.stringify(got)}`);
+  && got.hiddenHeight === 0 && got.shownHeight > 300 && got.shownTabLaidOut && got.shownBodyLaidOut && !logs.length;
+console.log(`${ok ? "PASS" : "FAIL"} tiles paint skips an unchanged roster and a resize, and repaints a changed meter, tooltip, task and state :: ${JSON.stringify(got)}`);
 if (!ok) process.exitCode = 1;

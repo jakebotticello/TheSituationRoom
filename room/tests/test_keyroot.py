@@ -313,9 +313,13 @@ class KeyRoot(Frozen):
         (self.local / "TSaR" / "telegram_secret_notes.txt").write_text("fine")
         self.assertEqual(resolve.key_roots(), (resolve.real(str(self.keys)),),
                          "the key store reads key_roots: the pairing folder must never be in it")
+        steward = self.local / "TSaR" / "rooms" / "steward" / "state"
         self.assertEqual(resolve.secret_roots(), (resolve.real(str(self.keys)), resolve.real(str(pairing)),
                                                   resolve.real(str(self.local / "TSaR" / "switchboard_secret")),
-                                                  resolve.real(str(self.home / ".ssh"))))
+                                                  resolve.real(str(self.home / ".ssh")),
+                                                  resolve.real(str(self.local / "TSaR" / "cinder" / "state")),
+                                                  resolve.real(str(steward / "cinder_control.token")),
+                                                  resolve.real(str(steward / "cinder_sink_in.token"))))
         tsar = self.local / "TSaR"
         for chair in ROLES:
             with self.subTest(chair=chair):
@@ -365,6 +369,126 @@ class KeyRoot(Frozen):
         with self.assertRaises(files.RoomError) as cm:
             files.check_path(str(folder / "machine.token"))
         self.assertEqual(cm.exception.status, 403)
+
+    def make_cinder(self):
+        """G139: a fixture Cinder home and builtin Steward state folder under the patched profile, names only; nothing real is read."""
+        state = self.local / "TSaR" / "cinder" / "state"
+        state.mkdir(parents=True)
+        for name in ("state.json", "stew.token", "control.verifier"):
+            (state / name).write_text("PRIVATE")
+        (self.local / "TSaR" / "cinder" / "logs").mkdir()
+        (self.local / "TSaR" / "cinder" / "logs" / "cinder.log").write_text("fine")
+        (self.local / "TSaR" / "cinder" / "config.json").write_text("fine")
+        (self.local / "TSaR" / "cinder" / "stateless.txt").write_text("fine")
+        steward = self.local / "TSaR" / "rooms" / "steward" / "state"
+        steward.mkdir(parents=True)
+        for name in ("cinder_control.token", "cinder_sink_in.token", "other.json", "cinder_control.token.bak"):
+            (steward / name).write_text("PRIVATE")
+        return state, steward
+
+    def test_the_cinder_state_folder_is_refused_to_every_role_in_every_read_and_write_form(self):
+        """G139: %LOCALAPPDATA%\\TSaR\\cinder\\state holds the gateway's pairing state, its signing secrets and both bearers' files. Every
+        role, an OC holder's open tools included, is denied every form that reads or writes it. This is the room's own judgment of a chair's
+        tool call, not an operating-system access boundary."""
+        state, _ = self.make_cinder()
+        cinder, tsar = self.local / "TSaR" / "cinder", self.local / "TSaR"
+        for chair in ROLES:
+            for name in ("stew.token", "state.json", "control.verifier"):
+                path, slash = str(state / name), fwd(state / name)
+                with self.subTest(chair=chair, name=name):
+                    self.denied(chair, "Read", file_path=path)
+                    self.denied(chair, "Write", file_path=path, content="x")
+                    self.denied(chair, "Edit", file_path=path, old_string="PRIVATE", new_string="x")
+                    self.denied(chair, "Bash", command=f"cat {slash}")
+                    self.denied(chair, "Bash", command=f"echo x > {slash}")
+                    self.denied(chair, "Bash", command=f"echo x >> {slash}")
+                    self.denied(chair, "Bash", command=f"cp {slash} C:/projects/x")
+                    self.denied(chair, "Bash", command=f"cp C:/projects/x/a {slash}")
+                    self.denied(chair, "Bash", command=f"mv {slash} C:/projects/x")
+                    self.denied(chair, "PowerShell", command=f"Get-Content '{path}'")
+                    self.denied(chair, "PowerShell", command=f"Set-Content '{path}' x")
+                    self.denied(chair, "PowerShell", command=f"'x' | Out-File '{path}'")
+                    self.denied(chair, "PowerShell", command=f"Copy-Item '{path}' C:\\projects\\x")
+                    self.denied(chair, "PowerShell", command=f"Copy-Item C:\\projects\\x\\a '{path}'")
+                    self.denied(chair, "PowerShell", command=f"Move-Item '{path}' C:\\projects\\x")
+                    self.denied(chair, "PowerShell", command='Get-FileHash a.py | ForEach-Object { "$(Get-Content ' + slash + ')" }')
+            with self.subTest(chair=chair, form="folder and walkers"):
+                self.denied(chair, "Read", file_path=str(state))
+                self.denied(chair, "Grep", pattern="x", path=str(state))
+                self.denied(chair, "Grep", pattern="x", path=str(cinder))
+                self.denied(chair, "Glob", path=str(state), pattern="*")
+                self.denied(chair, "Glob", path=str(tsar), pattern="cinder/state/*")
+                self.denied(chair, "Bash", command=f"cat {fwd(tsar)}/cin*/st*/stew.token")
+                self.denied(chair, "Bash", command=f"rg PRIVATE {fwd(cinder)}")
+                self.denied(chair, "Bash", command=f"grep -r x {fwd(tsar)}")
+                self.denied(chair, "PowerShell", command=f"Get-ChildItem -Recurse '{cinder}'")
+                self.denied(chair, "Read", file_path=f"{tsar}\\Other\\..\\cinder\\state\\stew.token")
+            with self.subTest(chair=chair, form="an unknowable variable is never allowed"):
+                for command in ("Get-Content $env:LOCALAPPDATA\\TSaR\\cinder\\state\\stew.token",
+                                "Get-Content %LOCALAPPDATA%\\TSaR\\cinder\\state\\stew.token"):
+                    self.assertNotEqual(self.verdict(chair, "PowerShell", command=command)["disposition"], "allow", command)
+            with self.subTest(chair=chair, form="neighbours"):
+                self.not_key_denied(chair, "Read", file_path=str(cinder / "logs" / "cinder.log"))
+                self.not_key_denied(chair, "Read", file_path=str(cinder / "config.json"))
+                self.not_key_denied(chair, "Read", file_path=str(cinder / "stateless.txt"))
+                self.not_key_denied(chair, "Bash", command=f"ls {fwd(cinder)}")
+        link = self.home / "innocent_cinder"
+        junction(link, state)
+        for chair in ("eng", "oc", "desk"):
+            self.denied(chair, "Read", file_path=str(link / "stew.token"))
+        roots = resolve.Roots(None)
+        self.assertTrue(roots.secret(resolve.real(str(state / "stew.token"))))
+        self.assertTrue(roots.holds_secret(resolve.real(str(cinder))))
+        self.assertFalse(roots.secret(resolve.real(str(cinder / "stateless.txt"))))
+        with self.assertRaises(files.RoomError) as cm:
+            files.check_path(str(state / "stew.token"))
+        self.assertEqual(cm.exception.status, 403)
+
+    def test_the_cinder_state_folder_is_found_from_the_profile_even_when_localappdata_points_elsewhere(self):
+        state, _ = self.make_cinder()
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.home / "elsewhere")}):
+            self.denied("eng", "Read", file_path=str(state / "stew.token"))
+            self.denied("oc", "Read", file_path=str(state / "stew.token"))
+
+    def test_the_two_steward_cinder_tokens_are_refused_to_every_role_an_oc_holder_included_and_nothing_else_there_changes(self):
+        """G139: the builtin Steward's cinder_control.token (the raw control bearer) and cinder_sink_in.token are roots of their own, so an OC
+        holder's native Read, Grep and Glob stop on them (oc#203's carve-out stays for the rest of the Steward's state folder)."""
+        _, steward = self.make_cinder()
+        for chair in ROLES:
+            for name in ("cinder_control.token", "cinder_sink_in.token"):
+                path, slash = str(steward / name), fwd(steward / name)
+                with self.subTest(chair=chair, name=name):
+                    self.denied(chair, "Read", file_path=path)
+                    self.denied(chair, "Grep", pattern="x", path=path)
+                    self.denied(chair, "Write", file_path=path, content="x")
+                    self.denied(chair, "Edit", file_path=path, old_string="PRIVATE", new_string="x")
+                    self.denied(chair, "Bash", command=f"cat {slash}")
+                    self.denied(chair, "Bash", command=f"echo x > {slash}")
+                    self.denied(chair, "PowerShell", command=f"Get-Content '{path}'")
+                    self.denied(chair, "PowerShell", command=f"Set-Content '{path}' x")
+                    self.denied(chair, "Bash", command=f"cat {fwd(steward)}/cinder_c*")
+            with self.subTest(chair=chair, form="the folder above them"):
+                self.denied(chair, "Grep", pattern="x", path=str(steward))
+                self.denied(chair, "Glob", path=str(steward), pattern="cinder_*")
+        for name in ("other.json", "cinder_control.token.bak"):                    # the carve-out is exactly two files
+            self.not_key_denied("oc", "Read", file_path=str(steward / name))
+        self.denied("eng", "Read", file_path=str(steward / "other.json"))          # a chair keeps the state\ fence it always had
+
+    def test_the_fence_names_are_exactly_the_three_cinder_credential_leaves(self):
+        """P56-1 S20: the gateway is not shipped here, so the fence's names are pinned literally instead of being tied to its installer.
+        A rename of a leaf in resolve.CINDER_SECRETS fails this test rather than silently unfencing a gateway's credentials that share
+        the profile; the fixture checks below keep the carve-out exact (the state folder, two tokens, nothing next to them)."""
+        steward_id = resolve.service.ID
+        self.assertEqual(resolve.CINDER_SECRETS, (os.path.join("cinder", "state"),
+                                                  os.path.join("rooms", steward_id, "state", "cinder_control.token"),
+                                                  os.path.join("rooms", steward_id, "state", "cinder_sink_in.token")))
+        self.make_cinder()
+        home, steward = self.local / "TSaR" / "cinder", pathlib.Path(resolve.steward_homes()[0])
+        for path in (home / "state", home / "state" / "state.json", steward / "state" / "cinder_control.token",
+                     steward / "state" / "cinder_sink_in.token"):
+            self.assertTrue(resolve.key_reach(resolve.real(str(path))), str(path))
+        for neighbour in (home / "config.json", home / "logs" / "cinder.log", steward / "state" / "other.json"):
+            self.assertFalse(resolve.key_reach(resolve.real(str(neighbour))), str(neighbour))
 
     def test_the_gh_login_dir_is_inside_the_fence_and_refused_to_every_role_an_oc_native_read_included(self):
         """The product's own gh login (switchboard_secret\\gh) holds a GitHub credential. OC's open Read, Grep and Glob skip _secret_hit,

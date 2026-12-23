@@ -134,7 +134,7 @@ def _proof(request, thread=None):
     """The wake a guest's join can claim, derived from the join's own connection and never from the guest: this connection's owning
     process (the stdio proxy), its nearest claude.exe or codex.exe ancestor, and for Claude that process's ~/.claude/sessions record,
     whose pid and procStart must be that ancestor's. -> {"kind": "claude_remote", session, pid, proc_start}, or for a Codex ancestor
-    the thread the guest named, {"kind": "codex_queue", thread} (the room checks the thread exists), or {"kind": "unarmed", why}."""
+    the thread the guest named, {"kind": "codex_queue", thread} (the room checks only its shape), or {"kind": "unarmed", why}."""
     port = getattr(request, "client_port", None)
     pid = peer.owner_pid(port, request.server.server_address[1]) if isinstance(port, int) else None
     if pid is None:
@@ -197,7 +197,9 @@ def _wake_text(echo, opted):
             "codex_queue": "the room queues a line on your Codex thread when mail waits",
             "none": "the room never wakes you"}.get(now.get("kind"), "you are self-armed: poll guest_checkin on a timer")
     if echo.get("armed"):
-        return f"wake armed: {held}."
+        warning = (" No local Codex session file was found for this thread, so room wakes can't reach it while it's missing. If this "
+                   "chat runs on the Codex app's Long-lived (cloud) host, start a new chat on the Local host and join again.")
+        return f"wake armed: {held}.{warning if echo.get('no_rollout') else ''}"
     if opted and not echo.get("reason"):
         return f"wake set as you asked: {held}."
     return f"wake NOT {'applied' if opted else 'armed'}: {echo.get('reason')}. In force: {held}."

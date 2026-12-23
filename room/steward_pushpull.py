@@ -30,7 +30,7 @@ BODY = {"kind": "push", "params": {"limit": steward_topbar.PUSH_ROWS_MAX}}
 class PushPull:
     def __init__(self, log, store, arc, lease, stopped, clock=time.monotonic, wall=time.time, rooms=None, paired=None, call=None):
         self.log, self.store, self.arc, self.lease, self.stopped, self.clock, self.wall = log, store, arc, lease, stopped, clock, wall
-        self.rooms = rooms or (lambda: [r for r in registry.load() if r != steward.ROOM_ID])
+        self.rooms = rooms or (lambda: [r for r in registry.listing() if r != steward.ROOM_ID])
         self.paired = paired or (lambda room: steward_link.Links().paired(room))
         self.call = call or steward_link.call
         self.offset, self.down = 0, {}                          # where the next pass starts; room -> the outage's reason

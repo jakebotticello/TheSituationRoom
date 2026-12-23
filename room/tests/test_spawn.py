@@ -318,6 +318,62 @@ class Spawn(unittest.TestCase):
         self.assertEqual(len((self.chairs / "c1" / "inject.key").read_text(encoding="ascii")), 64)
         self.assertTrue((self.chairs / "c1" / "work").is_dir(), "the default workspace is _scratch\\chairs\\<id>\\work")
 
+    def test_a_tsar_chair_runs_its_mcp_helpers_on_pythonw(self):
+        """P55-14: a matching command is swapped, anything else keeps its own and is named in the echo; other rooms are unchanged."""
+        bin_, bare = self.chairs / "bin", self.chairs / "bare"
+        for d in (bin_, bare):
+            d.mkdir()
+            (d / "python.exe").write_bytes(b"")
+        (bin_ / "pythonw.exe").write_bytes(b"")
+        python, quiet = str(bin_ / "python.exe"), str(bin_ / "pythonw.exe")
+        entry = {"type": "stdio", "command": python, "args": [r"C:\app\canon_stdio.py"], "env": {"K": "v"}}
+
+        def write(cdir, room="tsar", wallaby=entry, py=python):
+            hook_env = {"ROOM_ID": room}
+            out = spawn.chair_files("c1", self.chairs / cdir, {}, hook_env, wallaby, py, self.hooks)
+            servers = json.loads(out["mcp_config"].read_text(encoding="utf-8"))["mcpServers"]
+            return servers, spawn._helpers_echo({"hook_env": hook_env}, out), out["settings"].read_text(encoding="utf-8")
+
+        m, echo, settings = write("swapped")
+        self.assertEqual(m["room"], {"type": "stdio", "command": quiet, "args": [str(spawn.ROOM / "chair_mcp.py")]})
+        self.assertEqual((m["tsar"], echo), ({**entry, "command": quiet}, {}))
+        self.assertEqual(entry["command"], python)                  # the entry is copied, never changed in place
+        self.assertNotIn("pythonw.exe", settings)                   # hooks and status line keep python
+        kept = {"relative": ({"wallaby": {**entry, "command": "python.exe"}}, "tsar"),
+                "launcher": ({"wallaby": {**entry, "command": str(bin_ / "py.exe")}}, "tsar"),
+                "not-canon": ({"wallaby": {**entry, "args": ["librarian.py"]}}, "tsar"),
+                "no-pythonw": ({"py": str(bare / "python.exe")}, "room")}
+        for cdir, (mismatch, name) in kept.items():
+            with self.subTest(cdir):
+                m, echo, _ = write(cdir, **mismatch)
+                self.assertEqual(echo, {"console_helpers": [name]})
+                self.assertEqual(m["tsar"], mismatch.get("wallaby", entry) if name == "tsar" else {**entry, "command": quiet})
+                self.assertEqual(m["room"]["command"], mismatch.get("py", python) if name == "room" else quiet)
+        m, echo, _ = write("other-room", room="forge")
+        self.assertEqual((m["room"]["command"], m["tsar"], echo), (python, entry, {}))
+        # Both launches carry the echo; a spec with no tsar ROOM_ID carries none (go()'s python and canon entry never match).
+        tsar = dict(SPEC, hook_env={**SPEC["hook_env"], "ROOM_ID": "tsar"})
+        stream = spawn.stream_launch(tsar, claude=r"C:\bin\claude.exe", python=r"C:\py\python.exe", wallaby=WALLABY,
+                                     chairs=self.chairs, hooks=self.hooks)
+        for launched in (self.go(tsar)[0], stream["echo"]):
+            self.assertEqual(launched["console_helpers"], ["room", "tsar"])
+        self.assertNotIn("console_helpers", self.go()[0])
+
+    def test_the_window_is_the_flag_and_the_env_var_on_the_pane_launch(self):
+        """P55-19: the env var outranks --autocompact and the CLI's `auto` default, so the chair's own settings carry the same
+        window as plain tokens, and the idle-compaction threshold carries the same value (an idle chair otherwise compacts at
+        the CLI's 200000 default); a spec with none writes neither."""
+        echo, _ = self.go(dict(SPEC, autocompact="950k"))
+        s = json.loads(pathlib.Path(echo["files"]["settings"]).read_text(encoding="utf-8"))
+        self.assertEqual(s["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "950000")
+        self.assertEqual(s["env"]["CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"], "950000")
+        self.assertEqual(echo["argv"][echo["argv"].index("--autocompact") + 1], "950k")
+        echo, _ = self.go()
+        s = json.loads(pathlib.Path(echo["files"]["settings"]).read_text(encoding="utf-8"))
+        self.assertNotIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW", s["env"])
+        self.assertNotIn("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", s["env"])
+        self.assertNotIn("--autocompact", echo["argv"])
+
     def test_the_canon_entry_is_read_by_the_tsar_key_only(self):
         """orch#96: the old key alone is no canon entry; a chair would boot blind, so the spawn refuses by name."""
         with tempfile.TemporaryDirectory() as home:

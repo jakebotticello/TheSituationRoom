@@ -78,6 +78,8 @@ class Argv(unittest.TestCase):
         self.assertEqual(c["mcp_servers.other.enabled"], "false")
         self.assertEqual(c["mcp_servers.room.required"], "true")
         self.assertEqual(c["mcp_servers.room.default_tools_approval_mode"], '"approve"')
+        self.assertEqual({k: v for k, v in c.items() if k.startswith("shell_environment_policy.")},
+                         {"shell_environment_policy.ignore_default_excludes": "false"})
 
     def test_model_notify_and_no_secrets(self):
         c = pairs(argv(model="gpt-x"))

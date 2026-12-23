@@ -3,7 +3,7 @@
     python web/tools/codex_fixture.py [wire.jsonl]      (from the repo root)
 
 The CX tile must be proven on what Codex actually SENDS (oc `_231`), not on a hand-written guess. So this
-reads cxc's recorded wire (`_scratch/cxc_phase3_probe/wire.jsonl` by default), passes every notification
+reads cxc's recorded wire (`room/tests/fixtures/codex/wire.jsonl` by default), passes every notification
 the server sent through `room.codex.room_events` (cc1's pure mapping, the one the daemon calls), and writes
 `web/fixtures_codex.js`: the room events a Codex chair would have put in the log, stamped with the sha of
 the wire and of the `codex.py` that mapped it, so a drift in either is visible in the diff.
@@ -27,7 +27,7 @@ def sha16(p):
 
 
 def main(argv):
-    wire = pathlib.Path(argv[1]) if len(argv) > 1 else ROOT / "_scratch" / "cxc_phase3_probe" / "wire.jsonl"
+    wire = pathlib.Path(argv[1]) if len(argv) > 1 else ROOT / "room" / "tests" / "fixtures" / "codex" / "wire.jsonl"
     events, seen = [], 0
     for line in wire.read_text(encoding="utf-8").splitlines():
         if not line.strip():

@@ -6,6 +6,9 @@ of 950k for any Claude chair that names none; carried to spawn IN THE SPEC by th
     python -m unittest room.tests.test_autocompact
 """
 import dataclasses
+import json
+import pathlib
+import tempfile
 import unittest
 
 from room import adapter, config, models, roomconfig, spawn
@@ -148,6 +151,46 @@ class Argv(unittest.TestCase):
 
     def test_no_window_adds_nothing(self):
         self.assertNotIn("--autocompact", self.argv(None))
+
+
+class Env(unittest.TestCase):
+    """P55-19: the same window also rides the chair's own settings `env` as CLAUDE_CODE_AUTO_COMPACT_WINDOW, the source Claude
+    ranks above --autocompact and its own `auto` default. Plain tokens, only in that chair's file, only where a window is named."""
+    NAME = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+
+    def env(self, autocompact):
+        with tempfile.TemporaryDirectory() as d:
+            files = spawn.chair_files("a", pathlib.Path(d), {"url": "http://127.0.0.1:8787/mcp"}, {}, {"command": "w"},
+                                      "python", autocompact=autocompact)
+            return json.loads(files["settings"].read_text(encoding="utf-8"))["env"]
+
+    def test_the_window_is_written_as_plain_tokens(self):
+        for window, tokens in (("950k", "950000"), ("164k", "164000"), ("9999k", "9999000")):
+            with self.subTest(window=window):
+                self.assertEqual(self.env(window)[self.NAME], tokens)
+
+    def test_no_window_writes_no_key(self):
+        self.assertNotIn(self.NAME, self.env(None))
+
+    def test_the_stream_launch_carries_the_flag_and_the_env_var_alike(self):
+        with tempfile.TemporaryDirectory() as d:
+            for window in ("950k", None):
+                with self.subTest(window=window):
+                    spec = {"chair": "a", "room_mcp": {"url": "http://127.0.0.1:8787/mcp"}, "stream": True, "generation": 1,
+                            "model": PINNED.model, **({"autocompact": window} if window else {})}
+                    out = spawn.stream_launch(spec, claude="claude", python="py", wallaby={"command": "w"}, chairs=d)
+                    env = json.loads(pathlib.Path(out["echo"]["files"]["settings"]).read_text(encoding="utf-8"))["env"]
+                    if window:
+                        self.assertEqual(out["argv"][out["argv"].index("--autocompact") + 1], window)
+                        self.assertEqual(env[self.NAME], "950000")
+                    else:
+                        self.assertNotIn("--autocompact", out["argv"])
+                        self.assertNotIn(self.NAME, env)
+
+    def test_the_value_matches_the_flag_for_every_window_the_grammar_takes(self):
+        for n in (1, 100, 164, 950, 9999):
+            with self.subTest(n=n):
+                self.assertEqual(self.env(f"{n}k")[self.NAME], str(n * 1000))
 
 
 if __name__ == "__main__":

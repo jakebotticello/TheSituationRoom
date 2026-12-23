@@ -41,6 +41,15 @@ def _person(ctx, what):
         raise model.CodeboardError("forbidden", f"only a person {what} a share")
 
 
+def _fits(size):
+    if size > MAX_PAYLOAD:
+        raise model.CodeboardError("invalid", "this board is too large to share")
+
+
+def _json(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
 def _answer(status, kind, body, **more):
     return status, kind, body, {**HEADERS, **more}
 
@@ -63,13 +72,18 @@ class Shares:
         def prepare():
             record = self.boards.get(ctx, {"boardId": args["boardId"], "version": args["version"]})["record"]
             excerpts, assets, missing = self.transfer.collect(ctx, record["document"])
-            payload = json.dumps(
-                {"boardVersion": record["version"], "savedAt": record["at"], "document": record["document"],
-                 "excerpts": excerpts, "missing": missing,
-                 "assets": [{"asset": meta, "base64": base64.b64encode(data).decode("ascii")} for meta, data in assets]},
-                separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            if len(payload) > MAX_PAYLOAD:
-                raise model.CodeboardError("invalid", "this board is too large to share")
+            _fits(sum(4 * ((len(data) + 2) // 3) for _, data in assets))       # the base64 alone, before any is made
+            # The images go into the one buffer as base64 bytes; "assets" is last, so its "]}" is cut off and written again.
+            payload = bytearray(_json({"boardVersion": record["version"], "savedAt": record["at"],
+                                       "document": record["document"], "excerpts": excerpts, "missing": missing,
+                                       "assets": []}))
+            del payload[-2:]
+            for index, (meta, data) in enumerate(assets):
+                payload += (b',{"asset":' if index else b'{"asset":') + _json(meta) + b',"base64":"'
+                payload += base64.b64encode(data)
+                payload += b'"}'
+            payload += b"]}"
+            _fits(len(payload))
             share = {"id": secrets.token_hex(16), "boardId": args["boardId"], "version": args["version"],
                      "at": utc_now()}
 

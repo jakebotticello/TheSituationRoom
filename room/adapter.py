@@ -17,7 +17,7 @@ import dataclasses
 import json
 import os
 
-from . import config, roomconfig, shim, spawn, steward
+from . import chair_tmp, config, roomconfig, shim, spawn, steward
 from . import roles as role_table
 from .transcript import TranscriptTailer, transcript_path
 
@@ -45,6 +45,12 @@ class AdapterError(Exception):
 class Unsupported(AdapterError):
     def __init__(self, detail):
         super().__init__(detail, status=501)
+
+
+def chair_temp(req, root=None):
+    """The chair's own temp root for THIS spawn (room/chair_tmp.py): {"root", "env"}, or {"skipped": why}. Never raises, so a root that
+    cannot be made never stops a launch; the echo names the skip. `root` is the chairs root (None: the live one)."""
+    return chair_tmp.prepare(root or config.CHAIRS_ROOT, req.chair, req.generation)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -290,6 +296,11 @@ class ClaudeAdapter:
         model = self.model_of(req.chair)
         if model:
             spec["model"] = model
+        temp = chair_temp(req, self.root)
+        if "env" in temp:
+            spec["temp_env"] = temp["env"]
+        else:
+            spec["temp_skipped"] = temp["skipped"]
         return spec
 
     def deliver(self, handle, text):

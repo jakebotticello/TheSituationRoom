@@ -110,9 +110,10 @@ class FailingIds(unittest.TestCase):
             mod.RECEIPTS = pathlib.Path(out)
             nonce = "ab" * 16
             with mock.patch.dict(os.environ, {"SEAM_RUN_ID": nonce}):
-                mod.write_receipt(many, True, ("h" * 40, {}))
+                mod.write_receipt(many, True, ("h" * 40, {}), "2026-12-12T00:00:00+00:00")
             row = json.loads((pathlib.Path(out) / f"{nonce}.json").read_text(encoding="utf-8"))
         self.assertEqual((row["failed"], row["failures"]), (mod.failing_ids(many), 60))
+        self.assertEqual(row["started_at"], "2026-12-12T00:00:00+00:00")
 
 
 class Roots(unittest.TestCase):

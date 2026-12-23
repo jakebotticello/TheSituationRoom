@@ -558,6 +558,47 @@ class PipelineItemCall(unittest.TestCase):
                     self.assertEqual(self.resolved(command), "in_tree")
                     self.assertEqual(self.evaluate(command)["disposition"], "allow")
 
+    def test_the_leaf_name_interpolation_is_judged_with_no_ask(self):
+        """P54-6 (room:1483900): `$($_.Path | Split-Path -Leaf)` joins the item interpolations, so the hash-and-name formatter is data,
+        and the `|` inside the string survives the word split. The path operand is still judged: the string only stops being one."""
+        for command in ('Get-FileHash a.py | ForEach-Object { "$($_.Hash.ToLower()) $($_.Path | Split-Path -Leaf)" }',
+                        'Get-FileHash a.py, b.py | % { "$($_.Hash.Substring(0,16)) $($_.Path | Split-Path -Leaf)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Path | Split-Path -Leaf)" }',
+                        # P54-7 (room:1499981..1500216): the same fragment spelled verb first, as the Validator writes it
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Hash) $(Split-Path $_.Path -Leaf)" }',
+                        'Get-FileHash a.py, b.py | % { "$($_.Hash.Substring(0,8)) $(Split-Path $_.Path -Leaf)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$(Split-Path $_.Path -Leaf)" }'):
+            for self.held in ((), ("ENG",)):
+                with self.subTest(command=command, held=self.held):
+                    self.assertEqual(self.resolved(command), "in_tree")
+                    self.assertEqual(self.evaluate(command)["disposition"], "allow")
+
+    def test_the_leaf_name_interpolation_does_not_hide_a_path_or_another_verb(self):
+        here = self.cwd.replace("\\", "/")
+        for command in ('Get-FileHash a.py | ForEach-Object { "$($_.Path | Split-Path -Parent)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Path | Split-Path -Leaf -Extra)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Name | Split-Path -Leaf)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Path | Set-Content x)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Path | Split-Path -Leaf; calc)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Path | Split-Path -Leaf | calc)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Path | Split-Path -Leaf) $x" }',
+                        'Get-FileHash a.py | ForEach-Object { Get-Content "$($_.Path | Split-Path -Leaf)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$($_.Path | Split-Path -Leaf)" ; Remove-Item x }',
+                        'Get-FileHash a.py | Format-List "$($_.Path | Split-Path -Leaf)"',
+                        f'Get-FileHash {here}/../state/room.token | ForEach-Object {{ "$($_.Path | Split-Path -Leaf)" }}',
+                        # P54-7: the verb-first spelling hides nothing either
+                        'Get-FileHash a.py | ForEach-Object { "$(Split-Path $_.Path -Parent)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$(Split-Path $_.Path -Leaf -Resolve)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$(Split-Path $_.Name -Leaf)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$(Split-Path $_.Path -Leaf; calc)" }',
+                        'Get-FileHash a.py | ForEach-Object { "$(Split-Path $_.Path -Leaf) $x" }',
+                        'Get-FileHash a.py | ForEach-Object { Get-Content "$(Split-Path $_.Path -Leaf)" }',
+                        'Get-FileHash a.py | Format-List "$(Split-Path $_.Path -Leaf)"',
+                        f'Get-FileHash {here}/../state/room.token | ForEach-Object {{ "$(Split-Path $_.Path -Leaf)" }}'):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.resolved(command), "in_tree")
+                self.assertNotEqual(self.evaluate(command)["disposition"], "allow")
+
     def test_an_interpolated_string_used_as_an_operand_still_asks(self):
         """The string is data only as the whole body: as an argument, a command, an assignment or one of two statements it is judged."""
         here = self.cwd.replace("\\", "/")

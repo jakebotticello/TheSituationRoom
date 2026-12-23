@@ -193,7 +193,7 @@ class Rules:
         for rule_id, row in self._rows().items():
             if row.get("state") != "pending" or row.get("room") != self.room:
                 continue
-            ask = self.store.events.get(row["ask"])
+            ask = self.store.get(row["ask"])
             first = desk.answered(self.log.answers_of(row["ask"]), ask) if ask else None
             if first is not None and not (first.get("meta") or {}).get("prune_rule"):
                 self.answer(rule_id, first.get("from") == "jake" and (first.get("meta") or {}).get("disposition") == "approve", "desk")

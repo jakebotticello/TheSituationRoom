@@ -5,7 +5,7 @@
         checkout(ctx, repo) -> str                 P52-3's Source.checkout
         head(ctx) -> Rev                           P52-3's Targets.head
     handlers() -> {"lsp.status", "lsp.query"}
-    sweep()    retire the servers nobody has asked for a while
+    sweep()    drop the slots nobody has asked for a while, retiring their servers
     close()    retire every server and start no more
 
 A server reads the checkout on disk, not the revision asked about. So it answers for a file only when the checkout's copy
@@ -18,8 +18,8 @@ files is neither compared with the revision nor passed through the source servic
 `lsp.status` reports compares commits only, so uncommitted edits do not show there.
 
 One server per (checkout, language), started on the first question, one question at a time, in its own kill-on-close
-Windows job: retiring it ends everything it started. A server that fails to start, stops answering or ends is retired
-and reported failed until one starts again.
+Windows job: retiring it ends everything it started. A server that fails to start, stops answering, ends or piles up
+unread replies is retired and reported failed until one starts again or sweep() drops its long-unused slot.
 """
 import contextlib
 import json
@@ -41,6 +41,7 @@ FIRST_S = 120                                       # a fresh server's first que
 HOVER_NOTE = "hover text comes from the checkout on disk and may not match this revision for names declared elsewhere"
 SERVERS = 4
 MESSAGE_BYTES = 8 << 20
+REPLY_FRAMES = 2
 FILE_BYTES = MESSAGE_BYTES // 2
 LOCATIONS, FILES, SYMBOLS, HOVER_CHARS, STDERR_BYTES = 200, 100, 2000, 8000, 2000
 # The child's whole environment: these, copied when present, and ENV_SET. No PATH.
@@ -194,6 +195,11 @@ class Server:
                 if not isinstance(message, dict) or not isinstance(message.get("error") or {}, dict):
                     raise ValueError("not a JSON-RPC message")
                 if "method" not in message:
+                    if self._replies.qsize() >= REPLY_FRAMES:   # only this thread adds, so the check cannot be outrun
+                        with self._replies.mutex:
+                            self._replies.queue.clear()         # the server is retired: nobody can use these
+                        why = f"sent more than {REPLY_FRAMES} unread replies and was retired"
+                        break
                     self._replies.put(message)
                 elif "id" in message:                       # the server asking us; notifications are dropped
                     self._send({"id": message["id"], "result": self._reply(message)})
@@ -383,12 +389,15 @@ class LanguageServices:
         return server
 
     def sweep(self):
+        now = self.clock()
         with self._lock:
             old = []
-            for slot in self._slots.values():
-                if slot.server and not slot.users and self.clock() - slot.used > IDLE_S:
-                    old.append(slot.server)
-                    slot.server = None
+            for key, slot in list(self._slots.items()):
+                if not slot.users and not slot.starting and now - slot.used > IDLE_S:
+                    if slot.server:
+                        old.append(slot.server)
+                        slot.server = None
+                    del self._slots[key]
         for server in old:
             server.kill("was retired after being idle")
 

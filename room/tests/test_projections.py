@@ -4,12 +4,13 @@ are kept here, verbatim from before the change, as the oracles.
 
     python -m unittest room.tests.test_projections
 """
+import bisect
 import pathlib
 import tempfile
 import unittest
 from unittest import mock
 
-from room import batches, bridge, db, projections, roomconfig
+from room import batches, bridge, clock, db, foldcodec, projections, prompts, roomconfig
 from room.store import Store
 
 ARC = "T_arc"
@@ -320,18 +321,152 @@ class Equivalence(unittest.TestCase):
         self.assertEqual(projections.twins(self.store).get("z.md"), "room:98")
 
     def test_codex_turn_progress_reads_items_and_completions_without_walking_them(self):
+        def alive(turn):
+            return any(turn in batches._fold(self.store, kind, make).turns.get("c3", ())
+                       for kind, make in (("item", batches._Items), ("turn", batches._Completed)))
+
         self.system("c3", "item", turn="t1", item="userMessage")
         self.system("c3", "turn", turn="t1", status="started")
         for turn in ("t1", "t2"):
-            self.assertEqual((("c3", turn) in batches._fold(self.store, "item", batches._Items).turns
-                              or ("c3", turn) in batches._fold(self.store, "turn", batches._Completed).turns),
-                             scan_alive(self.store, "c3", turn), turn)
+            self.assertEqual(alive(turn), scan_alive(self.store, "c3", turn), turn)
         self.system("c3", "item", turn="t1", item="agentMessage")
         self.system("c3", "turn", turn="t2", status="completed")
         for turn in ("t1", "t2", "t3"):
-            self.assertEqual((("c3", turn) in batches._fold(self.store, "item", batches._Items).turns
-                              or ("c3", turn) in batches._fold(self.store, "turn", batches._Completed).turns),
-                             scan_alive(self.store, "c3", turn), turn)
+            self.assertEqual(alive(turn), scan_alive(self.store, "c3", turn), turn)
+
+    def test_a_closed_batch_stays_closed_after_a_late_sent_a_late_receipt_and_a_replay(self):
+        self.say(["c1"], "one", kind="order")
+        got = batches.make(self.store, self.log, "c1", ARC, SEATED, 1, "S1", "wake")
+        self.assertTrue(batches.ack(self.store, self.log, "c1", ARC, 1, "S1", got["batch_id"]))
+        batches.sent(self.store, self.log, "c1", ARC, 1, "S1", got["batch_id"], "t1")
+        self.assertFalse(batches.receipt(self.store, self.log, "c1", ARC, 1, "S1", got["batch_id"], "accepted", "queued", "src"))
+        fresh = Store()
+        for e in self.log.since(0):
+            fresh.upsert_event(e)
+        for store in (self.store, fresh):
+            self.assertTrue(batches._is_closed(store, got["batch_id"]))
+            self.assertIsNone(batches._open(store, "c1", 1, "S1"))
+
+    def test_closed_ids_answer_as_the_set_of_ids_added_would(self):
+        word = batches.CLOSED_WORD
+        added = [f"room:{n}" for n in (0, 1, word - 1, word, word + 1, 5 * word + 3, 10_000_000)]
+        added += ["room:007", "room:x", "relay-9", None]        # not `room:<canonical n>`: kept whole
+        fold = batches._Closed(Store())
+        for batch_id in added + ["room:1"]:                     # and a repeat
+            fold.add({"meta": {"batch_id": batch_id}})
+        never = ["room:2", "room:7", f"room:{word - 2}", f"room:{2 * word}", "room:00", "room:01", "room:", "1", ""]
+        self.assertEqual([i for i in added + never if fold.has(i)], added)
+
+    def test_delivered_and_woke_ids_answer_as_the_set_added_would_after_a_replay_and_a_restore(self):
+        added = ["room:900", "room:5", "room:40", "m1", "room:007", f"room:{2 ** 63}"]
+        never = ["room:6", "room:7", "room:901", "room:00", "room:", "never"]
+        for refs in (added[:2], added[2:], added[:1]):                    # out of order, odd ids, and a repeat
+            self.system("c1", "delivered", refs=refs, via="inbox", reader_generation=1)
+            self.system("c1", "woke", refs=refs)
+        fresh = Store()
+        for e in self.log.since(0):
+            fresh.upsert_event(e)
+        for store in (self.store, fresh):
+            for held in (projections.delivered(store, "c1"), projections.woken(store, "c1")):
+                self.assertEqual([i for i in added + never if i in held], added)
+            self.assertEqual(sum(map(len, projections.delivered(store, "c1").sets)), len(added))
+        for name, make in (("delivered", projections._Delivered), ("woke", projections._Woken)):
+            state = vars(projections.fold(fresh, name, ("event", name), make))
+            restored = make(Store())
+            vars(restored).update(foldcodec.load(foldcodec.dump(state)))
+            self.assertEqual(vars(restored), state, name)
+            restored.add({"kind": "system", "refs": ["room:6"],           # a tail row lands on the restored arrays
+                          "meta": {"chair": "c1", "via": "inbox", "reader_generation": 1}})
+            self.assertNotEqual(foldcodec.digest(vars(restored)), foldcodec.digest(state), name)
+
+    def test_an_insert_between_the_search_and_the_read_does_not_hide_an_id(self):
+        held, real = projections._new_ids(), bisect.bisect_left
+        projections._add_ids(held, [5, 9], [])
+
+        def racing(a, n):
+            at = real(a, n)
+            if len(a) == 2:
+                a.insert(0, 1)
+            return at
+        with mock.patch.object(projections.bisect, "bisect_left", racing):
+            self.assertIn("room:9", projections.IdSet(held))
+        del held[0][0]
+        with mock.patch.object(projections.bisect, "bisect_left", racing):
+            self.assertIn("room:9", projections.IdView([projections.IdSet(held)]))
+
+    def test_a_view_answers_as_the_union_of_its_sets_and_parses_the_id_once(self):
+        sets = []
+        for numbers, odd in (([1, 4], ["a"]), ([2], []), ([9], ["room:007"])):
+            held = projections._new_ids()
+            projections._add_ids(held, numbers, odd)
+            sets.append(projections.IdSet(held))
+        view, asked = projections.IdView(sets), [f"room:{n}" for n in range(11)] + ["a", "b", "room:007", "room:01", 9, None]
+        self.assertEqual([i in view for i in asked], [any(i in s for s in sets) for i in asked])
+        with mock.patch.object(projections, "_number", wraps=projections._number) as parse:
+            self.assertNotIn("room:100", view)
+        self.assertEqual(parse.call_count, 1)
+
+    def test_a_floored_walk_passes_over_older_and_untimed_records_before_asking_about_them(self):
+        store = Store()
+        state = store.register_fold("mail", ("mail",), projections._Mail)
+        at = lambda second: f"2026-12-05T13:25:{second:02d}Z"
+        floors = {"c1": bridge.epoch_of({"ts": at(10)}), "room": bridge.epoch_of({"ts": at(30)})}
+        rows = (("room:1", 5, ["c1"]), ("room:2", 10, ["c1"]), ("room:3", 20, ["room", "c1"]),
+                ("room:4", None, ["c1"]), ("room:5", 40, ["room"]), ("room:6", 25, ["room"]))
+        for eid, second, to in rows:                                    # the even ids are hot, the odd ones cold
+            row = ev(eid, ts=None if second is None else at(second), to=to)
+            state.add(row)
+            if int(eid[5:]) % 2 == 0:
+                store.events[eid] = row
+        for first in ("c1", "room"):     # the walk goes in the groups' insertion order: `room` first proves a skip marks nothing
+            state.groups = dict(sorted(state.groups.items(), key=lambda item: item[0][0] != first))
+            self.assertEqual(next(iter(state.groups))[0], first)
+            asked = []
+            with mock.patch.object(store, "first_sight", side_effect=lambda i: i), \
+                    mock.patch.object(store, "get_many", side_effect=lambda ids: {i: ev(i) for i in ids}):
+                got = projections.mail_where(store, lambda a, arc: a in ("c1", "room"),
+                                             lambda address, eid, when: asked.append(eid) or True, floors.get)
+            self.assertEqual([e["id"] for e in got], ["room:2", "room:3", "room:5"])
+            self.assertEqual(sorted(asked), ["room:3", "room:5"])
+
+    def test_injections_and_their_outcomes_answer_as_the_whole_records_would_after_a_replay_and_a_restore(self):
+        sha = "0a" * 32
+        shas = [sha, None, "0A" * 32, "0a" * 31, "zz" * 32, sha]           # only an exact lowercase sha256 packs
+        typed = [self.system("c1", "inject", session_id="S1", sha256=s) for s in shas]
+        self.system("c1", "inject", session_id="S2", sha256=sha)
+        want = [{"id": e["id"], "row": e["source"]["rowid"], "t": clock.epoch(e["ts"]), "sha": s, "outcome": None}
+                for e, s in zip(typed, shas)]
+        ids, outcomes = [e["id"] for e in typed] + ["room:007", "x", None], {}
+        for inj, outcome in [(ids[1], "error"), (ids[0], "ok"), (ids[1], "ok"), (ids[2], "ok"), (ids[2], "lost"),
+                             (ids[3], None), (ids[3], "error"), (ids[0], "ok"), ("room:007", "ok"), ("x", "error"), (None, "ok")]:
+            self.system("c1", "inject_done", inj=inj, outcome=outcome)
+            outcomes[inj] = outcome
+        for w in want:
+            w["outcome"] = outcomes.get(w["id"])
+        fresh = Store()
+        for e in self.log.since(0):
+            fresh.upsert_event(e)
+        for store in (self.store, fresh):
+            self.assertEqual(prompts.Tailer(self.log, store, ARC)._injects("S1"), want)
+        done = projections.fold(fresh, "inject_done", ("event", "inject_done"), projections._InjectDone)
+        restored = projections._InjectDone(Store())
+        vars(restored).update(foldcodec.load(foldcodec.dump(vars(done))))
+        for held in (done, restored):
+            self.assertEqual([held.get(i) for i in ids], [outcomes.get(i) for i in ids])
+        self.assertEqual(foldcodec.digest(vars(restored)), foldcodec.digest(vars(done)))
+
+    def test_the_packed_mail_groups_ask_keep_for_the_ids_and_epochs_the_events_carry(self):
+        store = Store()
+        state = store.register_fold("mail", ("mail",), projections._Mail)
+        rows = [("room:5", "2026-12-05T13:25:09Z"), ("m1", "2026-12-05T13:25:10Z"), ("room:007", None),
+                ("room:9", "not a time"), ("room:11", ["unhashable"]), (f"room:{2 ** 63}", "2026-12-05T13:25:11Z"),
+                ("room:6", "2026-12-05T13:25:09+00:00"), ("x", "2026-12-05T13:25:12Z")]    # an offset: the strict parse refuses it
+        for eid, ts in rows:                                            # folded, never upserted: every one is cold
+            state.add({"id": eid, "ts": ts, "to": ["c1", "@ENG"], "arc": ARC})
+        for address in ("c1", "@ENG"):
+            asked = []
+            projections.mail_where(store, lambda a, arc: a == address, lambda *a: asked.append(a) or False)
+            self.assertEqual(asked, [(address, eid, bridge.epoch_of({"ts": ts})) for eid, ts in rows])
 
     def test_a_replayed_store_projects_what_the_live_one_did(self):
         self.say(["c1"], "one", kind="order")

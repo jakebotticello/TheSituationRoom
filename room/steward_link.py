@@ -43,7 +43,8 @@ READ_ENDPOINTS = ("brief", "state", "read", "overrule_preview")
 READ_TIMEOUT_S = 15
 LIFECYCLE_TIMEOUT_S = {"start": 480, "restart": 60, "stop": 480, "status": 20, "hide": 20, "configure": 20,
                        "unregister": 120, "create": 120, "move_home": 600, "move_home_undo": 600,
-                       "create_status": 20, "gh_account": 45, "accounts": 20, "creates": 20, "discard": 180, "resume": 120}   # a stop (P46-23) is the seat drain (up to 180 s), the task stop, the seat reap and the six-check proof: not a worst-case bound, past it the receipt stays pending; creates lists and reads at most the records folder (P46-22); resume re-runs the create's own steps in the call, as create does (the watcher's wait is off the call); create_status reads one record file; gh_account is one gh call (gh_remote's 30 s ceiling plus the hop); accounts is one broker read (CALL_TIMEOUT_S 5 plus the hop); a discard is the eligibility reads plus unregister (120); the switchboard answers a restart only after its helper launches (two PowerShell calls); a start waits for the bind (room_tasks.START_TIMEOUT_S 420 + 60); a move_home is stop + proof + migrate + that start (~520 s healthy-slow, not a worst-case bound: an extreme path may answer unknown); a registry write is one file; unregister reads the task first; a create may scaffold a project and ensures a task
+                       "create_status": 20, "gh_account": 45, "accounts": 20, "creates": 20, "discard": 180, "resume": 120,
+                       "mode": 30}   # a mode (P23-267) is one identity proof and one link call (BUDGETS["mode"] 15) in the call; a stop (P46-23) is the seat drain (up to 180 s), the task stop, the seat reap and the six-check proof: not a worst-case bound, past it the receipt stays pending; creates lists and reads at most the records folder (P46-22); resume re-runs the create's own steps in the call, as create does (the watcher's wait is off the call); create_status reads one record file; gh_account is one gh call (gh_remote's 30 s ceiling plus the hop); accounts is one broker read (CALL_TIMEOUT_S 5 plus the hop); a discard is the eligibility reads plus unregister (120); the switchboard answers a restart only after its helper launches (two PowerShell calls); a start waits for the bind (room_tasks.START_TIMEOUT_S 420 + 60); a move_home is stop + proof + migrate + that start (~520 s healthy-slow, not a worst-case bound: an extreme path may answer unknown); a registry write is one file; unregister reads the task first; a create may scaffold a project and ensures a task
 ROOM_PATH = "/api/steward/room"
 COMPLETIONS = ("ok", "pending", "failed", "superseded", "unknown")      # a restart's completion verdict (switchboard_steward.completion)
 SWITCHBOARD_PATHS = (ROOM_PATH,)      # the only switchboard routes a room presents its own credential to
@@ -60,11 +61,14 @@ ENDPOINTS = {"brief": ("GET", "/api/steward/brief"), "state": ("GET", "/api/stew
 # S6b: a push builds a bundle (up to a minute) and waits on the broker's durable acknowledgment (10 s); a remote head read waits on one git ls-remote.
 # S7b: a git op runs under steward_gitops.TIMEOUT_S (120 s) after a repo read, so its budget outlasts both
 BUDGETS = {"push": 90, "remote": 30, "git": 150, "seat_op": 120,      # seat_op (P37-21): a start or recover spawns synchronously; a timeout may have acted, never replayed
-           "push_decide": 30}                                           # G137 P3: one approval_decide through the room's push client (a response-stage budget, not a deadline)
+           "push_decide": 30,                                           # G137 P3: one approval_decide through the room's push client (a response-stage budget, not a deadline)
+           "mode": 15}                                                  # P23-267: one Mode.set, a file write under the room's own lock
 # G137 P3: the owner's Approve/Deny on a room's push request. NOT in ENDPOINTS: only decide() reaches it (through call's private `_route`), so no
 # MCP tool, Stew endpoint name or generic caller can name it. The target serves it behind the same link bearer as every /api/steward route.
 DECIDE_PATH = "/api/steward/push_decide"
 DECIDE_ACTIONS = ("approve", "deny")
+# P23-267: the Steward's room_lifecycle op=mode. Like DECIDE_PATH it is NOT in ENDPOINTS: only set_mode() reaches it, so no generic caller names it.
+MODE_PATH = "/api/steward/mode"
 RECOVER_PATH = "/api/steward/recover_seat"
 PROVE_CALL, PROVE_EVENT = "/api/steward/prove_call", "/api/steward/prove_event"      # attest.py's challenge routes, one per direction
 CHAIR = roomconfig.CHAIR_ID             # the room's one chair grammar
@@ -84,9 +88,10 @@ class StewardLinkError(RuntimeError):
     refused (nothing was sent), timeout (no answer inside the named stage's budget: a switchboard forward that may still be running, or a
     call's identity probe or response) or unknown (steward_recover's request was sent and no answer came, so it may have acted)."""
 
-    def __init__(self, kind, message):
+    def __init__(self, kind, message, maybe_sent=False):
         super().__init__(message)
         self.kind = kind
+        self.maybe_sent = maybe_sent      # True only where the request had begun to leave: the far side may have acted (P23-267)
 
 
 def _steward():
@@ -386,8 +391,8 @@ def _call(room_id, endpoint, body, receipt_id, state_dir, stamps, began, route=N
         if _timed_out(exc.cause):
             raise StewardLinkError("timeout", f"room {room_id} gave no answer within {budget} s ({endpoint} response); " + (
                 "a read, nothing was changed" if endpoint in (*READ_ENDPOINTS, "remote") else
-                "the request was sent and may have acted, never replayed automatically")) from None
-        raise StewardLinkError("unreachable", f"room {room_id} did not answer (the request had begun to leave)") from None
+                "the request was sent and may have acted, never replayed automatically"), maybe_sent=True) from None
+        raise StewardLinkError("unreachable", f"room {room_id} did not answer (the request had begun to leave)", maybe_sent=True) from None
     del stamps["error_stage"]
     try:
         parsed = json.loads(raw)
@@ -405,6 +410,20 @@ def decide(room_id, request, action, receipt_id=None):
     if not (isinstance(request, str) and RECEIPT_ID.fullmatch(request)):
         raise StewardLinkError("refused", "the request id is 32 lowercase hex")
     return call(room_id, "push_decide", {"request": request, "action": action}, receipt_id, _route=("POST", DECIDE_PATH))
+
+
+def set_mode(room_id, mode, receipt_id):
+    """P23-267: ask one linked room to set its OWN mode (live, away or dormant) over its link, to the fixed MODE_PATH. -> (status, parsed json,
+    receipt_id) as call. The room writes through Mode.set, so its lock, `mode` event and SSE are the ones a local change has; the Steward writes
+    nothing in that room's home. An unknown mode or receipt id is refused here, before any token is read. A timeout may have acted: never replayed."""
+    from . import mode as room_mode
+    try:
+        room_mode.check(mode)
+    except ValueError as exc:
+        raise StewardLinkError("refused", str(exc)) from None
+    if not (isinstance(receipt_id, str) and RECEIPT_ID.fullmatch(receipt_id)):
+        raise StewardLinkError("refused", "the receipt id is 32 lowercase hex")
+    return call(room_id, "mode", {"mode": mode}, receipt_id, _route=("POST", MODE_PATH))
 
 
 def _since(began):

@@ -1,6 +1,7 @@
 """P52-4: the semantic adapter. Coverage comes from the raw comparison whatever the worker does; the end-to-end cases run
 the real worker and grammars."""
 import difflib
+import json
 import os
 import pathlib
 import shutil
@@ -183,6 +184,22 @@ class Worker(unittest.TestCase):
     def test_an_answer_too_deep_to_read_leaves_every_file_raw_with_a_reason(self):
         result = compare(two_files(), **self.fake("process.stdout.write('['.repeat(200000) + '\\n');\n"))
         self.assertEqual(self.modes(result), [("raw", "the structural worker answered something unreadable")] * 2)
+
+    def test_the_request_reaches_the_worker_as_raw_utf8_not_escapes(self):
+        """G5: ensure_ascii=True made each non-ASCII char 6-12 bytes of \\u escape and a 16 Mi-char request ~96 MiB."""
+        text = "名前 = 'ü'  # 🙂\n"
+        sent = []
+
+        def converse(this, proc, payload, stop, take):
+            sent.append(payload)
+
+        with mock.patch.object(semantic.Semantic, "_converse", autospec=True, side_effect=converse):
+            semantic.Semantic(None, None, **self.fake("process.exit(0);\n")).index([{"path": "a.py", "text": text}])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(json.loads(sent[0].decode("utf-8"))["files"][0]["text"], text)
+        for raw in ("名前", "ü", "🙂"):
+            self.assertIn(raw.encode("utf-8"), sent[0])
+        self.assertNotIn(b"\\u", sent[0])
 
     def test_only_what_is_sent_counts_against_the_size_budget(self):
         runtime = self.fake("process.exit(0);\n")

@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from . import coderef, registry
+from . import coderef, parked, registry
 
 
 SCRIPT = pathlib.Path(__file__).resolve().with_name("room_tasks.ps1")
@@ -253,6 +253,20 @@ def exclusive(room_id):
         lock.release()
 
 
+def refuse_if_parked(room_id, verb):
+    """P55-9: the lifecycle guard, called as the first line inside a verb's own `exclusive` scope, before any side effect. A restart (or a
+    move) of a parked room would Enable and Start its Disabled task and wake it with the marker left behind, so each refuses by name and
+    names Wake. Only Start is Wake and is not guarded. A room that answers its port is up whatever its marker says, so a stale marker never
+    refuses; a marker that is there but will not read refuses (a guard that cannot tell does not pass); a status read that fails raises."""
+    entry = registry.get(room_id)
+    marker, why = parked.read(entry)
+    if marker is None and why is None:
+        return
+    if status(room_id).get("up") is True:
+        return
+    raise RoomTaskError(parked.refusal(entry, False, verb))
+
+
 def activation_preflight(room_id):
     """Read-only: require an idle registered room with its installed task action before selecting software."""
     with exclusive(room_id):
@@ -267,6 +281,7 @@ def launch_restart(room_id, expected_sha=None):
     if expected_sha is not None and (not isinstance(expected_sha, str) or not coderef.SHA.fullmatch(expected_sha)):
         raise RoomTaskError("activation expected SHA must be one full commit SHA")
     with exclusive(room_id):
+        refuse_if_parked(room_id, "restart it")
         if _run("helper_state", room_id).get("running"):         # before the receipt: a refused restart changes nothing
             raise RoomTaskError(f"restart helper for room {room_id} is already running")
         op_id, now = uuid.uuid4().hex, time.time()
@@ -341,6 +356,7 @@ def cli_restart(room_id, rotate_token=False):
     refusal, the superseded refusal and the lifecycle census that protect, and a stale receipt alone proves nothing.
     `rotate_token` clears the R3 marker after the refusals and before the receipt, so a refused restart changes nothing."""
     with exclusive(room_id):
+        refuse_if_parked(room_id, "restart it")
         if _run("helper_state", room_id).get("running"):
             raise RoomTaskError(f"restart helper for room {room_id} is already running")
         cleared = clear_r3_marker(room_id) if rotate_token else None

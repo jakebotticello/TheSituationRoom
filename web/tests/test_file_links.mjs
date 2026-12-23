@@ -1,7 +1,7 @@
 // oc#184, links in chat, on fixture bytes and a real browser. md() turns a web address into a new-tab link and a local drive
 // path into a file link; a click on a file link POSTs the path and shows the daemon's answer beside it. A refusal shows in the daemon's own
 // words. Fenced code stays unlinked. Run against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1   (in the worktree root)
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_file_links.mjs http://127.0.0.1:8799/web/index.html?fixtures=1 <cdp port>
 import {record} from "../tools/testboard.mjs";
 import {CDP_PORT} from "./cdp_port.mjs";
@@ -27,6 +27,9 @@ await send("Network.enable");
 await send("Network.setCacheDisabled", {cacheDisabled: true});   // the bytes under test, never a cached module from an earlier run
 await send("Page.navigate", {url: base});
 for (let i = 0; i < 40; i++) { if (await ev(`import('/web/room.js').then(({room}) => Boolean(room.state && room.arc))`)) break; await sleep(250); }
+// The page's first render is one synchronous block of 200 to 600 ms in the page's own thread, and it can land after room.state exists. A click made
+// before it has its 200 ms fixture timer held behind it, so the fixed sleeps below read an unpainted note. Two animation frames mean it has run.
+await ev(`new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 3000); })`);
 try {
   await ev(`import('/web/room.js').then(({md}) => {
     const d = document.createElement('div'); d.id = 'linktest';

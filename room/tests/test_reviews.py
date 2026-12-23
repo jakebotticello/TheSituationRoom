@@ -1,9 +1,7 @@
-"""The cockpit's Reviews card (oc room:7596, cxu room:7592): /api/state `reviews`, projected from the room's own review
-events. The old Fable hook's ledger (claude-hooks) is not read at all (oc#210 step 6).
+"""The room's own review records: what is still due, replayed from the room's `review` events.
 
     python -m unittest room.tests.test_reviews
 """
-import os
 import pathlib
 import tempfile
 import unittest
@@ -13,77 +11,11 @@ from room.store import Store
 
 ARC = "HARNESS_tsar"
 
-
-class Card(unittest.TestCase):
-    def poll_once(self, store, arc=ARC):
-        """One tick of the daemon's own poller (__main__.poller), not pass_ alone: the error it records is the one the
-        cockpit shows (Fable F2)."""
-        import threading
-        from room.__main__ import poller
-        stop = threading.Event()
-
-        def once():
-            try:
-                reviews.pass_(store, arc)
-            finally:
-                stop.set()
-        poller("reviews", 0.01, once, store, stop)
-
-    EMPTY = {"source": "room", "last_activity": None, "due": [], "completed": []}
-
-    def test_the_room_state_carries_it_and_only_a_projection_failure_makes_it_null(self):
-        store = Store()
-        self.assertIsNone(store.state()["reviews"], "unread: null, and the cockpit shows its unavailable fallback")
-        self.poll_once(store)
-        self.assertEqual(store.state()["reviews"], self.EMPTY)
-        real = reviews.project
-        reviews.project = lambda *a: 1 / 0
-        try:
-            self.poll_once(store)
-        finally:
-            reviews.project = real
-        self.assertIsNone(store.state()["reviews"])
-        self.assertIn("ReviewsError", store.state()["errors"]["reviews"]["detail"], "the banner says why")
-        self.poll_once(store)
-        self.assertNotIn("reviews", store.state()["errors"], "a good pass clears it")
-
-    def test_a_change_is_published_live_and_an_unchanged_pass_is_not(self):
-        store = Store()
-        sub = store.subscribe()
-        reviews.pass_(store, ARC)
-        self.assertEqual(sub.get_nowait(), ("reviews", self.EMPTY))
-        self.assertEqual(sub.get_nowait(), ("reviews_by_arc", {ARC: self.EMPTY}))
-        reviews.pass_(store, ARC)
-        self.assertTrue(sub.empty(), "nothing changed, nothing sent")
-
-    def test_another_arcs_poll_does_not_replace_tsars_card(self):
-        store = Store()
-        reviews.pass_(store, "PROJECT_B")
-        state = store.state()
-        self.assertIsNone(state["reviews"], "B's poll does not replace tsar's card")
-        self.assertEqual(state["reviews_by_arc"]["PROJECT_B"], self.EMPTY)
-
-    def test_the_old_hooks_ledger_is_never_opened(self):
-        """oc#210 step 6: the card no longer reads claude-hooks. Any open of a path under the old ledger directory fails."""
-        import builtins
-        from unittest import mock
-        from room import config
-        real, banned = builtins.open, str(config.REVIEWS_DIR).lower()
-
-        def guarded(path, *a, **kw):
-            if isinstance(path, (str, os.PathLike)) and str(path).lower().startswith(banned):
-                raise AssertionError(f"opened the old ledger: {path}")
-            return real(path, *a, **kw)
-        with mock.patch.object(builtins, "open", guarded):
-            reviews.pass_(Store(), ARC)
-        self.assertFalse(hasattr(reviews, "build") or hasattr(reviews, "legacy"))
-
-
 A, B, C = ("a" * 64), ("b" * 64), ("c" * 64)
 
 
 class RoomLifecycle(unittest.TestCase):
-    """oc#72 (cxc2 room:21869, oc room:22847, 22926): the card replayed from the room's own `review` events, written
+    """oc#72 (cxc2 room:21869, oc room:22847, 22926): the due list replayed from the room's own `review` events, written
     through the real MCP tool."""
 
     def setUp(self):
@@ -114,9 +46,21 @@ class RoomLifecycle(unittest.TestCase):
         self.assertEqual(self.due(), [("room/a.py", A)])
         self.assertEqual(self.card()["due"][0]["seat"], "cc6")
         self.call("cc6", op="result", review_id="r1", status="pass", paths=[{"path": "room/a.py", "sha": A}])
-        card = self.card()
-        self.assertEqual((card["due"], [(c["file"], c["status"]) for c in card["completed"]]), ([], [("a.py", "pass")]))
-        self.assertIsNotNone(card["last_activity"])
+        self.assertEqual(self.due(), [])
+
+    def test_op_due_lists_the_due_rows_with_who_owes_them(self):
+        asked = self.call("cc6", op="request", review_id="r1", subject="SOURCE f1", reviewer="cxc2",
+                          paths=[{"path": "room/a.py", "sha": A}, {"path": "room/b.py", "sha": B}])
+        out = self.call("cc1", op="due")
+        self.assertEqual((out["arc"], out["due"]), (ARC, self.card()["due"]), "any chair reads exactly what is replayed")
+        row = out["due"][0]
+        self.assertEqual((row["review_id"], row["path"], row["sha"], row["seat"], row["reviewer"], row["subject"], row["request"]),
+                         ("r1", "room/a.py", A, "cc6", "cxc2", "SOURCE f1", asked["id"]))
+        self.call("cxc2", op="result", review_id="r1", status="pass", paths=[{"path": "room/a.py", "sha": A}])
+        self.assertEqual([d["path"] for d in self.call("cc1", op="due")["due"]], ["room/b.py"])
+        self.refused("cc1", "review_id", op="due", review_id="r1")
+        self.assertEqual(len([e for e in self.store.all_events() if (e.get("meta") or {}).get("event") == "review"]), 2,
+                         "op due records nothing")
 
     def test_old_bytes_never_clear_new_ones_and_a_new_request_reopens(self):
         self.call("cc6", op="request", review_id="r1", paths=[{"path": "room/a.py", "sha": A}])

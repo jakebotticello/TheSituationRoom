@@ -6,6 +6,7 @@ Scratch databases only; no room state.
     python -m unittest room.tests.test_checkpoints
 """
 import contextlib
+import hashlib
 import pathlib
 import tempfile
 import time
@@ -103,6 +104,25 @@ class Equivalence(Case):
         for name in ALL:
             self.assertEqual(foldcodec.digest(foldcodec.load(incremental[name][0])),
                              foldcodec.digest(foldcodec.load(whole[name][0])), name)
+
+    def test_old_version_batch_checkpoints_are_rebuilt_to_what_a_whole_replay_builds(self):
+        pairs = {("c1", "t1")}
+        was = {"batches.batch_acked": (1, {"ids": {"room:1"}}),          # each fold's previous version and shape
+               "batches.item": (2, {"turns": pairs}), "batches.turn": (2, {"turns": pairs})}
+        fill(self.log, 1, 1500)
+        checkpoint(self.log, boot(self.log))
+        for name, (version, state) in was.items():
+            old = foldcodec.dump(state)
+            row = (version, old, hashlib.sha256(old.encode("utf-8")).hexdigest(), name)
+            self.log.transact(lambda tx: tx.run("UPDATE fold_checkpoints SET state_version = ?, state_json = ?, sha256 = ?"
+                                                " WHERE name = ?", row))
+        fill(self.log, 1500, 1600)
+        with ro(self.log) as conn:
+            _, got = checkpoints.build(conn, self.log.checkpoints())
+        replayed = digests(boot(self.log))
+        for name, (version, _) in was.items():
+            self.assertGreater(got[name][1], version, name)
+            self.assertEqual(foldcodec.digest(foldcodec.load(got[name][0])), replayed[name], name)
 
     def test_the_receipts_late_repeat_has_the_same_exact_state_on_each_path(self):
         """Keys repeated after the memory trimmed them: the replay, a live process and a checkpoint all trim after every event, so
@@ -229,6 +249,22 @@ class Shadow(Case):
 
 
 class Writer(Case):
+    def test_idle_pass_reads_only_metadata_and_due_pass_still_loads_the_blobs(self):
+        fill(self.log, 1, 30)
+        store = boot(self.log)
+        checkpoint(self.log, store)
+        now = [time.time()]
+        ck = checkpoints.Checkpointer(self.log, store, clock=lambda: now[0])
+        now[0] += checkpoints.FIRST_DELAY_S + 1
+        with mock.patch.object(self.log, "checkpoints", wraps=self.log.checkpoints) as blobs:
+            self.assertIsNone(ck.pass_())
+            blobs.assert_not_called()
+            with mock.patch.object(checkpoints, "MIN_ROWS", 1):
+                event = ck.pass_()
+            blobs.assert_called_once_with()
+        self.assertEqual(event["meta"]["event"], checkpoints.CHECKPOINT_EVENT)
+        self.assertEqual(set(self.log.checkpoints()), set(ALL))
+
     def test_the_table_is_not_a_numbered_migration_and_keeps_the_newest_two_per_fold(self):
         top = self.log._conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
         self.assertEqual(top, db.SCHEMA_VERSION)
@@ -301,7 +337,7 @@ class Writer(Case):
             self.assertIsInstance(make.STATE_VERSION, int, name)
             foldcodec.load(foldcodec.dump(checkpoints.state_of(checkpoints._fresh(make))))
         self.assertEqual(ALL, ["delivered", "woke", "inject_done", "batches.batch_acked", "batches.item", "batches.turn", "receipts"])
-        self.assertIs(batches._Closed.STATE_VERSION, 1)
+        self.assertIs(batches._Closed.STATE_VERSION, 2)
 
     def test_on_is_refused_in_the_log_and_on_the_status_line_and_runs_shadow(self):
         self.assertEqual([checkpoints.effective(m) for m in ("off", "shadow", "on")], ["off", "shadow", "shadow"])

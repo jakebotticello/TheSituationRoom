@@ -148,15 +148,16 @@ class Checkpointer:
             return True
         if head - min(p[0] for p in prior.values()) >= MIN_ROWS:
             return True
-        made = max(datetime.datetime.fromisoformat(p[4].replace("Z", "+00:00")) for p in prior.values())
+        made = max(datetime.datetime.fromisoformat(p[1].replace("Z", "+00:00")) for p in prior.values())
         return self.clock() - made.timestamp() >= EVERY_S
 
     def pass_(self):
         if self.clock() - self.started < FIRST_DELAY_S:
             return None
-        prior = self.log.checkpoints()
+        prior = self.log.checkpoint_meta()
         if not self.due(self.log.head(), prior):
             return None
+        prior = self.log.checkpoints()
         began = time.monotonic()
         damaged = []
         with contextlib.closing(_ro(self.log.path)) as conn:

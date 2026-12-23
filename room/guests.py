@@ -8,7 +8,9 @@
                            the /boot project, and writes nothing. A name that is not a live guest raises GuestError
     .claim(name, wake=None)  the join call's check: a live, non-revoked guest, -> {"name"} (+ "wake": how the join armed the
                            guest's wake), or GuestError (one text for every refusal). Repeatable: a rejoin is the reconnect
-    .connector(name)       the app-config entry (python, -m room.guest <name>, PYTHONPATH=<repo>): no token in it
+    .connector(name)       the app-config entry: no token in it. An installed room names the published launcher (<app>\\guest_stdio.py, name)
+                           and no release folder; only a source checkout names `-m room.guest` with PYTHONPATH=<repo>
+    .connector_entry(name) a live guest's entry again: a read, nothing minted, rotated, stored or logged (for a re-paste)
     .revoke(name, by="jake", keep_name=False)  the token file goes, the next call is refused; keep_name is an UNSEAT (P46-38), a
                            plain revoke is the permanent burn, an unseated row's included
     .reseat(name, by="jake")  an unseated guest, same name, a new token (a plain revoked one is never reseated)
@@ -43,24 +45,30 @@ from . import attest, bridge, canon_serve, claude_knock, config, db, jsonstore, 
 
 DIR = config.STATE / "guests"
 NAME_RE = re.compile(r"[a-z][a-z0-9]{1,15}")
+INSTALLED_MARKER = "INSTALLED_REF"       # room.install's marker (install.MARKER; a test pins the pair): its presence is what "installed" means here
+LAUNCHER = "guest_stdio.py"              # the stable launcher room.install publishes beside current.txt (install.GUEST_LAUNCHER)
 # A guest's wake (oc#227). codex_queue: the room queues a fixed line on the app's Codex thread. claude_remote (orch#106): the
 # room's helper knocks a Claude Code session's Remote Control with one fixed line. self_armed: the app re-arms its own turns
 # and the room never pushes: the default for every guest that is neither. none: nothing.
 # The join prompt names no secret: a guest joins with the room and its own name, and the room checks the name is a live guest.
-# P40-2: a Codex guest arms its own wake by passing its own thread id to join, which it can state when asked. The room arms codex_queue only
-# for a lowercase UUID with a rollout file of that id (_arm); otherwise the join is unarmed and says why. No lookup or guess here.
+# P40-2: a Codex guest arms its own wake by passing its own thread id to join, which it can state when asked. The room arms codex_queue for
+# any lowercase UUID, with no session-file check: a new app thread can have no rollout (P54-22). No lookup or guess here.
 CODEX_THREAD = (" If you are a Codex app session, also pass `thread`: your own Codex thread id, a lowercase UUID; if you cannot tell what "
                 "it is, join without it.")
 PROMPT = ("Run /boot {tag}, then join TSaR as guest `{name}` in room `{room}`: call the tsar `join` tool with room \"{room}\" "
           "and guest \"{name}\"." + CODEX_THREAD)
 WAKE_KINDS = ("codex_queue", "claude_remote", "self_armed", "none")
+PUSHED_KINDS = ("codex_queue", "claude_remote")          # the wakes the room sends; the other two it never pushes
 THREAD_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 WAKE_POLL_S, WAKE_QUIET_S, WAKE_RETRY_S, WAKE_TRIES, QUEUE_TIMEOUT_S, KNOCK_TIMEOUT_S = 5.0, 120, 60, 3, 15, 20
 # A nudge sits in the app's queue until its thread next runs: 5 and 8.3 min seen (room:742418, builder-attributed), a 9.5 min gap in
 # one sample. Past this age an unread knock is presumed lost and may be sent again. A Codex queue entry stacks instead (orch#467:
 # the app caps a thread's queue at 100), so it goes again only after activity is observed on the thread; WAKE_STALL_S without it
-# tells OC.
+# tells OC. A thread with no rollout has no activity to observe, so it goes again on this age alone (P54-22).
 WAKE_REARM_S, WAKE_STALL_S = 900, 3600
+# What `codex queue` says when the thread already holds 100 submissions (measured: cxanalyst, room:960836 and 5 later episodes).
+# Any other failure text keeps the three-try path.
+QUEUE_CAP_TEXT = "queue cannot contain more than 100 submissions"
 # A join's `wake` (check_wake): kind -> the keys it takes besides kind. WHY_MAX bounds the switchboard's own reason text.
 JOIN_WAKES = {"self_armed": (), "none": (), "claude_remote": ("session", "pid", "proc_start"), "codex_queue": ("thread",),
               "unarmed": ("why",)}
@@ -174,12 +182,33 @@ class Guests:
 
     @staticmethod
     def connector(name):
-        """The entry an app's MCP config takes for this guest. PYTHONPATH is the repo, so `-m room.guest` runs from any working
-        directory (an app's config often has no cwd). ROOM_ID names this room (oc#289 12c), so the connector finds its port and
+        """The entry an app's MCP config takes for this guest. ROOM_ID names this room (oc#289 12c), so the connector finds its port and
         token folder in the registry and never defaults to another room. The token is not in it: the connector reads it from
-        state\\guests."""
-        return {"command": sys.executable, "args": ["-m", "room.guest", name],
-                "env": {"PYTHONPATH": str(config.REPO), "ROOM_ID": config.PROJECT}}
+        state\\guests.
+        An INSTALLED room (its folder carries INSTALLED_REF) names the stable launcher room.install publishes beside current.txt, which
+        follows the selected release, so the entry pins no release folder (P23-270). It never falls back to the old `-m room.guest` +
+        PYTHONPATH form: a missing launcher, or an unreadable marker, is a GuestError that says so, because that form pins a release a
+        reclaim can remove. Only a source checkout (no marker) names the repo itself, which runs from any working directory."""
+        try:
+            (config.REPO / INSTALLED_MARKER).stat()
+        except FileNotFoundError:
+            return {"command": sys.executable, "args": ["-m", "room.guest", name],
+                    "env": {"PYTHONPATH": str(config.REPO), "ROOM_ID": config.PROJECT}}
+        except OSError as e:
+            raise GuestError(f"no connector entry was built: this install's {INSTALLED_MARKER} cannot be read ({type(e).__name__})") from None
+        launcher = config.REPO.parent / LAUNCHER
+        if not launcher.is_file():
+            raise GuestError(f"no connector entry was built: this install has no published guest launcher at {launcher}; "
+                             "install a release that ships it (python -m room.install), then ask again")
+        return {"command": sys.executable, "args": [str(launcher), name], "env": {"ROOM_ID": config.PROJECT}}
+
+    def connector_entry(self, name):
+        """A live guest's connector entry again, for a re-paste: -> {"name", "connector"}. A read, like invite: nothing is minted, rotated,
+        stored or logged, and the token is not in it. A name that is not a live guest raises GuestError."""
+        row = self._rows(strict=True).get(name) if isinstance(name, str) else None
+        if not row or row.get("revoked_at"):
+            raise GuestError(f"{name!r} is not a live guest")
+        return {"name": name, "connector": self.connector(name)}
 
     def add(self, name, by="jake"):
         with self._lock:
@@ -228,7 +257,8 @@ class Guests:
     def _arm(self, name, wake):
         """The join's wake, after the guest checked live: -> {"armed", "kind", "reason", "effective"} where `effective` is the wake row now in
         force. A wake that cannot be armed leaves the existing row as it was, records `guest_wake_unarmed`, tells OC and never fails
-        the join. An opt-out sets the row."""
+        the join. An opt-out sets the row. An armed codex_queue join whose thread has no readable rollout also answers
+        `no_rollout`, which the join reply warns on."""
         kind, why = wake["kind"], None
         try:
             if kind == "claude_remote":
@@ -237,11 +267,8 @@ class Guests:
                 if why is None:
                     self.set_wake(name, kind, by="join", session=wake["session"],
                                   extra={"source": "join", "pid": wake["pid"], "proc_start": wake["proc_start"]})
-            elif kind == "codex_queue":     # the guest named the thread: the room only arms one whose rollout file it can see
-                if next(iter(self.sessions.rglob(f"*-{wake['thread']}.jsonl")), None) is None:
-                    why = "no Codex session file for that thread id, so the room cannot queue a line on it"
-                else:
-                    self.set_wake(name, kind, thread=wake["thread"], by="join", extra={"source": "join"})
+            elif kind == "codex_queue":     # the guest named the thread; a thread `codex queue` cannot reach fails loud in wake_pass
+                self.set_wake(name, kind, thread=wake["thread"], by="join", extra={"source": "join"})
             elif kind == "unarmed":
                 why = wake["why"]
             else:
@@ -254,7 +281,10 @@ class Guests:
                       body=f"guest {name}: wake not armed at join: {why}",
                       meta={"event": "guest_wake_unarmed", "guest": name, "why": why})
             self._tell_oc(f"guest {name} joined but its wake was not armed: {why}. Its wake stays {effective['kind']}.")
-        return {"armed": why is None and kind in ("claude_remote", "codex_queue"), "kind": kind, "reason": why, "effective": effective}
+        out = {"armed": why is None and kind in ("claude_remote", "codex_queue"), "kind": kind, "reason": why, "effective": effective}
+        if kind == "codex_queue" and out["armed"] and self._written(wake) is None:
+            out["no_rollout"] = True        # `codex queue` reads only local threads (P54-23)
+        return out
 
     def claim(self, name, wake=None):
         """The join call: a live, non-revoked guest is claimed. Every refusal (no such guest, revoked) is the one text, so the
@@ -367,7 +397,7 @@ class Guests:
             and hmac.compare_digest(row["sha256"], _sha(token))
         if not ok:
             raise GuestError("guest credential refused")
-        self.last_seen[name] = time.time()
+        self.last_seen[name] = self.clock()
         return name
 
     def proof_key(self, name):
@@ -486,6 +516,36 @@ class Guests:
         that is not running."""
         return written is None or self.clock() - written >= WAKE_QUIET_S
 
+    def _outstanding(self, name, wake, ids, written):
+        """-> (outstanding, age, sent_at, thread): whether guest `name`'s newest nudge still waits for one of the unread `ids` (wake_pass
+        documents the rule). `written` is a no-argument read of the guest's activity time, called only when the rule needs it."""
+        codex = wake["kind"] == "codex_queue"
+        covered, at, thread = self._last_wake(name)
+        latched = bool(covered.intersection(ids)) and at is not None and (not codex or thread == wake["thread"])
+        age = self.clock() - at if latched else 0
+        outstanding = latched and (age < WAKE_REARM_S or (codex and written() is not None and written() <= at))
+        return outstanding, age, at, thread
+
+    def park_hold(self, name):
+        """Why parking this room would cut guest `name` off while in use, or None: being registered is not use (room/park_gate.py).
+        It holds when the guest called this room under WAKE_REARM_S ago (last_seen is memory only), its activity file says it is
+        mid-turn, or it has a wake it has not read. That last one stops holding at WAKE_STALL_S: a closed Codex app never advances
+        its rollout, so without the bound its queued nudge would block Park for good. Raises GuestError when the registry will not read."""
+        row = self._rows(strict=True).get(name)
+        if not row or row.get("revoked_at"):
+            return None
+        seen = self.last_seen.get(name)
+        if seen is not None and self.clock() - seen < WAKE_REARM_S:
+            return f"called this room {int(self.clock() - seen)} s ago"
+        wake = row.get("wake") or {}
+        if wake.get("kind") not in PUSHED_KINDS:
+            return None
+        written = functools.cache(functools.partial(self._written, wake))
+        if not self._quiet(written()):
+            return "is mid-turn"
+        outstanding, age, _, _ = self._outstanding(name, wake, [e["id"] for e in self.unread(name)], written)
+        return "has an unread wake" if outstanding and age < WAKE_STALL_S else None
+
     def _queue(self, thread, text):
         """`codex queue` on the pinned exe: -> None on success, else why it did not (named, never raised)."""
         from . import codex
@@ -519,13 +579,17 @@ class Guests:
         empty inbox). Reading the mail through inbox clears it. Past that age a knock goes again, one per interval while the mail
         stays unread. A Codex entry goes again only if activity was observed on its thread since it (the rollout's mtime, which
         does not prove the entry was consumed); without it the entry stays outstanding and, after WAKE_STALL_S, OC is told once.
+        A thread with no readable rollout has no activity to observe: its entry goes again every WAKE_REARM_S like a knock, with
+        no stall notice, and a full queue is retried on that same interval.
         An entry queued on another thread holds nothing back. The event is the ledger, so a restart keeps it. A failure is an
         event and a retry in WAKE_RETRY_S, WAKE_TRIES times, then OC is told once. The count is in memory, so a restart starts it
         again. An exhausted wake stays stopped, new mail included, until the unread mail clears or OC re-sets the wake.
-        self_armed and none are never pushed to."""
+        A Codex thread whose queue is full (QUEUE_CAP_TEXT) is no transient: one `guest_wake_capped` event, a say to OC and the
+        guest's owner, and no queue call until the thread's rollout is written after it (with no rollout: until WAKE_REARM_S
+        passes); then one try (_capped says when it binds). self_armed and none are never pushed to."""
         for name, row in sorted(self._rows().items()):
             wake = row.get("wake") or {}
-            if row.get("revoked_at") or wake.get("kind") not in ("codex_queue", "claude_remote"):
+            if row.get("revoked_at") or wake.get("kind") not in PUSHED_KINDS:
                 continue
             ids = [e["id"] for e in self.unread(name)]
             if not ids:
@@ -534,17 +598,21 @@ class Guests:
             tries = self._tries.setdefault(name, {"n": 0, "next": 0})
             codex = wake["kind"] == "codex_queue"
             written = functools.cache(functools.partial(self._written, wake))      # one file read a pass, only if a rule asks
-            covered, at, thread = self._last_wake(name)
-            latched = bool(covered.intersection(ids)) and at is not None and (not codex or thread == wake["thread"])
-            age = self.clock() - at if latched else 0
-            outstanding = latched and (age < WAKE_REARM_S or (codex and (written() or 0) <= at))
+            outstanding, age, at, thread = self._outstanding(name, wake, ids, written)
             if outstanding and codex and age >= WAKE_STALL_S:
                 self._tell_stalled(name, thread, at)
             if outstanding or tries["n"] >= WAKE_TRIES or self.clock() < tries["next"] or not self._quiet(written()):
                 continue
+            capped = self._capped(name, wake, ids) if codex else None
+            if capped and (self.clock() - capped["at"] < WAKE_REARM_S if written() is None else written() <= capped["at"]):
+                continue                        # the thread's queue is full and it has not run since (or, unseen, not long enough)
             key = "thread" if codex else "session"
             why = self._queue(wake["thread"], WAKE_TEXT.format(name=name)) if codex else self._knock(wake["session"])
             meta = {"guest": name, key: wake[key], "covered": ids}
+            if why is not None and codex and QUEUE_CAP_TEXT in why:
+                tries.update(n=0, next=0)       # a full queue is a state, not a transient: no three-try burn
+                self._latch_cap(name, wake["thread"], ids, why, capped, meta)
+                continue
             if why is None:
                 # A crash between the nudge and this event, or a knock that timed out after landing, repeats the nudge once:
                 # accepted (a second one costs an empty inbox read).
@@ -562,18 +630,64 @@ class Guests:
                               f"woken. Check the {key} {wake[key]}"
                               f"{'' if codex else ' and that Remote Control is on in its window'}.")
 
+    def _capped(self, name, wake, ids):
+        """The meta of this guest's newest `guest_wake_capped` event while it still binds, else None. It binds for the current
+        Codex thread only, while some mail it covered is unread, and only if no later `guest_wake` (a successful retry) or
+        `guest_wake_set` (the wake was reset) exists and it is not older than a reseat: a replacement session is never held by it."""
+        def mine(kind):
+            return [e for e in self.store.bucket(("event", kind)) if (e.get("meta") or {}).get("guest") == name]
+        caps = mine("guest_wake_capped")
+        if not caps:
+            return None
+        last = max(caps, key=lambda e: e.get("seq") or 0)
+        seq, meta = last.get("seq") or 0, last["meta"]
+        fence = (self._rows().get(name) or {}).get("reseated_at")
+        if any((e.get("seq") or 0) > seq for kind in ("guest_wake", "guest_wake_set") for e in mine(kind)):
+            return None
+        if not isinstance(meta.get("at"), (int, float)) or (fence is not None and meta["at"] < fence):
+            return None
+        return meta if meta.get("thread") == wake.get("thread") and set(meta.get("covered") or ()) & set(ids) else None
+
+    def _latch_cap(self, name, thread, ids, why, prev, meta):
+        """A `codex queue` refused for the thread's full queue: one `guest_wake_capped` event records it (the ledger a restart
+        replays). The first cap for this unread batch is a say to OC and the guest's owner; a repeat for mail `prev` already
+        covered is a quiet system event that re-latches, so the one re-probe per thread activity (with no readable rollout: after
+        WAKE_REARM_S, 900 s) never re-alerts."""
+        meta = {"event": "guest_wake_capped", **meta, "why": why, "at": self.clock()}
+        if prev and set(ids) <= set(prev["covered"]):
+            db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=config.ROOM_ARC,
+                      body=f"guest {name}: the thread's queue is still full", meta=meta)
+            return
+        self._tell_oc(f"guest {name}: Codex thread {thread} has a full queue (100 submissions), so its {len(ids)} unread mail "
+                      "cannot be woken. Nothing is queued again until the thread next runs (or, with no readable rollout, 15 minutes "
+                      "pass), then one try. Open the thread in the app so it runs and drains." + self._owner_line(name), meta, self._owner(name))
+
+    def _owner(self, name):
+        """The chair that added guest `name` (its newest guest_added event's `by`) when that is a chair of this room's arc, else
+        None: the owner, a steward:<receipt> add and an unknown name have no chair to tell."""
+        added = [e for e in self.store.bucket(("event", "guest_added")) if (e.get("meta") or {}).get("guest") == name]
+        by = max(added, key=lambda e: e.get("seq") or 0)["meta"].get("by") if added else None
+        return by if isinstance(by, str) and roomconfig.current().arc_of(by) == config.ROOM_ARC else None
+
+    def _owner_line(self, name):
+        owner = self._owner(name)
+        return f" Owner: {owner}." if owner else " Owner unresolved (not a chair of this room), so only OC is told."
+
     def _tell_stalled(self, name, thread, at):
-        """Once per Codex entry (guest and send time): the alert to OC is its own record, so a restart does not repeat it."""
+        """Once per Codex entry (guest and send time): the alert to OC and the owner is its own record, so a restart does not repeat it."""
         if any((e["meta"].get("guest"), e["meta"].get("nudged")) == (name, at)
                for e in self.store.bucket(("event", "guest_wake_stalled"))):
             return
         self._tell_oc(f"guest {name}: a wake queued on thread {thread} over {WAKE_STALL_S // 60} min ago has seen no activity on "
-                      "that thread since, and mail waits unread. No second one is queued without it. Check the thread in the app.",
-                      {"event": "guest_wake_stalled", "guest": name, "thread": thread, "nudged": at})
+                      "that thread since, and mail waits unread. No second one is queued without it. Check the thread in the app."
+                      + self._owner_line(name),
+                      {"event": "guest_wake_stalled", "guest": name, "thread": thread, "nudged": at}, self._owner(name))
 
-    def _tell_oc(self, text, meta=None):
+    def _tell_oc(self, text, meta=None, owner=None):
         meta = meta or {"event": "guest_wake_gave_up"}
         oc = sorted(roomconfig.current().holders("OC", config.ROOM_ARC))
+        if owner:
+            oc = sorted({*oc, owner})
         if oc:
             db.record(self.log, self.store, frm="room", to=oc, kind="say", arc=config.ROOM_ARC, body=text, meta=meta)
         else:

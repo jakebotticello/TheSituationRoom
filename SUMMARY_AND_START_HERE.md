@@ -4,6 +4,8 @@ The Situation Room (TSaR) is a coding team that runs on your own Windows PC. Ins
 
 Installing it is covered at the bottom, under [START HERE](#start-here). If you only read one part, read that one.
 
+See the [Z.2 release notes](release_notes_v2.md) for changes since the Z.1 release.
+
 ## How it works
 
 - **A room is one project.** It has its own folder, its own assistants, its own message log and its own port on your PC. Rooms run in the background, so closing the window isn't how you stop one: use **Stop** in Projects.
@@ -21,7 +23,7 @@ Installing it is covered at the bottom, under [START HERE](#start-here). If you 
 The left rail has three places:
 
 - **Console:** the room that's running. If none is, it tells you to start one from Projects.
-- **Projects:** every room, in a list. Each row has **Open** (only while the room is up), **Start**, **Stop**, **Restart**, **Hide** and **Unregister**. Stop asks you to confirm, stops every seat in the room, and the room stays down until you press Start.
+- **Projects:** every room, in a list. Use **Open** for a running room and **Start** for one that's down. **Manage** has controls such as **Stop**, **Restart**, **Park**, **Hide** and **Unregister**. **Stop** asks for confirmation and stops every seat in the room. **Park** also stops the room and keeps it down until you click **Wake**.
 - **Steward:** see below.
 
 ### Inside a room
@@ -32,14 +34,14 @@ Pick a room from the list at the top, or press **Open** in Projects. The OC's co
 |---|---|
 | **Dashboard** | The overview, including the conversation with the OC |
 | **Workroom** | Every seat's feed side by side |
-| **Since last check** | What happened while you were gone |
+| **Updates** | What happened while you were gone |
 | **Decisions** | Things waiting on you |
 | **Tests** | The test board |
 | **Messages** | The room's message archive |
 | **Build** | The build board: what's done and what's left |
 | **Projects** | The room list, from inside a room |
 | **Steward** | The Steward, from inside a room |
-| **Project map** | A map of the project's code |
+| **Code Map** | A map of the project's code |
 | **Roster** | Who's seated |
 | **Broadcast** | Send one message to the team |
 | **Settings** | Appearance, layout and the room's options |
@@ -47,7 +49,7 @@ Pick a room from the list at the top, or press **Open** in Projects. The OC's co
 There's also a three-way switch:
 
 - **Live:** the normal setting.
-- **Away:** you stepped out. If the room goes quiet, it keeps nudging itself every 30 minutes.
+- **Away:** you stepped out. If the room goes quiet with work still open, it can wake the OC. Idle rooms back off.
 - **Dormant:** nobody gets woken up. Send a message yourself and the room goes back to Live.
 
 ## Who's the Steward?
@@ -80,7 +82,7 @@ You don't need GitHub for this. Go to **Projects** and find **Create a room**.
    - **Existing Git root** (picked already): point it at the root folder of a Git project you already have. TSaR keeps your files and adds only the setup files that are missing (`CLAUDE.md`, `AGENTS.md`, the `canon` folders and a few `.gitignore` lines).
 2. Under **Local or GitHub**, leave **Local only** picked. It needs no GitHub sign-in, and an existing project keeps its own origin and Git identity.
 3. Fill in **Display name** and the project folder (the full path). **Arc**, and **Canon foundation** (shown for an existing project), are optional; if you don't know what they are, leave them blank.
-4. Under **Seats**, tick the team you want. **DESK**, **REVW**, **VAL** and **QCA** start ticked. Untick them all for a one-seat room with just the OC.
+4. Under **Seats and Startup**, tick the team you want. **DESK**, **REVW**, **VALI** and **QC_A** start ticked. Untick them all for a one-seat room with just the OC.
 5. Leave **Start the room now** ticked and press **Create**.
 
 **Create progress** shows each step. When it says **Room ready: every step finished.**, press **Open** on the new room's row.
@@ -117,17 +119,20 @@ Every download is checked against a pinned fingerprint before it's used.
 |---|---|---|
 | WebView2 runtime (draws the window) | Setup | Yours if you have it. Installed if you don't |
 | Python 3.13 | Setup | TSaR's own private copy. If you've already installed Python 3.13 just for your account, Setup stops and changes nothing |
+| Time-zone data | Setup | A bundled fallback when Python has no time-zone data |
 | Git | Setup | Your Git for Windows if it works (Git Bash included). Otherwise a private portable copy |
 | Python packages | Setup | A pinned set, for TSaR's Python and for a `frame\.venv` folder inside your clone |
-| Code Map runtime (powers **Project map**) | Setup | Downloaded once and cached |
+| Code Map runtime | Setup | Downloaded once and cached |
 | Codex command line, about 200 MB | Setup, only for **Codex** or **Both** | TSaR's own copy, even if you already have one |
 | Claude Code, about 400 MB | When TSaR first connects Claude, after the window opens. Only for **Claude** or **Both** | TSaR's own copy, even if you already have one |
 
 TSaR's program files go in `%LOCALAPPDATA%\Programs\TSaR` and its data in `%LOCALAPPDATA%\TSaR`. You get a **TSaR** entry in the Start menu. Your PATH is left alone.
 
+If another app is using a default TSaR port, Setup picks an available port. It reports the chosen ports and saves them for the next launch or update.
+
 ## How long it takes
 
-**Setup: about 9 to 11 minutes** in our test runs on clean, throwaway Windows machines (Windows Sandbox). About 8 of those minutes were one step, **Installing Python**. It looks stuck. Give it a while. We haven't timed it on an everyday PC.
+Earlier Windows Sandbox runs spent about **9 to 11 minutes** in Setup. **Installing Python** took most of that time and can sit on the same step for several minutes.
 
 What changes that number:
 
@@ -135,24 +140,26 @@ What changes that number:
 - Things you already have (Git, WebView2) and things already installed from an earlier run are skipped.
 - **Codex** or **Both** adds the Codex download during Setup. **Claude** or **Both** adds the bigger Claude download afterwards.
 
-**Sign-in and start-up are extra.** In our successful test runs, TSaR reported the room as started **40 seconds to a little over 3 minutes** after it began waiting for the sign-in. That includes a person signing in by hand, so your speed counts. We checked separately that the assistant worked, and didn't time that.
+First sign-in and room startup happen after Setup. The Projects card shows which step the room is waiting on.
 
 ## What to expect
 
-1. The **The Situation Room** window opens on Projects, with a **Set up TSaR** card.
+1. **The Situation Room** opens on Projects with a **Set up TSaR** card while setup is still in progress.
 2. Your browser opens the vendor's own sign-in. Finish it there. Already signed in on this Windows account? TSaR goes straight on. No sign-in page? Press **Connect** on the card.
 3. The card moves along by itself: it waits for your assistant, then says **Starting your TSaR room…**
 4. With **Both**, the room starts once Claude is connected. Connect Codex from the card whenever you like.
-5. The card says **Your TSaR room is running.**
+5. The card says **Your TSaR room is running.** If TSaR sees the room start while Projects is open, it can open the room view for you.
 
 There's no project to create and no Start button to hunt for: the starter room is called **TSaR**, and it works on the clone you installed from.
 
 ## When to click Open
 
-**Wait for "Your TSaR room is running."** Then find the **TSaR** room in the Projects list and click **Open** on its row. (Open only appears on a room that's up.) Don't sit waiting for the window to jump into the room by itself. Click the button.
+If you stay on Projects after startup, find **TSaR** in the room list and click **Open**. The button appears once the room is running.
 
 Then say hello. Ask it to explain the window, or ask it a question about the code in your clone.
 
 ## If something goes wrong, or you want out
 
 `README.md` lists what each Setup message means and what to do about it. It also covers updating (`git pull`, then run `Setup.exe` again), adding the second assistant later, and uninstalling.
+
+If Setup finishes and the cockpit fails to open, the Windows WebView2 runtime can be the cause. Include the startup step or error line with personal paths removed when you [open an issue](../../issues).

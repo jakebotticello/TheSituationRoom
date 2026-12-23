@@ -31,7 +31,7 @@ READ_CHUNK = 30                       # read_many's paths per git batch: all at 
 TREE_CAP = 2000
 MATCHES, MATCHES_MAX, MATCH_WIDTH = 200, 1000, 400
 DIFF_FILES, DIFF_LINES = 500, 20000
-DIFF_CHUNK = 15                       # file pairs per git diff: both sides of 15 files at FILE_CAP fit under OUTPUT_CAP
+BATCH_BYTES = 8 * 1024 * 1024         # file bytes compare reads in one git batch, or hands one git diff
 CONTEXT = 3
 GIT = ("git", "--no-pager", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false")
 DIFF = ("diff", "--no-index", "--no-renames", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -246,15 +246,29 @@ def _hunk(path, where, lines):
     return dict(zip(("oldStart", "oldLines", "newStart", "newLines"), where), id=ident, lines=lines)
 
 
-def _fill(texts):
-    """Gives the entries of [(entry, (path, old bytes, new bytes))] their hunks in order, DIFF_CHUNK pairs to a git run,
-    until the comparison's DIFF_LINES hunk lines are spent: that entry and every later one is tooLarge, and git is not
-    run again. -> whether they ran out."""
+def _runs(items, size):
+    """`items` in order, cut into lists whose size(item)s come to at most BATCH_BYTES, each holding at least one."""
+    run, total = [], 0
+    for item in items:
+        cost = size(item)
+        if run and total + cost > BATCH_BYTES:
+            yield run
+            run, total = [], 0
+        run.append(item)
+        total += cost
+    if run:
+        yield run
+
+
+def _fill(texts, size, sides):
+    """Gives the entries of [(entry, old path, new path)] their hunks in order, one git diff to a run of them by the
+    bytes `size` says each holds, until the comparison's DIFF_LINES hunk lines are spent: that entry and every later one
+    is tooLarge, and nothing more is read or run. `sides` gives a run's [(path, old bytes, new bytes)]. -> whether they
+    ran out."""
     budget = DIFF_LINES
-    for at in range(0, len(texts), DIFF_CHUNK):
-        chunk = texts[at:at + DIFF_CHUNK]
-        found = hunks([sides for _, sides in chunk]) if budget >= 0 else [[]] * len(chunk)
-        for (entry, _), mine in zip(chunk, found):
+    for run in _runs(texts, size):
+        found = hunks(sides(run)) if budget >= 0 else [[]] * len(run)
+        for (entry, _, _), mine in zip(run, found):
             budget -= sum(len(one["lines"]) for one in mine)
             if budget < 0:
                 entry["tooLarge"] = True
@@ -294,7 +308,14 @@ class Source:
         """{path: Loaded} at one revision, in two git calls however many paths, and a third when git calls one missing.
         Every path passes the fence. A path refused (by the fence, its stored content, or an object the repository does
         not hold) raises; with `refused`, a dict, its error is put there and the others are still read."""
-        out, wanted = {}, []
+        out, held = self._find(view, paths, refused, spent)
+        out.update(self._read(view, held, held, refused))
+        return out
+
+    def _find(self, view, paths, refused=None, spent=None):
+        """load() short of the bytes: -> ({path: Loaded} of those with none to read, {path: (size, stored sha256 or
+        None, git object id or None)} of the rest). Every path passes the fence here."""
+        out, held, wanted = {}, {}, []
         # reading the secret roots costs far more than judging a path by them: once for this call, again for the next
         began = time.monotonic()
         roots = resolve.Roots(None)
@@ -309,7 +330,7 @@ class Source:
                 if entry is None:
                     out[path] = Loaded("deleted")
                 elif "sha256" in entry:
-                    out[path] = _judged(view.blob(entry["sha256"]))
+                    held[path] = (entry.get("size", FILE_CAP), entry["sha256"], None)
                 elif "detail" in entry:
                     out[path] = Loaded("absent", detail=entry["detail"])
                 else:
@@ -319,9 +340,9 @@ class Source:
                     raise
                 refused[path] = err
         if not wanted:
-            return out
+            return out, held
         asked = "".join(f"{view.commit}:{path}\n" for path in wanted).encode("utf-8")
-        found, missing = {}, []
+        missing = []
         for path, line in zip(wanted, git(view.root, "cat-file", "--batch-check", stdin=asked).split(b"\n")):
             fields = line.decode("utf-8", "replace").split(" ")
             if fields[-1] == "missing":
@@ -332,7 +353,7 @@ class Source:
             elif int(fields[2]) > FILE_CAP:
                 out[path] = Loaded("too_large", detail=f"{fields[2]} bytes")
             else:
-                found[path] = fields[0]
+                held[path] = (int(fields[2]), None, fields[0])
         for path in _unheld(view, missing):
             del out[path]
             err = model.CodeboardError("unavailable", f"{path!r} at {view.commit}: its object is not in the local "
@@ -340,10 +361,27 @@ class Source:
             if refused is None:
                 raise err
             refused[path] = err
-        if found:
-            stream = git(view.root, "cat-file", "--batch", stdin="".join(f"{s}\n" for s in found.values()).encode())
+        return out, held
+
+    def _read(self, view, held, paths, refused=None):
+        """{path: Loaded} for `paths`, each one _find left in `held`: stored content by its sha256, the rest in one git
+        batch by object id. It takes no id from anywhere else, so it reads nothing the fence has not passed."""
+        out, blobs = {}, []
+        for path in paths:
+            _, stored, oid = held[path]
+            if stored is None:
+                blobs.append((path, oid))
+                continue
+            try:
+                out[path] = _judged(view.blob(stored))
+            except model.CodeboardError as err:
+                if refused is None:
+                    raise
+                refused[path] = err
+        if blobs:
+            stream = git(view.root, "cat-file", "--batch", stdin="".join(f"{oid}\n" for _, oid in blobs).encode())
             at = 0
-            for path in found:
+            for path, _ in blobs:
                 end = stream.index(b"\n", at)
                 size = int(stream[at:end].rsplit(b" ", 1)[1])
                 out[path] = _judged(stream[end + 1:end + 1 + size])
@@ -472,8 +510,27 @@ class Source:
                 pairs.append(pair)
             else:
                 truncated = True            # a withheld or uncaptured file: the comparison says it is partial
-        before = self.load(old, [a for a, _ in pairs])
-        after = self.load(new, [b for _, b in pairs])
+        before, old_held = self._find(old, [a for a, _ in pairs])
+        after, new_held = self._find(new, [b for _, b in pairs])
+        for view, facts, held in ((old, before, old_held), (new, after, new_held)):
+            for run in _runs(held, lambda path: held[path][0]):
+                for path, loaded in self._read(view, held, run).items():
+                    # from here `data` is a digest, b"" for no bytes: all that renames and equality compare
+                    facts[path] = loaded._replace(data=hashlib.sha256(loaded.data).digest() if loaded.data else b"")
+
+        def size(text):
+            _, a, b = text
+            return sum(held[path][0] for held, path in ((old_held, a), (new_held, b)) if path in held)
+
+        def sides(run):
+            """[(path, old bytes, new bytes)] of a run _fill diffs, read again by what _find took behind the fence: an
+            object id or a stored sha256, neither of which can change."""
+            got = []
+            for view, held, paths in ((old, old_held, [a for _, a, _ in run]), (new, new_held, [b for _, _, b in run])):
+                read = self._read(view, held, [path for path in paths if path in held])
+                got.append([read[path].data if path in read else b"" for path in paths])
+            return [(b, old_data, new_data) for (_, _, b), old_data, new_data in zip(run, *got)]
+
         gone = ("absent", "deleted")
         moved = {before[a].data: a for a, b in pairs
                  if a == b and after[b].status in gone and before[a].status in ("ok", "binary") and before[a].data}
@@ -501,8 +558,8 @@ class Source:
                 entry["oldPath"] = a
             out.append(entry)
             if not binary and not large:
-                texts.append((entry, (b, left.data, right.data)))     # an absent or deleted side holds no bytes
-        truncated = _fill(texts) or truncated
+                texts.append((entry, a, b))                           # an absent or deleted side holds no bytes
+        truncated = _fill(texts, size, sides) or truncated
         return {"base": args["base"], "head": args["head"], "files": out, "truncated": truncated}
 
     # ---- source anchors -----------------------------------------------------------------------

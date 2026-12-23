@@ -22,6 +22,9 @@ await send("Runtime.enable");
 await send("Emulation.setDeviceMetricsOverride", {width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false});
 await send("Page.navigate", {url: base});
 for (let i = 0; i < 40; i++) { if (await ev(`import('/web/room.js').then(({room}) => Boolean(room.state?.roster?.length))`)) break; await sleep(250); }
+// The page's first render is one synchronous block of 200 to 600 ms in the page's own thread, and it can land after room.state exists. A click made
+// before it has its 200 ms fixture timer held behind it, so the fixed sleeps below read an unpainted note. Two animation frames mean it has run.
+await ev(`new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 3000); })`);
 try {
   await ev(`document.querySelector('.nav-item[data-go="roster"]').click()`);
   await sleep(250);

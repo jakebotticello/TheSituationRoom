@@ -187,11 +187,13 @@ class Gates(Rig):
         fake = fable.Fable.__new__(fable.Fable)
         fake.room = mock.Mock(mode=self.mode)
         fake._step = lambda ev: calls.append(ev["meta"]["op"])
+        fake._qlock, fake._held, fake._behind = threading.Lock(), {"room:1", "room:2"}, False
+        fake._hydrate = {"room:1": {"meta": {"op": "decline"}}, "room:2": {"meta": {"op": "approve"}}}.__getitem__
         self.mode.set("dormant", "oc")
         with mock.patch.object(fable, "DORMANT_POLL_S", 0.01):
             fake.work = __import__("queue").Queue()
-            fake.work.put({"meta": {"op": "decline"}})
-            fake.work.put({"meta": {"op": "approve"}})
+            fake.work.put("room:1")
+            fake.work.put("room:2")
             threading.Thread(target=fake._loop, daemon=True).start()
             time.sleep(0.3)
             self.assertEqual(calls, ["decline"])

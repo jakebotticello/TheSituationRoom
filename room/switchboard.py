@@ -20,7 +20,7 @@ unauthenticated diagnostics expose no profile path and no secret; the machine-ad
 canon foundation, which the owner edits. It runs no loop: a room is probed only when asked, once, with a short timeout. Nothing in any
 room calls it, so a room never waits on it.
 
-The Projects page (P21-2), the empty console (P21-67) and the Steward page (orch#66) are seven fixed files, served by exact path after the Host check and outside the router (ASSETS): they
+The Projects page (P21-2), the empty console (P21-67), the Steward page (orch#66) and GitHub accounts are fixed files, served by exact path after the Host check and outside the router (ASSETS): they
 hold no token and no secret, and any other path is a 404 from the router, so a traversal names nothing. The page holds no token: it
 loads in the cockpit frame, whose connection is the machine proof.
 
@@ -41,7 +41,7 @@ import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import boot_failure, coderef, credential_watch, install, local_http, machine_config, peer, registry, resolve, room_stop, room_tasks, service
+from . import boot_failure, coderef, credential_watch, install, local_http, machine_config, parked, peer, registry, resolve, room_stop, room_tasks, service
 from . import switchboard_creds, switchboard_port
 from . import flags as flag_file
 
@@ -65,6 +65,9 @@ ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),          # the Projec
           "/console": ("console.html", "text/html; charset=utf-8"),   # the empty console shown with no room running (P21-67)
           "/steward": ("steward.html", "text/html; charset=utf-8"),     # the Steward page: its agent's window and its settings (orch#66)
           "/steward.mjs": ("steward.mjs", "text/javascript; charset=utf-8"),
+          "/github-accounts": ("github-accounts.html", "text/html; charset=utf-8"),
+          "/github-accounts.mjs": ("github-accounts.mjs", "text/javascript; charset=utf-8"),
+          "/appearance.mjs": ("appearance.mjs", "text/javascript; charset=utf-8"),
           "/queue.mjs": ("queue.mjs", "text/javascript; charset=utf-8"),     # the Telegram queue card's renderer (steward.mjs imports it)
           "/switchboard.mjs": ("switchboard.mjs", "text/javascript; charset=utf-8"),
           "/preview.mjs": ("preview.mjs", "text/javascript; charset=utf-8"),     # the preview setup card (switchboard.mjs imports it)
@@ -77,7 +80,7 @@ def asset_headers():
     said on stderr."""
     steward = f"http://{HOST}:{service.PORT}"       # a product origin, never a registry row (P23-2 plan r3 §1.7)
     try:
-        ancestors = " ".join([steward, *(f"http://{HOST}:{int(row['port'])}" for row in registry.load().values())])
+        ancestors = " ".join([steward, *(f"http://{HOST}:{int(row['port'])}" for row in registry.listing().values())])
     except (registry.RegistryError, KeyError, TypeError, ValueError) as exc:
         sys.stderr.write(f"switchboard: frame-ancestors are the Steward's alone, the registry will not list rooms: "
                          f"{type(exc).__name__}: {exc}\n")
@@ -145,9 +148,14 @@ def _steward_link_routes(register, flags):
     switchboard_steward.add_routes(register, flags)
 
 
+def _accounts_routes(register, flags):
+    from . import switchboard_accounts
+    switchboard_accounts.add_routes(register)
+
+
 # each entry: a callable taking `register` and the boot's one flags snapshot; the route owner adds entries (contract §0)
 ROUTE_MODULES = (_rooms_routes, _preview_routes, _letters_routes, _telegram_routes, _universal_routes, _canon_routes, _prove_routes,
-                 _steward_link_routes)
+                 _steward_link_routes, _accounts_routes)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,24 +202,39 @@ class Router:
         return self.routes.get((method, path)) or (None, sorted(m for m, p in self.routes if p == path))
 
 
-def room_row(entry, timeout=PROBE_TIMEOUT_S):
-    """One registered room's live row. Never raises: whatever the probe dies of is the row's error."""
+def _with_marker(row, entry):
+    """A port that refuses, or gives no answer in time, may belong to a parked room: add a valid marker as `parked`, or name an unusable
+    one in `park_marker_error`. A marker is intent, never proof: the row keeps its own `error` and `unanswered`."""
+    marker, why = parked.read(entry)
+    if marker is not None:
+        row["parked"] = {"since": marker["parked_at"], "by": marker["by"]}
+    elif why is not None:
+        row["park_marker_error"] = why
+    return row
+
+
+def room_row(entry, timeout=PROBE_TIMEOUT_S, listening=None):
+    """One registered room's live row. Never raises: whatever the probe dies of is the row's error. `listening` is the OS's set of
+    listening ports (peer.listening_ports): a port outside it is down without a probe, the answer a refusal gives, minus the ~2 s
+    Windows takes to refuse. None probes the port."""
     row = {"id": entry["id"], "port": entry["port"], "up": False, "boot_id": None, "code_ref": None, "secret_fence": False,
            "error": None}
+    if listening is not None and entry["port"] not in listening:
+        return _with_marker(row, entry)
     try:
         identity = local_http.identity(entry["port"], timeout)
     except (OSError, ValueError) as exc:
         if isinstance(getattr(exc, "reason", exc), TimeoutError):      # Windows can take over a second to refuse a closed port
             row["error"] = f"port {entry['port']} gave no answer within {timeout} s"
             row["unanswered"] = True                                # unknown, not proof of anything: only a launch may pass it
-        else:
-            row["error"] = f"port {entry['port']} answered without a readable room identity: {exc}"
+            return _with_marker(row, entry)                         # Windows refuses in about 2 s: a stopped room usually lands here
+        row["error"] = f"port {entry['port']} answered without a readable room identity: {exc}"
         return row
     if identity is None:
         failed = boot_failure.read(entry.get("room_home"))          # P49-39: the last refused boot, a field of its own (never `error`)
         if failed:
             row["boot_failure"] = failed
-        return row                                                  # nothing listens: down, not an error
+        return _with_marker(row, entry)                             # nothing listens: down, not an error
     if identity.get("room_id") != entry["id"]:
         row["error"] = f"port {entry['port']} reports room_id {identity.get('room_id')!r}, expected {entry['id']!r}"
         return row
@@ -220,12 +243,15 @@ def room_row(entry, timeout=PROBE_TIMEOUT_S):
     return row
 
 
-def rooms():
-    entries = list(registry.load().values())
+def rooms(skip_unlistened=False):
+    """Every registered room's live row, probed together. `skip_unlistened` (the room lists, never the fleet gate) skips the probe of a
+    port nothing listens on."""
+    entries = list(registry.listing().values())
     if not entries:
         return []
+    listening = peer.listening_ports() if skip_unlistened else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(entries)) as pool:
-        return list(pool.map(room_row, entries))
+        return list(pool.map(lambda entry: room_row(entry, listening=listening), entries))
 
 
 def steward_row(host=None):
@@ -365,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
         return (Room(room_id), None) if room_id else (None, _json(401, {"error": "room credential refused"}))
 
     def _asset(self, path):
-        """-> the answer for one of the page's seven fixed files, or None when `path` is not one of them."""
+        """-> the answer for one of the page's fixed files, or None when `path` is not one of them."""
         asset = ASSETS.get(path) if self.command == "GET" else None
         if asset is None:
             return None

@@ -72,6 +72,7 @@ class Activity:
         if block_id is not None:
             said["blockId"] = block_id
         with self._lock:
+            self._expire((ctx.arc, board_id), now)
             held = self._present.setdefault((ctx.arc, board_id), {})
             held[ctx.actor["kind"], ctx.actor["id"]] = (now + EXPIRY_SECONDS, said)
         return said
@@ -81,11 +82,25 @@ class Activity:
         edits = self._edits(ctx, board_id)       # first: it refuses a board that is not the caller's
         now = self.clock()
         with self._lock:
+            self._expire((ctx.arc, board_id), now)
             held = self._present.get((ctx.arc, board_id), {})
-            for key in [key for key, (expires, _) in held.items() if expires <= now]:
-                del held[key]
             present = [said for _, (_, said) in sorted(held.items())]
         return {"activities": present, "edits": edits}
+
+    def _expire(self, board, now):
+        """Under _lock: expire only this board; requests never walk another board's presence."""
+        held = self._present.get(board, {})
+        for actor in [actor for actor, (expires, _) in held.items() if expires <= now]:
+            del held[actor]
+        if not held:
+            self._present.pop(board, None)
+
+    def sweep(self):
+        """Maintenance owns the global pass, including boards no caller visits again."""
+        now = self.clock()
+        with self._lock:
+            for board in list(self._present):
+                self._expire(board, now)
 
     def _edits(self, ctx, board_id):
         """EditMarks of the recent versions, the newest per block, newest first."""

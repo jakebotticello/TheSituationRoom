@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitHub Push Accounts</title>
+<link rel="stylesheet" href="/switchboard.css">
+</head>
+<body>
+<main class="github-accounts-page">
+  <header class="github-accounts-heading">
+    <div><h2>GitHub Push Accounts</h2>
+      <p class="dim">Machine-wide, separate from GitHub CLI sign-in. One key per GitHub owner; reuse its account for that owner's rooms.</p>
+    </div>
+    <button id="refresh" type="button">Refresh</button>
+  </header>
+  <p id="list-note" class="msg" role="status">Loading enrolled accounts…</p>
+  <ul id="accounts" aria-label="Enrolled GitHub Push Accounts"></ul>
+  <div class="github-accounts-actions"><button id="add" type="button">Add GitHub account</button></div>
+  <form id="enrollment" hidden>
+    <fieldset id="enrollment-fields">
+      <legend>Add GitHub Account</legend>
+      <div class="fields">
+        <label class="field"><span>Label (broker ID)</span><input name="label" maxlength="64" required autocomplete="off" pattern="[A-Za-z0-9_-]{1,64}"></label>
+        <label class="field"><span>GitHub owner</span><input name="owner" maxlength="100" required autocomplete="off" pattern="[A-Za-z0-9_.\-]{1,100}"></label>
+      </div>
+      <p class="dim">Enroll creates a broker key for all rooms. An existing account returns the same public key; it never rotates it.</p>
+      <p class="dim">Pending runner maintenance also runs and may interrupt broker services.</p>
+      <button type="submit">Enroll</button>
+    </fieldset>
+  </form>
+  <p id="result-note" class="msg" role="status"></p>
+  <div id="public-result" hidden>
+    <pre id="public-key" class="public-key" aria-label="Enrolled public key" tabindex="0"></pre>
+    <button id="copy" type="button">Copy public key</button>
+    <p class="dim">Add it on GitHub as a deploy key or on the account. GitHub access has not been verified.</p>
+  </div>
+</main>
+<script type="module" src="/github-accounts.mjs"></script>
+</body>
+</html>

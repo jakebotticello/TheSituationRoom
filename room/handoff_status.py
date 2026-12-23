@@ -6,16 +6,20 @@ import re
 EVENTS = ("request_failed", "request_refused", "occupant_candidate", "occupant_activated", "booted",
           "boot_ack_refused", "spawn", "final_response", "handoff_reconcile_open", "handoff_unreconciled",
           "handoff_exchange_incomplete", "handoff_lease_closed", "steward_intent", "steward_action", "request_acked")
-COLD = "final_response"
+COLD = ("final_response", "booted")
+ALERT_EVENTS = tuple(n for n in EVENTS if n != "final_response")    # fold's `alert` never reads a final_response (only its stage does)
 
 
-def evidence(store, arc):
-    """Only the relevant indexed events, scoped before selection (the fold orders them by rowid). `final_response` is capped
-    and evicted from the Store (eviction.CAPPED_MAIL), so with a cold reader its rows come from SQLite, hot ones included."""
+def evidence(store, arc, kinds=EVENTS):
+    """Only the relevant indexed events of `kinds`, scoped before selection (the fold orders them by rowid). The `COLD` kinds are
+    capped and evicted from the Store (eviction.CAPPED_MAIL, eviction.PLAN), so with a cold reader their rows come from SQLite,
+    hot ones included. A caller that needs only the alert passes ALERT_EVENTS and never decodes the largest cold kind."""
     cold = getattr(store, "cold", None)
-    names = [n for n in EVENTS if cold is None or n != COLD]
+    names = [n for n in kinds if cold is None or n not in COLD]
     found = [e for e in store.bucket(*(("event", name) for name in names)) if e.get("arc") == arc]
-    return tuple(found + cold.by_kind(COLD, arc=arc)) if cold is not None else tuple(found)
+    for name in (n for n in COLD if n in kinds) if cold is not None else ():
+        found += cold.by_kind(name, arc=arc)
+    return tuple(found)
 
 
 def _meta(event):

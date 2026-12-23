@@ -192,6 +192,42 @@ class Invite(Base):
             self.assertEqual(cm.exception.status, status)
 
 
+class Connector(Base):
+    """P23-270: the connector entry of a live guest, again, for a re-paste. A read; the entry holds no token."""
+
+    def installed(self, launcher=True):
+        version = self.dir / "app" / ("b" * 40)
+        version.mkdir(parents=True)
+        (version / "INSTALLED_REF").write_text("b" * 40, encoding="ascii")
+        if launcher:
+            (self.dir / "app" / "guest_stdio.py").write_text("# launcher\n", encoding="utf-8")
+        return mock.patch.object(config, "REPO", version)
+
+    def test_a_connector_read_names_the_room_and_the_published_launcher_and_changes_nothing(self):
+        self.guests.add("cowork")
+        before, rows = len(list(self.store.all_events())), self.guests.rows()
+        with self.installed():
+            out = steward_guest.connector(self.guests, "cowork")
+        self.assertEqual((out["outcome"], out["name"], out["room"]), ("connector", "cowork", config.PROJECT))
+        self.assertEqual(out["connector"]["args"], [str(self.dir / "app" / "guest_stdio.py"), "cowork"])
+        self.assertEqual(out["connector"]["env"], {"ROOM_ID": config.PROJECT})
+        self.assertNotIn(self.token(), json.dumps(out))
+        self.assertEqual((len(list(self.store.all_events())), self.guests.rows()), (before, rows), "a connector read records and mints nothing")
+
+    def test_an_unknown_or_revoked_guest_a_bad_name_or_an_installed_room_with_no_launcher_is_refused_by_name(self):
+        self.guests.add("cowork")
+        self.guests.add("other")
+        self.guests.revoke("other")
+        with self.installed(launcher=False):
+            cases = (("cowork", 409, "no published guest launcher"), ("other", 409, "not a live guest"), ("nobody", 409, "not a live guest"),
+                     ("Bad", 400, "name is"), (3, 400, "name is"))
+            for name, status, word in cases:
+                with self.subTest(name=name), self.assertRaises(SeatError) as cm:
+                    steward_guest.connector(self.guests, name)
+                self.assertEqual(cm.exception.status, status)
+                self.assertIn(word, cm.exception.detail)
+
+
 class Route(Base):
     """POST /api/steward/guest through the real server; steward_link.require is the link bearer check, pinned in test_steward_link."""
 
@@ -227,6 +263,19 @@ class Route(Base):
         before = len(list(self.store.all_events()))
         code, out = self.post({"op": "invite", "name": "cowork"}, receipt="")
         self.assertEqual((code, out["outcome"]), (200, "invited"))
+        self.assertEqual(len(list(self.store.all_events())), before)
+
+    def test_a_connector_through_the_route_needs_no_receipt_echoes_the_entry_and_changes_nothing(self):
+        self.guests.add("cowork")
+        before = len(list(self.store.all_events()))
+        version = self.dir / "app" / ("b" * 40)
+        version.mkdir(parents=True)
+        (version / "INSTALLED_REF").write_text("b" * 40, encoding="ascii")
+        (self.dir / "app" / "guest_stdio.py").write_text("# launcher\n", encoding="utf-8")
+        with mock.patch.object(config, "REPO", version):
+            code, out = self.post({"op": "connector", "name": "cowork"}, receipt="")
+        self.assertEqual((code, out["outcome"], out["room"], out["connector"]["args"][1]), (200, "connector", config.PROJECT, "cowork"))
+        self.assertNotIn("PYTHONPATH", out["connector"]["env"])
         self.assertEqual(len(list(self.store.all_events())), before)
 
     def test_exact_keys_and_ops_other_keys_and_a_revoke_are_refused_by_name_and_change_nothing(self):

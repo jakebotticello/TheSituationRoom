@@ -1,14 +1,18 @@
-// One permission action used by the Desk and Stream. Preview and issue stay bound to the same row.
+// approval-overrule.js v1.1 — One permission action used by the Desk and Stream. Preview and issue stay bound to the same row.
 import {api as roomApi} from "/web/room.js";
 
 const terminal = new Set(["consumed", "expired", "allowed", "dismissed", "superseded"]);
-export function mountAction(host, row, {api = roomApi, changed = () => {}} = {}) {
+export function mountAction(host, row, {api = roomApi, changed = () => {}, presentation = "default"} = {}) {
+  const desk = presentation === "desk";
   let preview = null, busy = false;
-  const label = document.createElement("div"); label.className = "note";
-  const controls = document.createElement("div");
+  const label = document.createElement("div"); label.className = "note approval-status";
+  const controls = document.createElement("div"); controls.className = "approval-controls";
   const full = document.createElement("pre"); full.style.whiteSpace = "pre-wrap";
-  const result = document.createElement("div"); result.className = "note"; result.setAttribute("role", "status");
-  host.append(label, controls, full, result);
+  full.className = "approval-call";
+  if (desk) { full.tabIndex = 0; full.hidden = true; full.setAttribute("aria-label", "Complete permission call"); }
+  const result = document.createElement("div"); result.className = "note approval-result"; result.setAttribute("role", "status");
+  if (desk) host.append(label, full, controls, result);
+  else host.append(label, controls, full, result);
   const button = (text, key, run) => {
     const b = document.createElement("button"); b.textContent = text; b.dataset[key] = "";
     b.addEventListener("click", run); controls.appendChild(b); return b;
@@ -45,16 +49,21 @@ export function mountAction(host, row, {api = roomApi, changed = () => {}} = {})
               || (row.call_sha256 && row.call_sha256 !== p.call_sha256)) throw new Error("Private preview echo mismatch");
           preview = p; row = {...row, state: p.state, available: p.available ?? true, mode: p.mode};
           full.textContent = JSON.stringify(p.call, null, 2);
+          if (desk) full.hidden = false;
           result.textContent = "Review the complete call before granting permission.";
         } catch (e) { result.textContent = `Preview unreadable: ${e.message}`; }
-        finally { busy = false; paint(); }
+        finally { busy = false; paint(); if (desk && preview) full.focus(); }
       });
       return;
     }
     if (row.state === "issued") { result.textContent = "Permission issued · admission pending"; return; }
     const issueButton = button("Overrule once", "overruleIssue", () => issue());
     const input = document.createElement("input"); input.type = "text"; input.placeholder = "chimichanga";
-    input.dataset.overruleWord = ""; input.setAttribute("aria-label", "Permission reply"); controls.appendChild(input);
+    input.dataset.overruleWord = ""; input.setAttribute("aria-label", "Permission reply");
+    if (desk) {
+      const field = document.createElement("label"); field.className = "approval-word"; field.textContent = "Permission reply";
+      field.appendChild(input); controls.appendChild(field);
+    } else controls.appendChild(input);
     const reply = button("Send permission reply", "overruleReply", () => issue(input.value));
     reply.disabled = true;
     input.addEventListener("input", () => { reply.disabled = busy || input.value.trim().toLowerCase() !== "chimichanga"; });

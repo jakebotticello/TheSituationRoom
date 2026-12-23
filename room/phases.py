@@ -29,7 +29,12 @@ UNCUT = ("this ledger has not had its cutover; run the cutover first: phase op=c
          "status changes) before any other write")
 CUTOVER_PHASE = -1                       # the cutover ruling's phase_id column: marker metadata, never a selectable phase
 VIEW_ONLY = ("version", "cursor", "export", "held", "cutover")       # the view's keys that are not the compatible phases.json
-OPS = ("show", "history", "import", "add_phase", "remove_phase", "renumber", "add_item", "update", "hold", "cutover", "render")
+OPS = ("show", "history", "import", "add_phase", "remove_phase", "renumber", "add_item", "update", "hold", "cutover", "render",
+       "add_milestone", "close_milestone")
+# P53-1 (owner room:1457413): a milestone is a contiguous run of phases, from its `from_phase` up to the next milestone's. The list lives in the
+# checkpoint state (not a table) and the view carries `milestones` only once one is stored; a room with none has the implicit open M1 below.
+MILESTONE_OPS = ("add_milestone", "close_milestone")
+IMPLICIT_M1 = {"id": 1, "name": "Milestone 1", "from_phase": 0, "closed": False}
 # The six item and phase rulings the ledger no longer takes: their history still folds, and the refusal says where each went.
 _ITEM_OP = "set the item's state, wording, home or trigger with update (ledger_update)"
 RETIRED = {op: _ITEM_OP for op in ("amend", "check", "defer", "undefer")}
@@ -74,9 +79,11 @@ def fold_sql(c, ev, rowid):
     if kind == "phase_import":
         payload = meta["payload"]
         source = payload["ledger"]
-        state = {"base": {k: v for k, v in source.items() if k not in ("phases", "observed", "passed")},
+        state = {"base": {k: v for k, v in source.items() if k not in ("phases", "observed", "passed", "milestones")},
                  "source": payload["source"], "export": {"status": "pending"}}
         state["base"].update(payload.get("wording", {}))
+        if "milestones" in source:        # an exported ledger carries its milestones back in; they live beside holds and cutover, not in base
+            state["milestones"] = source["milestones"]
         mapped = {(m["phase"], m["ordinal"]): m for m in payload["mapping"]}
         acceptance_ids = {}
         for ordinal, phase in enumerate(source["phases"]):
@@ -135,6 +142,8 @@ def fold_sql(c, ev, rowid):
             for d in payload["dispositions"]:
                 if d["action"] == "hold":
                     state.setdefault("holds", {})[str(d["phase_id"])] = record
+        elif op in MILESTONE_OPS:
+            state["milestones"] = payload["milestones"]       # the event carries the whole resulting list, so a replay needs no constant
         _ruling(c, arc, rowid, 0, op, phase_id, item, revision, record)
         version += 1
         state["export"] = dict(state["export"], status="pending")
@@ -232,6 +241,8 @@ def _snapshot(query, arc, include_board_keys=False):
     result.update(phases=list(phase_map.values()), observed=observed, passed=list(passed.values()),
                   version=version, cursor=cursor, export=state["export"],
                   held=sorted(int(k) for k in state.get("holds", {})), cutover=state.get("cutover"))
+    if "milestones" in state:         # absent until a milestone is stored, so another room's view and phases.json stay byte for byte
+        result["milestones"] = copy.deepcopy(state["milestones"])
     return result
 
 
@@ -360,9 +371,35 @@ def _keys(value):
     return value
 
 
+def _milestones_ok(value):
+    """The milestone list, or a refusal by name. Ids run 1..n in order, the first starts at phase 0 and each later start is greater than the
+    one before, every name is a unique nonempty string and `closed` a bool, with no other key. Checks a writer's RESULT and an import alike."""
+    if not isinstance(value, list) or not value:
+        raise PhaseError("milestones requires a nonempty list")
+    names, last = set(), -1
+    for place, m in enumerate(value, 1):
+        if not isinstance(m, dict) or set(m) != {"id", "name", "from_phase", "closed"}:
+            raise PhaseError("each milestone is exactly {id, name, from_phase, closed}")
+        if type(m["id"]) is not int or m["id"] != place:
+            raise PhaseError(f"milestone ids run 1..n in order; got {m['id']!r} in place {place}")
+        start = m["from_phase"]
+        if type(start) is not int or (start != 0 if place == 1 else start <= last):
+            raise PhaseError("milestone from_phase requires integers that start at 0 and strictly increase")
+        _required_string(m["name"], "milestone name")
+        if m["name"] in names:
+            raise PhaseError(f"duplicate milestone name {m['name']!r}")
+        if type(m["closed"]) is not bool:
+            raise PhaseError("milestone closed requires true or false")
+        names.add(m["name"])
+        last = start
+    return value
+
+
 def validate_import(source, mapping):
     if not isinstance(source, dict) or not all(isinstance(source.get(k), list) for k in ("phases", "observed", "passed")):
         raise PhaseError("import requires phases, observed and passed arrays")
+    if "milestones" in source:
+        _milestones_ok(source["milestones"])
     if not isinstance(mapping, list):
         raise PhaseError("import requires explicit ID mapping")
     phases, slots, ids, accepts = set(), set(), set(), set()
@@ -592,6 +629,8 @@ class Ledger:
     def __init__(self, log, store, arc, repo, project="tsar"):
         self.log, self.store, self.arc, self.repo, self.project = log, store, arc, pathlib.Path(repo), project
         self.render_lock = threading.RLock()
+        self._poll_lock = threading.Lock()
+        self._poll_token = None
 
     def imported(self):
         return bool(self.log.transact(lambda tx: tx.query("SELECT 1 FROM projection_checkpoints WHERE name=?", ("phase:" + self.arc,))))
@@ -664,14 +703,21 @@ class Ledger:
         return self.log.transact(lambda tx: _history(tx.query, self.arc))
 
     def poll(self):
-        try:
-            view = self.snapshot()
-            self.store.set_phases({k: view[k] for k in ("version", "cursor", "export")})
-            error = view["export"].get("error") if view["export"]["status"] == "error" else None
-            self.store.set_error("phase_export", error)
-            self.store.set_error("phases", None)
-        except PhaseError as error:
-            self.store.set_error("phases", str(error))
+        with self._poll_lock:
+            try:
+                rows = self.log.phase_read("SELECT version,last_rowid FROM projection_checkpoints WHERE name=?",
+                                           ("phase:" + self.arc,))
+                if rows and rows[0] == self._poll_token:
+                    return
+                view = self.snapshot()
+                self.store.set_phases({k: view[k] for k in ("version", "cursor", "export")})
+                error = view["export"].get("error") if view["export"]["status"] == "error" else None
+                self.store.set_error("phase_export", error)
+                self.store.set_error("phases", None)
+                self._poll_token = (view["version"], view["cursor"])
+            except PhaseError as error:
+                self._poll_token = None
+                self.store.set_error("phases", str(error))
 
     def _publish(self, ev):
         db.publish(self.log, self.store, ev)
@@ -757,7 +803,7 @@ class Ledger:
         op = args.get("op")
         if op in RETIRED:
             raise PhaseError(f"{op} has ended; {RETIRED[op]}")
-        if op not in ("add_phase", "remove_phase", "renumber", "add_item", "update", "hold", "cutover"):
+        if op not in ("add_phase", "remove_phase", "renumber", "add_item", "update", "hold", "cutover", *MILESTONE_OPS):
             raise PhaseError("unsupported phase mutation")
         generated = args.get("request_id") is None       # a call with none gets one from the room (echoed), and a given one still dedupes a retry
         request = "ph-" + secrets.token_hex(8) if generated else _required_string(args.get("request_id"), "request_id")
@@ -829,12 +875,13 @@ class Ledger:
                 first.append(write("cutover", cut, version, request + "#cutover"))
                 version += 1
             echo = {**({"request_id": request} if generated else {}), **({"cutover": "implicit"} if implicit else {}),
+                    **({"milestones": payload["milestones"]} if op in MILESTONE_OPS else {}),
                     **({"evidence_effect": f"{ignored} not applied: it applies only when acceptance or phase_id changes on a checked or deferred row"}
                        if ignored else {})}
             ev = write(op, payload, version, request, **({"echo": echo} if echo else {}))      # kept on the event, so a replay answers the same fields
             result = {"id": ev["id"], "version": version, "cursor": ev["source"]["rowid"], **echo}
             touched = {d["phase_id"] for d in payload["dispositions"]} if op == "cutover" else (
-                {payload["phase_id"]} | {pid for (pid,) in before}) if op != "add_phase" else set()
+                {payload["phase_id"]} | {pid for (pid,) in before}) if op != "add_phase" and op not in MILESTONE_OPS else set()
             events, moves = self._settle(tx, ev, version, sorted(touched), request, actor, generation, evidence, authority, fingerprint)
             if moves:
                 result.update(version=version + len(moves), cursor=events[-1]["source"]["rowid"], derived=moves)
@@ -983,6 +1030,8 @@ class Ledger:
             pid, ordinal, revision, raw, keys = rows[0]
             payload = {"phase_id": pid, "ordinal": ordinal, "revision": revision, "item_id": item}
             return self._prepare_update(query, view, args, payload, json.loads(raw), json.loads(keys))
+        if op in MILESTONE_OPS:
+            return self._prepare_milestone(view, op, args, fields)
         if op in ("add_phase", "add_item"):
             args, fields = _lift_phase_id(args, fields)
         pid = _phase_id(args.get("phase_id"))
@@ -1032,6 +1081,33 @@ class Ledger:
         payload.update(item_id=item, ordinal=ordinal, revision=1, board_keys=_keys(fields["board_keys"]),
                        fields={k: v for k, v in fields.items() if k != "board_keys"})
         return payload
+
+    def _prepare_milestone(self, view, op, args, fields):
+        """add_milestone (phase_id, the start, and fields {name}) appends a milestone after the newest; close_milestone (milestone, closed) flips one's
+        flag. Either starts from the stored list, or the implicit open M1 when none is stored, and the payload carries the WHOLE resulting list. Its
+        phase_id is the milestone's start, so the ruling row and the record have a phase; no phase's status moves."""
+        milestones = copy.deepcopy(view.get("milestones") or [IMPLICIT_M1])
+        if op == "add_milestone":
+            args, fields = _lift_phase_id(args, fields)
+            start = _phase_id(args.get("phase_id"))
+            if set(fields) != {"name"}:
+                raise PhaseError("add_milestone fields must be exactly {name}")
+            if start not in {p["id"] for p in view["phases"]}:
+                raise PhaseError(f"unknown phase_id {start}: a milestone starts at an existing phase")
+            if start <= milestones[-1]["from_phase"]:
+                raise PhaseError(f"a new milestone starts after the newest one (phase {milestones[-1]['from_phase']}); got {start}")
+            milestones.append({"id": milestones[-1]["id"] + 1, "name": fields["name"], "from_phase": start, "closed": False})
+            return {"phase_id": start, "milestones": _milestones_ok(milestones)}
+        ident, closed = args.get("milestone"), args.get("closed")
+        if type(closed) is not bool:
+            raise PhaseError("close_milestone requires closed true or false")
+        found = [m for m in milestones if type(ident) is int and m["id"] == ident]
+        if not found:
+            raise PhaseError(f"unknown milestone {ident!r}; the ids are {[m['id'] for m in milestones]}")
+        if found[0]["closed"] == closed:
+            raise PhaseError(f"milestone {ident} is already {'closed' if closed else 'open'}; nothing was written")
+        found[0]["closed"] = closed
+        return {"phase_id": found[0]["from_phase"], "milestones": _milestones_ok(milestones)}
 
     def _prepare_cutover(self, query, view, args):
         """The one cutover ruling: from here a phase's pass is derived from its rows. It names, exactly, every phase whose status the

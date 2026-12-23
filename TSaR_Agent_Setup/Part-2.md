@@ -52,14 +52,14 @@ It must print nothing; anything it prints is a failed check: STOP. Then install:
 cd C:\TSaR
 python -m room.install main --start-host
 ```
-This runs for about a minute with no output: tell the person first and do not interrupt it. It publishes the app under `%LOCALAPPDATA%\TSaR\app\<sha>`, records your Python, writes the launchers, registers the Steward task and starts it.
+This runs for about a minute with no output, and longer on a first install: with no Code Map runtime cache yet, it downloads the runtime first (it needs the internet). Tell the person first and do not interrupt it. If a download fails it prints `could not be fetched`, installs and selects nothing, and running it again fetches only what is missing. It publishes the app under `%LOCALAPPDATA%\TSaR\app\<sha>`, records your Python, writes the launchers, registers the Steward task and starts it.
 Touches: `%LOCALAPPDATA%\TSaR\app\` (`<sha>\`, `current.txt`, `python.txt`, `tsar_launch.exe`, `canon_stdio.py`) and the Steward's Scheduler task. Then wait for the cockpit's port, checking every 2 seconds for a minute:
 ```
 for ($i = 0; $i -lt 30; $i++) { if ((Test-NetConnection 127.0.0.1 -Port 8780 -WarningAction SilentlyContinue).TcpTestSucceeded) { 'listening'; break }; Start-Sleep 2 }
 python -m room.install --status
 git -C C:\TSaR rev-parse main
 ```
-Until a room is started the cockpit is the switchboard, on port 8780 (the Steward is on 8781). The first room gets its own page only after step 14 starts it, on the first free port above 8787 that no registered room holds: usually 8788, but read the real port off its Projects row, never assume it. `listening` must print within the minute. `--status` prints one JSON line, `{"current": {"ref": <sha>, "error": null}, "installed": [...]}`, and `current.ref` must equal the commit the last line prints. A `ref` of `null` with an `error` text means no usable version is selected: STOP and show the person the line (a `null` `ref` with a `null` `error` means no version is selected). (Running the install again would change nothing; it is not a step.) Do NOT run `python -m room.host` by hand.
+Until a room is started the cockpit is the switchboard, on port 8780 (the Steward is on 8781). The first room gets its own page only after step 14 starts it, on the first free port above 8787 that no registered room holds: usually 8788, but read the real port off its Projects row, never assume it. `listening` must print within the minute. `--status` prints one JSON line, `{"current": {"ref": <sha>, "error": null}, "installed": [...]}`, and `current.ref` must equal the commit the last line prints. A `ref` of `null` with an `error` text means no usable version is selected: STOP and show the person the line (a `null` `ref` with a `null` `error` means no version is selected). (Running the install again would change nothing here, and it is not a step; the one retry is the `could not be fetched` refusal above, which the person fixes by getting online and rerunning step 11.) Do NOT run `python -m room.host` by hand.
 
 On this first start the host registers the person's first room, paused (step 14). The port can answer before that is finished, so wait for the request's own state, checking every 2 seconds for a minute:
 ```

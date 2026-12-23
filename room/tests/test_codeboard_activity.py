@@ -25,6 +25,30 @@ class ActivityCase(StoreCase):
 
 
 class Presence(ActivityCase):
+    def test_requests_expire_only_their_board_and_maintenance_reaps_abandoned_boards(self):
+        self.create()
+        self.activity.note(ENGI, "board-a", "board")
+        self.activity.note(ENGI, "board-b", "board")
+        self.now += codeboard_activity.EXPIRY_SECONDS
+        self.assertEqual(self.listing()["activities"], [])
+        self.assertNotIn((ENGI.arc, "board-a"), self.activity._present)
+        self.assertIn((ENGI.arc, "board-b"), self.activity._present)
+        self.activity.note(ENGI, "board-a", "map")
+        self.assertIn((ENGI.arc, "board-b"), self.activity._present)
+        self.activity.sweep()
+        self.assertNotIn((ENGI.arc, "board-b"), self.activity._present)
+        self.assertEqual([row["surface"] for row in self.listing()["activities"]], ["map"])
+
+    def test_refresh_keeps_the_actor_live_when_older_presence_expires(self):
+        self.create()
+        self.activity.note(ENGI, "board-a", "board")
+        self.activity.note(OWNER, "board-a", "board")
+        self.now += 30
+        self.activity.note(ENGI, "board-a", "map")
+        self.now += 30
+        self.activity.sweep()
+        self.assertEqual([row["actor"] for row in self.listing()["activities"]], [ENGI.actor])
+
     def test_focus_is_shown_locks_nothing_and_expires(self):
         self.create()
         said = self.on("activity.focus", {"boardId": "board-a", "surface": "board", "blockId": "m1"})["activity"]

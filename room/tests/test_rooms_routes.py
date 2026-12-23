@@ -123,6 +123,28 @@ class RoomRoutes(unittest.TestCase):
                 code, state = self.request("/api/state")
                 self.assertEqual((code, state["review_mode"]), (200, expected))
 
+    @mock.patch("room.server.registry.load", return_value={"tsar": TSAR})
+    def test_list_rereads_the_registry_only_when_its_file_changes_and_never_serves_old_rows_after_a_failure(self, load):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = pathlib.Path(folder.name) / "rooms.json"
+        path.write_text("one", encoding="utf-8")
+        with mock.patch.object(registry, "PATH", path):
+            for _ in range(2):
+                self.assertEqual(self.request("/api/rooms")[0], 200)
+            self.assertEqual(load.call_count, 1)
+            path.write_text("two, longer", encoding="utf-8")
+            load.side_effect = registry.RegistryError("rooms.json will not read")
+            for _ in range(2):
+                code, out = self.request("/api/rooms")
+                self.assertEqual((code, out["error"]), (500, "RegistryError"))
+            load.side_effect, load.return_value = None, {"tsar": dict(TSAR, display_name="Renamed")}
+            code, out = self.request("/api/rooms")
+            self.assertEqual((code, out["rooms"][0]["display_name"]), (200, "Renamed"))
+            path.unlink()
+            load.side_effect = registry.RegistryError("rooms.json is missing")
+            self.assertEqual(self.request("/api/rooms")[0], 500)
+
     @mock.patch("room.server.room_tasks.status_many")
     @mock.patch("room.server.registry.load", return_value={"tsar": TSAR, "roomb": ROOM_B})
     def test_slow_peer_refresh_does_not_hold_get(self, load, status_many):
@@ -166,12 +188,14 @@ class RoomRoutes(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(status_many.call_count, 2)
 
-    def steward_list(self, identity, cached=None):
+    def steward_list(self, identity, cached=None, listening=None):
         """GET /api/rooms as the Steward room, peers tsar (8787) and roomb (8788) probed by `identity(port, timeout)`; `cached` seeds the
-        PowerShell batch's row for roomb. -> roomb's status."""
+        PowerShell batch's row for roomb; `listening` is the OS's listening set (None: the table could not say, so every port is probed).
+        -> roomb's status."""
         with mock.patch.object(config, "PROJECT", service.ID), \
                 mock.patch("room.server.registry.load", return_value={"tsar": TSAR, "roomb": ROOM_B}), \
                 mock.patch("room.server.room_tasks.status_many", return_value={}), \
+                mock.patch("room.server.peer.listening_ports", return_value=listening), \
                 mock.patch("room.server.local_http.identity", side_effect=identity) as probe:
             if cached is not None:
                 self.srv.peer_statuses.set("roomb", cached)
@@ -204,6 +228,18 @@ class RoomRoutes(unittest.TestCase):
         def garbled(port, timeout):
             raise ValueError("not an object")
         self.assertIs(self.steward_list(garbled, cached={"id": "roomb", "up": True})["up"], True)
+
+    def test_steward_list_a_port_nobody_listens_on_is_down_unprobed_even_from_a_cached_up(self):
+        status = self.steward_list(lambda port, timeout: {"room_id": "tsar", "boot_id": "b"}, cached={"id": "roomb", "up": True, "boot_id": "old"},
+                                   listening={8787})
+        self.assertEqual((status["up"], status["boot_id"], status["error"], status["age"]), (False, None, None, 0))
+        self.assertEqual([call.args[0] for call in self.probe.call_args_list], [8787])        # roomb's port was never dialed
+
+    def test_steward_list_a_listening_port_is_probed_with_the_full_bound(self):
+        status = self.steward_list(lambda port, timeout: {"room_id": "roomb", "boot_id": "b1", "code_ref": "r1"}, listening={8787, 8788})
+        self.assertEqual((status["up"], status["boot_id"]), (True, "b1"))
+        self.assertEqual(sorted(call.args[0] for call in self.probe.call_args_list), [8787, 8788])
+        self.assertTrue(all(call.args[1] == 1 for call in self.probe.call_args_list))
 
     def test_steward_list_probes_the_peers_concurrently(self):
         both = threading.Barrier(2, timeout=5)         # a sequential probe never gets the second caller there: the wait breaks

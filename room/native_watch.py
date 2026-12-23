@@ -121,15 +121,28 @@ def _ages(stamps, now):
     return int(max(ages)) if ages else None
 
 
-def delivery_rows(room, now=None):
+def _timed(laps, name, fn, *args, **kw):
+    """fn(*args, **kw), its seconds added to laps[name] when `laps` is a dict."""
+    if laps is None:
+        return fn(*args, **kw)
+    started = time.perf_counter()
+    try:
+        return fn(*args, **kw)
+    finally:
+        laps[name] = laps.get(name, 0.0) + time.perf_counter() - started
+
+
+def delivery_rows(room, now=None, laps=None, probe=None):
     """-> {chair: {"needs_resolve": {count, oldest_age_s}, "delivery_unknown": {count, oldest_age_s}, "fenced": bool}}, only
     for chairs with something to show. needs_resolve is an ambiguous native attempt (batches.unresolved), delivery_unknown
-    is mail submitted whose read nothing confirmed (bridge.unconfirmed). Ages are None when a time cannot be read."""
+    is mail submitted whose read nothing confirmed (bridge.unconfirmed). Ages are None when a time cannot be read.
+    `laps`, a dict, gets the seconds those two calls took, summed over the chairs, as "unresolved" and "unconfirmed". `probe`
+    (room/scanprobe.py) is handed to both, to split those seconds; with none they are called exactly as before."""
     now = time.time() if now is None else now
-    out = {}
+    out, kw = {}, {} if probe is None else {"probe": probe}
     for chair in list(room.occupancy.adapters):
-        stuck = [a for a in batches.unresolved(room.store, chair) if a.get("stage") == "needs_resolve"]
-        unknown = bridge.unconfirmed(room.store, chair)
+        stuck = [a for a in _timed(laps, "unresolved", batches.unresolved, room.store, chair, **kw) if a.get("stage") == "needs_resolve"]
+        unknown = _timed(laps, "unconfirmed", bridge.unconfirmed, room.store, chair, **kw)
         newest = batches._newest(room.store, chair)
         fenced = bool(newest and newest["transport"] == TRANSPORT and newest["state"] == "fenced")
         if stuck or unknown or fenced:

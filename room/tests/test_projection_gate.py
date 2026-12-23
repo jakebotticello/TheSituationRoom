@@ -6,7 +6,7 @@ output, and always agree with a fold of the whole log.
 import unittest
 from unittest import mock
 
-from room import board, desk, gates, roomconfig
+from room import board, desk, deskfold, gates, roomconfig
 from room.store import Store
 
 ARC = "T_arc"
@@ -37,6 +37,7 @@ def without_age(rows):
 class Base(unittest.TestCase):
     def setUp(self):
         self.store = Store()
+        self.fold = self.store.register_fold("desk", ("desk",), deskfold.DeskFold)      # the room registers it before the gate (eviction.register)
         self.published = []
         real = self.store.publish
         self.store.publish = lambda name, data: (self.published.append(name), real(name, data))[1]
@@ -122,12 +123,16 @@ class DeskGate(Base):
         self.assertEqual(without_age(self.store.desk), without_age(self.full_desk()))
 
     def test_a_same_id_republish_of_an_ask_refolds(self):
-        self.store.upsert_event(ask_ev(1))
-        self.desk_gate.run()
-        self.store.upsert_event(ask_ev(1, "- D1: pick one, edited"))
-        self.assertTrue(self.desk_gate.run())
-        self.assertEqual(self.store.desk[0]["items"][0]["text"], "pick one, edited")
-        self.assertEqual(without_age(self.store.desk), without_age(self.full_desk()))
+        """On a bare Store (no Desk fold): the room's events are append-only and the fold refuses a republish (StoreError), so only
+        the gate's own revision rule is under test here."""
+        bare = Store()
+        gate = gates.DeskGate(bare)
+        bare.upsert_event(ask_ev(1))
+        gate.run()
+        bare.upsert_event(ask_ev(1, "- D1: pick one, edited"))
+        self.assertTrue(gate.run())
+        self.assertEqual(bare.desk[0]["items"][0]["text"], "pick one, edited")
+        self.assertEqual(without_age(bare.desk), without_age(desk.build_desk(list(bare.events.values()))[0]))
 
     def test_a_live_role_change_refolds_with_no_new_desk_event(self):
         """F1 (Fable on gates.py): closes() reads who holds a role NOW, and seatreg re-freezes the config live."""
@@ -143,6 +148,85 @@ class DeskGate(Base):
         self.assertTrue(self.desk_gate.run())                                           # no ask or answer moved, the holder did
         self.assertEqual(self.store.desk, [])
         self.assertFalse(self.desk_gate.run())                                          # and an unchanged config does not refold
+
+    # ---- e1: the rows are the Desk's open set (the fold, else the log, else the hot events); the cross-check runs beside them.
+    def lose_ask(self, ask_id):
+        """The fold forgets an ask the hot bucket still has: a deliberate disagreement."""
+        for held in (self.fold.asks, self.fold.answers, self.fold.tags):
+            held.pop(ask_id, None)
+
+    def test_the_served_rows_are_the_folds_and_the_check_is_told_how_many(self):
+        self.store.upsert_event(ask_ev(1))
+        real, seen = deskfold.check, []
+
+        def spy(*args):
+            seen.append(args)
+            return real(*args)
+        with mock.patch.object(deskfold, "check", spy), mock.patch.object(desk, "_age_s", return_value=10):
+            self.assertTrue(self.desk_gate.run())
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((seen[0][0], seen[0][1], seen[0][4]), (self.store, None, 1))
+        self.assertEqual(self.store.desk, [dict(row, age_s=10) for row in desk.desk_rows(*self.fold.pair())])
+        self.assertEqual(without_age(self.store.desk), without_age(self.full_desk()))
+
+    def test_the_gate_serves_the_fold_not_the_hot_bucket(self):
+        self.store.upsert_event(ask_ev(1))
+        self.lose_ask("room:1")                                                          # the fold and the hot bucket now differ
+        self.assertTrue(self.desk_gate.run())
+        self.assertEqual(self.store.desk, [])                                            # the fold's rows
+
+    def test_a_named_desk_fold_error_moves_the_gate_to_the_events_a_store_without_a_log_holds(self):
+        self.store.upsert_event(ask_ev(1))
+        self.lose_ask("room:1")
+        self.store.set_error("desk_fold", "named")
+        self.assertTrue(self.desk_gate.run())
+        self.assertEqual([row["id"] for row in self.store.desk], ["room:1"])              # the ask is still on the owner's Desk
+
+    def test_a_check_that_raised_is_named_counted_and_the_rows_are_still_served(self):
+        self.store.upsert_event(ask_ev(1))
+        with mock.patch.object(deskfold, "check", side_effect=RuntimeError("boom")):
+            self.desk_gate.run()
+        self.assertEqual([row["id"] for row in self.store.desk], ["room:1"])
+        self.assertEqual(self.store.desk_fold["errors"], 1)
+        self.assertEqual(self.store.errors["desk_fold"]["detail"], "cross-check: RuntimeError: boom")
+
+    def test_an_error_the_check_names_this_pass_serves_the_log_at_once_with_no_new_desk_event(self):
+        self.store.upsert_event(ask_ev(1))
+        self.lose_ask("room:1")                                                          # the fold omits an ask the log holds
+
+        def names(store, *_):
+            store.set_error("desk_fold", "mismatch")                                     # naming moves neither the revision nor the config
+        with mock.patch.object(deskfold, "check", side_effect=names):
+            self.assertTrue(self.desk_gate.run())
+        self.assertEqual([row["id"] for row in self.store.desk], ["room:1"])              # served in the same pass
+        self.assertFalse(self.desk_gate.run())                                           # and the next pass keeps it, no refold
+        self.assertEqual([row["id"] for row in self.store.desk], ["room:1"])
+
+    def test_no_registered_fold_serves_the_open_set_without_it_and_names_the_error(self):
+        bare = Store()
+        gate = gates.DeskGate(bare)
+        bare.upsert_event(ask_ev(1))
+        self.assertTrue(gate.run())
+        self.assertEqual([row["id"] for row in bare.desk], ["room:1"])
+        self.assertEqual(bare.desk_fold["errors"], 1)
+        self.assertIn("no desk fold", bare.errors["desk_fold"]["detail"])
+
+    def test_asks_in_two_arcs_and_arc_null_with_every_kind_of_answer_serve_what_the_hot_read_serves(self):
+        def put(i, body, arc):
+            self.store.upsert_event(dict(ask_ev(i, body), arc=arc))
+        put(1, "- D1: kept in the arc", ARC)
+        put(2, "- D2: other arc", "Other_arc")
+        put(3, "- D3: no arc", None)
+        put(4, "- D4: closed by the owner", ARC)
+        put(5, "- D5: closed by an import", ARC)
+        put(6, "- D6: a stranger answers", ARC)
+        self.store.upsert_event(dict(answer_ev(7, "room:4"), meta={"tag": "D4", "disposition": "answered"}))
+        self.store.upsert_event(dict(answer_ev(8, "room:5"), **{"from": "c9"},
+                                     meta={"tag": "D5", "disposition": "done", "source_file": f"{ARC}/f.md"}))
+        self.store.upsert_event(dict(answer_ev(9, "room:6"), **{"from": "stranger"}, meta={"tag": "D6", "disposition": "done"}))
+        self.assertTrue(self.desk_gate.run())
+        self.assertEqual([row["id"] for row in self.store.desk], ["room:1", "room:2", "room:3", "room:6"])
+        self.assertEqual(without_age(self.store.desk), without_age(self.full_desk()))
 
     def test_only_a_room_ask_or_answer_is_a_desk_input(self):
         say = {"id": "room:3", "arc": ARC, "from": "c1", "to": ["jake"], "kind": "say", "source": {"type": "room"}}

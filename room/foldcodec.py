@@ -1,10 +1,11 @@
 """One codec for a fold's state, and the digest two states are compared by (G31 slice 1).
 
-The folds hold plain Python values: dict, OrderedDict (an order that is state), set, tuple, list and scalars, with tuple keys.
-`dump` writes them as tagged JSON so `load` gives back the same types; any other type raises by name, so a fold that grows a
-value the codec cannot hold fails at the dump and not at a restore. `digest` is what a checkpoint is compared by: `canon`
-sorts what has no order (dict, set) and keeps what has (OrderedDict, list, tuple).
+The folds hold plain Python values: dict, OrderedDict (an order that is state), set, tuple, list, array('q') and scalars, with
+tuple keys. `dump` writes them as tagged JSON so `load` gives back the same types; any other type raises by name, so a fold
+that grows a value the codec cannot hold fails at the dump and not at a restore. `digest` is what a checkpoint is compared by:
+`canon` sorts what has no order (dict, set) and keeps what has (OrderedDict, list, tuple, array).
 """
+import array
 import collections
 import hashlib
 import json
@@ -25,6 +26,8 @@ def _enc(x, path):
         return {"$t": [_enc(v, path) for v in x]}
     if isinstance(x, list):
         return [_enc(v, path) for v in x]
+    if isinstance(x, array.array) and x.typecode == "q":
+        return {"$a": x.tolist()}
     if x is None or isinstance(x, (str, int, float, bool)):
         return x
     raise CodecError(f"no codec for {type(x).__name__} at {path or 'the top'}")
@@ -43,6 +46,8 @@ def _dec(x):
             return {_dec(v) for v in body}
         if tag == "$t":
             return tuple(_dec(v) for v in body)
+        if tag == "$a":
+            return array.array("q", body)
         raise CodecError(f"unknown tag {tag!r}")
     return x
 
@@ -68,7 +73,7 @@ def canon(x):
         return [[canon(k), canon(v)] for k, v in items]
     if isinstance(x, (set, frozenset)):
         return sorted((canon(v) for v in x), key=repr)
-    if isinstance(x, (list, tuple)):
+    if isinstance(x, (list, tuple, array.array)):
         return [canon(v) for v in x]
     return x
 

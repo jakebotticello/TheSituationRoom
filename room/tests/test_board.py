@@ -4,12 +4,17 @@ fold the panel reads. Real store, log and MCP room; a temp boards dir.
     python -m unittest discover -s room/tests -t .
 """
 import json
+import os
 import pathlib
+import shutil
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
-from room import board, db, mcp
+from room import board, db, guest_room, mcp, resolve, roomconfig
 from room.store import Store
+from room.tests.outside_topology import outside_topology
 
 ARC = "T_arc"
 
@@ -319,6 +324,178 @@ class TheRelayFiles(Base):
         _, problems = board.import_files(self.store, self.log, self.boards)
         self.assertEqual(len(problems), 2, problems)
         self.assertEqual(board.import_files(self.store, self.log, self.boards / "missing")[1][0][:22], "boards dir not found: ")
+
+
+class OutsideTempPath(Base):
+    """P23-269 S3a: an outside temp path an item owns keeps its close refused until the room finds the path absent. Every
+    close reads the STORED row, a blocker is the verified OC's alone, and the relay importer meets the same check."""
+
+    def setUp(self):
+        super().setUp()
+        outside_topology(self)
+        cfg = roomconfig.RoomConfig(chairs={"oc": roomconfig.Chair("claude", roles=("OC",), arc=ARC)})
+        patch = mock.patch.object(roomconfig, "current", return_value=cfg)
+        patch.start()
+        self.addCleanup(patch.stop)
+        for chair in ("c2", "oc"):
+            self.chairs.mint(chair)
+        self.dir = pathlib.Path(self._tmp.name) / "outside"
+        self.dir.mkdir()
+        (self.dir / "left.txt").write_text("x", encoding="utf-8")
+        self.path = str(self.dir)
+
+    def ok(self, args, chair="c1"):
+        r = self.call(args, chair=chair)
+        self.assertFalse(r.get("isError"), r)
+        return r["structuredContent"]
+
+    def refused(self, args, word, chair="c1"):
+        before = len(self.log.since(0))
+        r = self.call(args, chair=chair)
+        self.assertTrue(r["isError"], r)
+        self.assertIn(word, r["content"][0]["text"])
+        self.assertEqual(len(self.log.since(0)), before, "a refusal records nothing")
+
+    def add(self, **fields):
+        return self.ok({"op": "add", "lede": "build with outside work", "temp_path": self.path, **fields})["key"]
+
+    def test_a_close_is_refused_while_the_path_exists_and_passes_with_a_receipt_once_it_is_gone(self):
+        key, other = self.add(), self.add()
+        for op, extra in (("done", {}), ("skip", {"home": "h", "trigger": "t"})):
+            self.refused({"op": op, "key": key, **extra}, "still exists")
+        self.assertEqual(self.items()[key]["section"], "tobuild")
+        shutil.rmtree(self.dir)
+        got = self.ok({"op": "done", "key": key})
+        receipt = {"path": self.path, "absent": True, "basis": "path absent at close"}
+        self.assertEqual(got["temp_receipt"], receipt)
+        close = [e for e in self.log.since(0) if (e["meta"] or {}).get("op") == "done"][-1]
+        self.assertEqual(close["meta"]["temp_receipt"], receipt, "the room stamps it; the request never carried one")
+        self.assertEqual(self.ok({"op": "skip", "key": other, "home": "h", "trigger": "t"})["temp_receipt"], receipt)
+
+    def test_a_close_that_cannot_verify_is_no_receipt(self):
+        key = self.add()
+        shutil.rmtree(self.dir)
+
+        class Denied:                      # board's own `os`, so the fence's realpath above it is untouched
+            @staticmethod
+            def lstat(p):
+                raise PermissionError(13, "denied")
+
+            def __getattr__(self, name):
+                return getattr(os, name)
+        with mock.patch.object(board, "os", Denied()):
+            self.refused({"op": "done", "key": key}, "cannot be verified absent")
+
+    def test_the_close_reads_the_stored_row_not_the_request(self):
+        key = self.add()
+        self.refused({"op": "done", "key": key, "temp_path": str(self.dir / "elsewhere")}, "register them before the close")
+        self.refused({"op": "done", "key": key, "temp_blocker": "later"}, "register them before the close")
+        plain = self.ok({"op": "add", "lede": "no outside work"})["key"]
+        self.assertNotIn("temp_receipt", self.ok({"op": "done", "key": plain}), "an item with no path closes as before")
+
+    def test_one_path_per_item_set_once_by_the_owner_of_an_open_item(self):
+        key = self.ok({"op": "add", "lede": "x"})["key"]
+        self.refused({"op": "verify", "key": key, "temp_path": self.path}, "set once, by the owner", chair="c2")
+        self.ok({"op": "verify", "key": key, "temp_path": self.path})
+        self.ok({"op": "verify", "key": key, "temp_path": self.path})              # the same path again: nothing changes
+        self.refused({"op": "verify", "key": key, "temp_path": str(self.dir / "two")}, "one outside path per item")
+        closed = self.ok({"op": "add", "lede": "closed"})["key"]
+        self.ok({"op": "done", "key": closed})
+        self.refused({"op": "verify", "key": closed, "temp_path": self.path}, "set once, by the owner")
+        self.assertIsNone(self.items()[closed].get("temp_path"), "a claim or verify never attaches a path to a closed row")
+
+    def test_only_the_verified_oc_records_a_blocker_and_it_never_forges_a_receipt(self):
+        key = self.add()
+        self.refused({"op": "verify", "key": key, "temp_blocker": "held"}, "temp_blocker is the OC's")
+        bare = self.ok({"op": "add", "lede": "no path"})["key"]
+        self.refused({"op": "verify", "key": bare, "temp_blocker": "held"}, "needs the item's temp_path first", chair="oc")
+        self.ok({"op": "verify", "key": key, "temp_blocker": "the owner keeps this build output"}, chair="oc")
+        self.refused({"op": "done", "key": key}, "still exists")                    # outstanding, never done
+        self.ok({"op": "defer", "key": key, "home": "oc", "trigger": "the owner lets it go"})
+        line = [l for l in self.ok({"op": "show"})["deferred"] if key in l][0]
+        self.assertIn(f"temp {self.path} OC-HELD: the owner keeps this build output", line)
+        shutil.rmtree(self.dir)
+        self.assertEqual(self.ok({"op": "done", "key": key})["temp_receipt"]["absent"], True,
+                         "once the same path is gone the room's receipt closes it, blocker or not")
+
+    def test_the_show_line_says_open_until_the_item_is_built(self):
+        key = self.add()
+        self.assertIn(f"temp {self.path} OPEN", [l for l in self.ok({"op": "show"})["tobuild"] if key in l][0])
+        shutil.rmtree(self.dir)
+        self.ok({"op": "done", "key": key})
+        self.assertNotIn(" OPEN", json.dumps(self.ok({"op": "show", "last": 5})))
+
+    def test_a_path_that_is_not_a_literal_local_drive_path_is_refused(self):
+        for bad in ("relative\\dir", "\\\\host\\share\\x", "\\\\?\\C:\\x", "C:\\a\\..\\b", "C:\\a:stream", "C:\\" + "x" * 300, "C:\\w*ld"):
+            with self.subTest(path=bad):
+                self.refused({"op": "add", "lede": "x", "temp_path": bad}, "literal local drive path")
+
+    def test_the_resolver_fence_judges_the_path_before_registration_and_before_every_probe(self):
+        secret = self.dir / "secret"
+        secret.mkdir()
+        with mock.patch.object(resolve, "secret_roots", return_value=(resolve.real(str(secret)),)):
+            self.refused({"op": "add", "lede": "x", "temp_path": str(secret / "out")}, "protected root")
+            self.refused({"op": "add", "lede": "x", "temp_path": str(secret)}, "protected root")
+        key = self.add()
+        shutil.rmtree(self.dir)
+        with mock.patch.object(resolve, "Roots", side_effect=RuntimeError("registry unreadable")):
+            self.refused({"op": "done", "key": key}, "the path fence could not judge it")
+            self.refused({"op": "add", "lede": "x", "temp_path": self.path}, "the path fence could not judge it")
+        self.assertIn("temp_receipt", self.ok({"op": "done", "key": key}), "the fence runs clean: now the receipt")
+
+    def test_a_junction_into_a_protected_root_is_refused(self):
+        secret, link = self.dir / "secret", self.dir / "link"
+        secret.mkdir()
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(secret)], capture_output=True)
+        if made.returncode:
+            self.skipTest("a junction could not be made here")
+        with mock.patch.object(resolve, "secret_roots", return_value=(resolve.real(str(secret)),)):
+            self.refused({"op": "add", "lede": "x", "temp_path": str(link / "out")}, "protected root")
+
+    def test_a_guest_cannot_set_the_fields_and_the_room_tool_names_them(self):
+        guest = guest_room.GuestRoom(self.room, None)          # the guest's schema is FIELDS only: mcp._only refuses before any guest lookup
+        for field in board.TEMP_FIELDS:
+            with self.assertRaises(mcp.ToolError) as r:
+                guest.call("g1", "board", {"op": "add", "lede": "x", field: self.path})
+            self.assertIn(field, str(r.exception))
+        self.assertTrue(set(board.TEMP_FIELDS) <= set(mcp.Room.TOOLS["board"]["properties"]))
+
+    def import_after(self, *steps):
+        self.seat_file([{"id": 1, "section": "tobuild", "lede": "relay work", "moved_utc": "2026-01-01T00:00:00Z"}])
+        board.import_files(self.store, self.log, self.boards)
+        key = "hid-cc9#1"
+        board.record(self.log, self.store, "cc9", ARC, "verify", key, {"temp_path": self.path}, owner="cc9")
+        for step in steps:
+            step(key)
+        return key
+
+    def relay_close(self):
+        self.seat_file([{"id": 1, "section": "built", "lede": "relay work", "moved_utc": "2099-01-01T00:00:00Z"}])
+        return board.import_files(self.store, self.log, self.boards)
+
+    def test_a_relay_close_of_a_registered_row_meets_the_same_check_after_events_that_omit_the_path_and_a_restart(self):
+        key = self.import_after(lambda k: self.ok({"op": "claim", "key": k}),
+                                lambda k: self.ok({"op": "defer", "key": k, "home": "h", "trigger": "t"}))
+        TheRelayFiles.restart(self)                                              # replay: the path comes from the log, not memory
+        made, problems = self.relay_close()
+        self.assertEqual(made, [])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("still exists", problems[0])
+        self.assertEqual(self.items()[key]["section"], "deferred", "the row did not close")
+        shutil.rmtree(self.dir)
+        made, problems = self.relay_close()
+        self.assertEqual((problems, [e["meta"]["op"] for e in made]), ([], ["done"]))
+        self.assertEqual(made[0]["meta"]["temp_receipt"]["basis"], "path absent at close")
+        self.assertEqual(self.items()[key]["section"], "built")
+
+    def test_a_relay_file_cannot_set_the_fields_and_a_relay_row_without_a_path_closes_as_before(self):
+        self.seat_file([{"id": 1, "section": "tobuild", "lede": "relay work", "temp_path": self.path, "temp_blocker": "x"}])
+        board.import_files(self.store, self.log, self.boards)
+        it = self.items()["hid-cc9#1"]
+        self.assertEqual((it.get("temp_path"), it.get("temp_blocker")), (None, None))
+        made, problems = self.relay_close()
+        self.assertEqual((problems, [e["meta"]["op"] for e in made]), ([], ["done"]))
+        self.assertNotIn("temp_receipt", made[0]["meta"])
 
 
 if __name__ == "__main__":

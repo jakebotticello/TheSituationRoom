@@ -1,5 +1,5 @@
 """A stand-in for `codex app-server --stdio`, for test_codex.py. It speaks the 0.154.0 wire shapes cxc
-measured (`_scratch/cxc_phase3_probe/wire.jsonl`) and derives its effective config FROM ITS OWN ARGV over a
+measured, and derives its effective config FROM ITS OWN ARGV over a
 baseline user config, so launch_argv is tested through the gates, not beside them.
 
 Every server-request reply and every client request is appended to $FAKE_LOG as one JSON line.
@@ -19,6 +19,9 @@ Every server-request reply and every client request is appended to $FAKE_LOG as 
                             get no reply at all (cxc2's initialize at the 12:50Z restart, room:39189)
     FAKE_DELAY=method:secs  that method's reply is sent after secs (a slow answer, P23-235)
     FAKE_HOLD_TURN=1       a turn waits (3 s) after an approval for a turn/steer before it goes on (oc#282)
+    FAKE_FORCE_STORE=value config/read reports this cli_auth_credentials_store despite the launch override (empty means missing)
+    FAKE_LOGIN_FAILS=1     account/login/start fails with an error AND stderr text that both carry the key it was sent (P54-47)
+    FAKE_EXPECT_KEY=key    the log's `login` row says whether account/login/start carried exactly this key (the key is never logged)
 
 thread/start and thread/resume answer with the effective `model`, as the pinned v2 schema requires: the requested
 one, else the user config's (USER_MODEL).
@@ -77,6 +80,8 @@ lock = threading.Lock()
 replies, waiting, steered = {}, {}, threading.Event()
 counter = [100]
 current_reviewer = [None]
+store = {"value": "file"}            # the effective cli_auth_credentials_store, set by effective()
+logged_in = [False]                  # an apiKey login was accepted in this process
 
 
 def log(rec):
@@ -94,6 +99,7 @@ def send(msg):
 def effective():
     argv, features, mcp = sys.argv[1:], dict(FEATURES), {n: {"enabled": True, "command": "x"} for n in USER_MCP}
     reviewer = "auto_review"             # a project config layer below the chair's -c override
+    store["value"] = "file"              # the measured 0.164.0 default
     for i, a in enumerate(argv):
         if a in ("--enable", "--disable") and i + 1 < len(argv):
             features[argv[i + 1]] = a == "--enable"
@@ -102,10 +108,14 @@ def effective():
             parts = key.split(".")
             if key == "approvals_reviewer":
                 reviewer = value.strip('"')
+            if key == "cli_auth_credentials_store":
+                store["value"] = value.strip('"')
             if parts[0] == "mcp_servers" and len(parts) == 3:
                 server = mcp.setdefault(parts[1], {})
                 server[parts[2]] = (value == "true") if parts[2] == "enabled" else value
     mcp.setdefault("room", {})["enabled"] = True
+    if "FAKE_FORCE_STORE" in os.environ:
+        store["value"] = os.environ["FAKE_FORCE_STORE"] or None
     for forced in filter(None, os.environ.get("FAKE_FORCE_FEATURE", "").split(",")):
         name, _, value = forced.partition("=")          # a config layer that outranks the launch flags
         features[name] = value == "true"
@@ -291,15 +301,29 @@ def with_thread_settings(result, params, resumed=False):
 
 def handle(msg):
     method, params, mid = msg.get("method"), msg.get("params") or {}, msg.get("id")
-    log({"request": method, "params": params})
+    log({"request": method, "params": dict(params, apiKey="<redacted>") if "apiKey" in params else params})
     if method == "initialize":
         log({"env_token": os.environ.get("ROOM_CHAIR_TOKEN"), "env_chair": os.environ.get("ROOM_CHAIR"),
              "argv": sys.argv[1:]})
         return {"userAgent": "fake/0.154.0"}
     if method == "config/read":
         features, mcp, reviewer = effective()
-        return {"config": {"features": features, "mcp_servers": mcp, "approvals_reviewer": reviewer},
-                "origins": {}, "layers": []}
+        config = {"features": features, "mcp_servers": mcp, "approvals_reviewer": reviewer}
+        if store["value"] is not None:
+            config["cli_auth_credentials_store"] = store["value"]
+        return {"config": config, "origins": {}, "layers": []}
+    if method == "account/login/start":
+        key = params.get("apiKey", "")
+        log({"login": "match" if key == os.environ.get("FAKE_EXPECT_KEY") else "mismatch"})
+        if os.environ.get("FAKE_LOGIN_FAILS"):
+            sys.stderr.write(f"login failed for {key}\n")
+            sys.stderr.flush()
+            raise ValueError(f"invalid credential {key}")
+        logged_in[0] = params.get("type") == "apiKey"
+        return {"type": params.get("type")}
+    if method == "account/read":
+        kind = "apiKey" if logged_in[0] else os.environ.get("FAKE_ACCOUNT_TYPE", "chatgpt")
+        return {"account": {"type": kind}, "requiresOpenaiAuth": True}
     if method == "thread/start":
         if os.environ.get("FAKE_ROOM_REFUSED"):
             raise ValueError("error creating thread: required MCP servers failed to initialize: room")

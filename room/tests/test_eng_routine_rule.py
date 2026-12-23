@@ -9,6 +9,7 @@ import os
 
 from room import config, rules
 from unittest import mock
+from room.tests.outside_topology import outside_topology
 from room.tests.test_eng_rule import PORT_READ, CHROME_READ, PYTHON_READ, RESTART_READ
 from room.tests import rootfix
 from room.tests.test_roles import Frozen
@@ -42,7 +43,7 @@ NOT_VAL = [
 ]
 # No rule names these now: allowed by default, for every chair.
 DEFAULT_ALLOWED = [
-    r"python C:\projects\sample\tsar\_scratch\lf_sha.py room/occupancy.py room/seating.py",
+    r"python C:\projects\sample\tsar\tools\lf_sha.py room/occupancy.py room/seating.py",
     rf"git -C {WT} status",
     rf"git -C {WT} diff 8960ef6 -- room/",
     rf"git -C {WT} add room/seats.py",
@@ -88,6 +89,7 @@ STILL_STOPPED = {
 class EngRoutine(Frozen):
     def setUp(self):
         super().setUp()
+        outside_topology(self)          # the seam's sandbox lies under the checkout (P23-265); a live room's home does not
         self.r = rules.Rules(config.RULES)
         self.assertIsNotNone(self.r.current(), self.r.error)
 

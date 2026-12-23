@@ -41,7 +41,7 @@ class UnknownAddress(Base):
     def test_declared_and_room_addresses_still_pass(self):
         self.chairs.mint("c2")
         self.room.declared = lambda arc: {"oc": {}, "zz": {}}
-        out = self.call("say", {"to": ["oc", "zz", "jake", "room", "c2"], "body": "x"})
+        out = self.call("say", {"to": ["oc", "zz", "jake", "room", "c2"], "body": "x", "alert": True})
         self.assertFalse(out["isError"])
         self.assertEqual(len(out["structuredContent"]["relayed"]), 3)      # oc, zz and jake cross; room and c2 stay in
 

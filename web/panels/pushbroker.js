@@ -89,6 +89,10 @@ function pendingRow(p, status, at, now, ui, live) {
   return `<li class="pb-req" data-request="${esc(p.request_id)}"><b>${esc(p.destination)}</b> <span class="pb-oid">${esc(String(p.commit_oid ?? "").slice(0, 12))}</span> ${left(secs)}${act}</li>`;
 }
 
+// A request the cache still holds after a failed poll (P57-9): said as last seen, never as live. No countdown, no button and no action slot, and
+// never pendingRow, which counts down and can draw a fresh-read prompt.
+const lastSeenRow = (p) => `<li class="pb-req pb-lastseen" data-request="${esc(p.request_id)}"><b>${esc(p.destination)}</b> <span class="pb-oid">${esc(String(p.commit_oid ?? "").slice(0, 12))}</span> <em class="pb-unknown">last seen waiting, not live</em></li>`;
+
 // The room's own /api/push/status view as the one-room control row the Steward column's tap judgment (decideStep, armedValid, openable) already reads.
 // null unless the read is an observed snapshot; the buttons never draw from anything else.
 export function localRow(view) {
@@ -115,7 +119,9 @@ function controlBody(view, now, ui) {
   const aged = Number.isFinite(status.age_s) && Number.isFinite(view.at) ? Math.max(0, Math.floor(status.age_s + (now - view.at) / 1000)) : null;
   const age = aged === null ? "" : coarse(aged);
   if (status.state === "last-observed") {
-    return `${KICKER}<p class="pb-ctl-stale">Room ${room}: last observed${age ? ` ${esc(age)} ago` : ""}, not a live grant${status.reason ? `: ${esc(status.reason)}` : ""}.</p>`;
+    const seen = Array.isArray(status.data?.pending) ? status.data.pending : [];
+    return `${KICKER}<p class="pb-ctl-stale">Room ${room}: last observed${age ? ` ${esc(age)} ago` : ""}, not a live grant${status.reason ? `: ${esc(status.reason)}` : ""}.</p>`
+      + (seen.length ? `<ul class="pb-reqs">${seen.map(lastSeenRow).join("")}</ul>` : "");
   }
   const data = status.data, pending = Array.isArray(data?.pending) ? data.pending : [];
   if (!data) return unavailable("the broker status carried no data");

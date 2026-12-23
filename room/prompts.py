@@ -295,9 +295,9 @@ class Tailer:
     def _injects(self, sid):
         """This session's injections in inj order, each with its outcome: ok | error | None (no inject_done)."""
         with self.store.lock:
-            done = projections.fold(self.store, "inject_done", ("event", "inject_done"), projections._InjectDone).outcome
-            mine = list(projections.fold(self.store, "inject", ("event", "inject"), projections._Injects).by_session.get(sid, ()))
-            out = [{"id": i, "row": row, "t": _epoch(ts), "sha": sha, "outcome": done.get(i)} for i, row, ts, sha in mine]
+            done = projections.fold(self.store, "inject_done", ("event", "inject_done"), projections._InjectDone)
+            mine = projections.fold(self.store, "inject", ("event", "inject"), projections._Injects).records(sid)
+            out = [{"id": i, "row": row, "t": t, "sha": sha, "outcome": done.get(i)} for i, row, t, sha in mine]
         return sorted(out, key=lambda j: j["row"])
 
     def _judge(self, chair, sid, s, injects):

@@ -1,4 +1,4 @@
-"""The Codex adapter (Lane H), against fake_codex_app_server.py: the manifest checks, the launch gates, the
+"""test_codex.py v1.1: the Codex adapter (Lane H), against fake_codex_app_server.py: the manifest checks, the launch gates, the
 two mediated mutation classes, the question redirect, a manifest breach, and vendor state. No real codex
 runs here; the live smoke of the pinned binary is `_scratch/codex_smoke/`.
 
@@ -18,7 +18,7 @@ import types
 import unittest
 from unittest import mock
 
-from room import approve, codex
+from room import agenthours, approve, codex
 from room.adapter import AdapterError, SpawnRequest
 from room.tests import codex_pin, rootfix
 
@@ -63,6 +63,15 @@ class Manifest(unittest.TestCase):
             with self.assertRaisesRegex(codex.CodexError, "no Codex build is pinned.*codex_pin"):
                 call()
         self.assertEqual(ran, [])
+
+    def test_all_app_server_launches_filter_inherited_credentials_without_replacing_user_filters(self):
+        for browser in (False, True):
+            with self.subTest(browser=browser):
+                argv = codex.launch_argv(present=frozenset(), browser=browser)
+                policy = [v for flag, v in zip(argv, argv[1:])
+                          if flag == "-c" and v.startswith("shell_environment_policy.")]
+                self.assertEqual(policy, ["shell_environment_policy.ignore_default_excludes=false"])
+                self.assertIn(("-c", f"mcp_servers.room.env_vars={codex.CHAIR_MCP_ENV}"), list(zip(argv, argv[1:])))
 
     def test_the_argv_is_the_manifest_and_carries_no_token(self):
         argv = codex.launch_argv(present=frozenset({"node_repl", "railway", "chrome-devtools"}))
@@ -248,6 +257,29 @@ class RoomEvents(unittest.TestCase):
         patch = self.one("item/completed", {"turnId": "t1", "item": {"type": "fileChange", "id": "p", "status": "declined",
                          "changes": [{"path": "C:\\a.txt"}, {"path": "C:\\b.txt"}]}})
         self.assertEqual(patch["body"], "C:\\a.txt\nC:\\b.txt")
+
+    def test_an_items_run_time_rides_on_its_row_only_when_it_is_usable(self):
+        def meta(ms):
+            return codex.room_events("x1", "item/completed", {"turnId": "t1", "item": {
+                "type": "commandExecution", "id": "exec-1", "command": "ping x", "durationMs": ms}})[0]["meta"]
+        self.assertEqual(meta(61000)["duration_ms"], 61000)
+        for bad in (None, -1, "5", True, float("nan"), 10 ** 400):
+            self.assertNotIn("duration_ms", meta(bad))
+
+    def test_a_command_or_mcp_call_of_a_minute_or_more_is_also_a_tool_time_row(self):
+        def rows(item, ms):
+            return codex.room_events("x1", "item/completed", {"turnId": "t1", "item": dict(item, durationMs=ms)}, 3)
+        low = agenthours.TOOL_TIME_MIN_MS
+        for item, tool in (({"type": "commandExecution", "id": "exec-1", "command": "ping x"}, "commandExecution"),
+                           ({"type": "mcpToolCall", "id": "call-1", "server": "room", "tool": "say",
+                             "status": "completed"}, "mcp__room__say")):
+            _, row = rows(item, low)
+            self.assertEqual(row, {"frm": "room", "to": ["room"], "kind": "system", "body": f"x1 {tool} ran 60 s",
+                                   "meta": {"event": "tool_time", "chair": "x1", "tool": tool, "tool_use_id": item["id"],
+                                            "duration_ms": low}})
+            for short in (None, low - 1, str(low)):
+                self.assertEqual(len(rows(item, short)), 1, short)
+        self.assertEqual(len(rows({"type": "agentMessage", "id": "m", "text": "hi"}, low)), 1)
 
     def test_turn_boundaries_are_system_lines(self):
         ev = self.one("turn/completed", {"threadId": "t", "turn": {"id": "turn-1", "status": "interrupted", "durationMs": 268}})
@@ -1326,6 +1358,24 @@ class ReviewAmendments(ChairRig):
         for name in guests:
             self.assertEqual(argv.count(f"mcp_servers.{name}.enabled=false"), 1, name)       # a guest is deduped with the extras
         self.assertEqual(pathlib.Path(path).read_bytes(), before)                               # the user's file is never changed
+
+    def test_the_installed_launcher_form_of_a_guest_connector_is_found_and_disabled_too(self):
+        """P23-270: the entry an installed room hands out is [<app>\\guest_stdio.py, <name>], with no `-m room.guest` in it."""
+        env, _ = self.home_with(self.GUESTS + "[mcp_servers.gamma]\ncommand = 'python'\nargs = ['C:\\\\app\\\\guest_stdio.py', 'g']\n"
+                                "[mcp_servers.delta]\ncommand = 'python'\nargs = ['C:/app/GUEST_STDIO.PY', 'd']\n")
+        present, guests = codex.check_user_config(env)
+        self.assertEqual(guests, ["alpha", "beta", "delta", "gamma"])
+        for name in guests:
+            self.assertIn(f"mcp_servers.{name}.enabled=false", codex.launch_argv(present=present, guests=guests))
+
+    def test_a_launcher_look_alike_is_not_a_guest_connector(self):
+        env, _ = self.home_with("[mcp_servers.bare]\ncommand = 'python'\nargs = ['C:/app/guest_stdio.py']\n"
+                                "[mcp_servers.long]\ncommand = 'python'\nargs = ['C:/app/guest_stdio.py', 'g', 'extra']\n"
+                                "[mcp_servers.other]\ncommand = 'python'\nargs = ['C:/app/canon_stdio.py', 'g']\n"
+                                "[mcp_servers.dir]\ncommand = 'python'\nargs = ['C:/app/guest_stdio.py/x', 'g']\n")
+        present, guests = codex.check_user_config(env)
+        self.assertEqual(guests, [])                                    # a bare launcher, extra args, another launcher, a folder of that name
+        self.assertTrue({"bare", "long", "other", "dir"} <= present)
 
     def test_an_unrelated_server_is_not_a_guest_but_the_launch_still_disables_it(self):
         env, _ = self.home_with(self.GUESTS + "[mcp_servers.newsrv]\ncommand = 'python'\nargs = ['-m', 'room', 'guest']\n"
@@ -3116,6 +3166,86 @@ class OrphanLedger(ChairRig):
         (row,) = codex.Ledger(self.path, "new").sweep()
         self.assertEqual(row["result"], "gone")
         self.assertEqual(self.rows(), {})
+
+
+class ApiBilling(ChairRig):
+    """P54-47: an API-billing chair keeps its login in the app-server's memory. The room sends the key itself, only after
+    config/read proves the store is ephemeral, and any login failure is one fixed text that carries no key. FAKE key shaped
+    like a real one (long, so redact's key-run cut applies); nothing here touches a real credential or the shared auth.json."""
+    KEY = "sk-proj-" + "A1b2C3d4E5f6" * 4
+
+    def setUp(self):
+        super().setUp()
+        self.payloads = []                       # every (method, params) the chair said through on_event: the room-visible record
+
+    def api_chair(self, mode="api", **env):
+        c = self.chair(FAKE_EXPECT_KEY=self.KEY, **env)
+        c.on_event = lambda chair, method, params: self.payloads.append((method, params))
+        c.auth_mode = mode
+        return c
+
+    def keyed(self):
+        return mock.patch.object(codex.api_keys.KeyStore, "for_spawn", return_value=self.KEY)
+
+    def methods(self):
+        return [r["request"] for r in self.records() if "request" in r]
+
+    def test_only_an_api_launch_carries_the_ephemeral_store_override(self):
+        pair = ["-c", 'cli_auth_credentials_store="ephemeral"']
+        plain, api = codex.launch_argv(), codex.launch_argv(ephemeral=True)
+        self.assertFalse(any("cli_auth_credentials_store" in a for a in plain))
+        self.assertEqual(api, plain + pair)
+
+    def test_an_api_start_gates_the_store_then_logs_in_then_reads_the_account_before_any_thread(self):
+        c = self.api_chair()
+        with self.keyed():
+            c.start()
+        methods = self.methods()
+        self.assertEqual([m for m in methods if m in ("config/read", "account/login/start", "account/read", "thread/start")],
+                         ["config/read", "account/login/start", "account/read", "thread/start"])
+        self.assertIn({"login": "match"}, self.records())                  # the fake saw exactly the stored key
+        self.assertEqual(c.state, "idle")
+        text = json.dumps(self.records()) + json.dumps(self.payloads, default=str) + "\n".join(c.rpc.stderr)
+        self.assertNotIn(self.KEY, text)
+
+    def test_a_store_that_is_not_ephemeral_refuses_before_the_key_is_read(self):
+        for forced in ("file", "keyring", ""):
+            with self.subTest(store=forced):
+                c = self.api_chair(FAKE_FORCE_STORE=forced)
+                with mock.patch.object(codex.api_keys.KeyStore, "for_spawn",
+                                       side_effect=AssertionError("the key must not be read")), \
+                        self.assertRaisesRegex(codex.CodexError, "cli_auth_credentials_store must be 'ephemeral'"):
+                    c.start()
+        self.assertNotIn("account/login/start", self.methods())
+
+    def test_every_login_failure_is_one_fixed_text_and_no_key_reaches_an_error_or_event(self):
+        c = self.api_chair(FAKE_LOGIN_FAILS="1")
+        with self.keyed(), self.assertRaises(codex.CodexError) as cm:
+            c.start()
+        self.assertEqual(str(cm.exception), codex.API_LOGIN_FAILED)
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertEqual(c.failure, codex.API_LOGIN_FAILED)
+        failed = [p for m, p in self.payloads if m == codex.FAILED]
+        self.assertEqual([p["why"] for p in failed], [codex.API_LOGIN_FAILED])    # said once, with the fixed text only
+        self.assertNotIn(self.KEY, json.dumps(self.payloads, default=str) + str(c.failure))   # the redacted stderr tail included
+        self.assertNotIn("account/read", self.methods())                   # refused at the login, never on to the account gate
+
+    def test_an_unreadable_key_store_refuses_with_its_own_fixed_text_and_sends_nothing(self):
+        c = self.api_chair()
+        with mock.patch.object(codex.api_keys.KeyStore, "for_spawn",
+                               side_effect=codex.api_keys.KeyStoreError("API mode needs a stored key; set a key or choose subscription mode")):
+            with self.assertRaisesRegex(codex.CodexError, "needs a stored key"):
+                c.start()
+        self.assertNotIn("account/login/start", self.methods())
+
+    def test_a_subscription_start_adds_no_override_logs_in_nowhere_and_needs_no_store(self):
+        c = self.api_chair("sub")
+        with mock.patch.object(codex.api_keys.KeyStore, "for_spawn", side_effect=AssertionError("sub never reads a key")):
+            c.start()
+        self.assertEqual(c.state, "idle")
+        self.assertNotIn("account/login/start", self.methods())
+        argv = [r["argv"] for r in self.records() if "argv" in r][0]
+        self.assertFalse(any("cli_auth_credentials_store" in a for a in argv))
 
 
 if __name__ == "__main__":

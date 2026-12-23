@@ -31,7 +31,7 @@ import threading
 import time
 import uuid
 
-from . import jsonstore, registry
+from . import create_copy, jsonstore, registry
 
 STEP_NAMES = ("check", "scaffold", "git", "registry", "trust", "task", "boot", "seats", "guest", "remote","push", "card", "verify")
 FINAL = frozenset({"done", "kept", "skipped"})
@@ -265,11 +265,24 @@ def outcome(record):
     return "green" if verify is not None and verify["state"] in ("done", "kept") else "running"
 
 
-def view(record):
+def _words(step, flow_outcome, now):
+    """P54-5: a step's plain title and line, and for a waiting step how long it has waited (`elapsed_s`, from the server's clock; None when the
+    record has no `since`) and the line that says what it waits on (`hint`, None when its own reason is the thing to read)."""
+    title, blurb = create_copy.STEPS.get(step["step"], (step["step"], None))
+    since = step.get("since")
+    waiting_now = step["state"] == "waiting"
+    elapsed = max(0.0, now - since) if waiting_now and isinstance(since, (int, float)) and not isinstance(since, bool) else None
+    hint = create_copy.hint(step["step"], step["reason"], elapsed, WATCH_WINDOW_S, flow_outcome == "paused") if waiting_now else None
+    return {"title": title, "blurb": blurb, "elapsed_s": None if elapsed is None else int(elapsed), "hint": hint}
+
+
+def view(record, now=None):
     """The record as the page reads it. No form, intent or applied: those hold paths and ids a page does not need. A step's `reason` is the
     failing call's own text and may name a path; the page is the owner's local cockpit, so it is served as is."""
-    return {"create_id": record["create_id"], "room_id": record["room_id"], "outcome": outcome(record), "watch": record.get("watch"),
-            "steps": [{key: step[key] for key in ("step", "state", "reason", "echo", "prompt", "attempt", "ts")} for step in record["steps"]],
+    now, flow_outcome = time.time() if now is None else now, outcome(record)
+    return {"create_id": record["create_id"], "room_id": record["room_id"], "outcome": flow_outcome, "watch": record.get("watch"),
+            "steps": [{**{key: step[key] for key in ("step", "state", "reason", "echo", "prompt", "attempt", "ts")}, **_words(step, flow_outcome, now)}
+                      for step in record["steps"]],
             **({"discarding": True} if record.get("discarding") else {})}
 
 
@@ -349,6 +362,8 @@ class Flow:
         if step is None:
             return self._put(ctx, rec, waiting(f"step body not built: {rec['step']}"))
         rec["attempt"] += 1
+        if ctx.resume or rec["state"] not in ("running", "waiting") or rec.get("since") is None:
+            rec["since"] = time.time()                 # P54-5: when this wait began; a re-run of a step already running or waiting keeps it, a Resume starts it over
         rec["state"], rec["ts"] = "running", time.time()
         try:
             result = self._phases(step, ctx, rec)

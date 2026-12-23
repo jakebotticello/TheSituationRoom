@@ -140,11 +140,35 @@ class Summary(Base):
         got = self.kinds(since, at)["tests"]
         self.assertEqual((got["count"], [line["id"] for line in got["lines"]]), (1, ["test:a"]))
 
+    def test_a_dismissed_red_row_is_not_counted_and_an_undismissed_one_still_is(self):
+        since, at = self.mark()
+        held = {"by": "jake", "why": "known flake", "event": "room:1"}
+        self.store.tests_by_arc[ARC] = [
+            {"suite": "a", "ok": False, "passed": 0, "total": 1, "ran_at": at, "dismissed": held},   # red, dismissed on the card: not counted
+            {"suite": "b", "ok": False, "passed": 0, "total": 1, "ran_at": at},                      # red, never dismissed (or a later run lapsed it)
+        ]
+        got = self.kinds(since, at)["tests"]
+        self.assertEqual((got["count"], [line["id"] for line in got["lines"]]), (1, ["test:b"]))
+
     def test_the_room_arc_reads_the_legacy_tests_list(self):
         w = away.summary(self.store, self.log, config.ROOM_ARC)["watermark"]
         self.store.tests = [{"suite": "a", "ok": False, "passed": 0, "total": 1, "ran_at": w["at"]}]
         got = away.summary(self.store, self.log, config.ROOM_ARC, str(w["rowid"]), w["at"])["kinds"]["tests"]
         self.assertEqual(got["count"], 1)
+
+    def test_a_marked_look_carries_its_own_timing_and_a_first_look_does_not(self):
+        """P54-13b: where the answer's time went, whole non-negative milliseconds; none on a first look, which computes no kinds."""
+        self.assertNotIn("timing", away.summary(self.store, self.log, ARC))
+        since, at = self.mark()
+        self.move("x#1")
+        out = away.summary(self.store, self.log, ARC, str(since), at)
+        t = out["timing"]
+        self.assertEqual(set(t), {"head_ms", "desk_ms", "tests_ms", "board", "failures", "total_ms"})
+        for name in ("board", "failures"):
+            self.assertEqual(set(t[name]), {"wait_ms", "query_ms"}, name)
+        flat = [t[k] for k in ("head_ms", "desk_ms", "tests_ms", "total_ms")] + [v for n in ("board", "failures") for v in t[n].values()]
+        self.assertTrue(all(type(v) is int and v >= 0 for v in flat), t)
+        self.assertEqual(out["kinds"]["board"]["count"], 1)            # the answer's own keys are unchanged
 
     def test_a_bad_marker_is_named(self):
         for since, at, named in (("3", None, "together"), (None, ago(0), "together"), ("x", ago(0), "rowid"),
@@ -177,6 +201,7 @@ class Route(Base):
         self.move("x#1")
         status, out = self.get(url, f"arc={ARC}&since={since}&at={at}")
         self.assertEqual((status, out["kinds"]["board"]["count"], out["watermark"]["rowid"]), (200, 1, self.log.head()))
+        self.assertIn("total_ms", out["timing"])                      # the route passes the answer through whole
         for query, named in ((f"arc={ARC}&chair=oc", "chair"), ("since=1&at=" + at, "arc"),
                              (f"arc={ARC}&since=1", "together"), (f"arc={ARC}&since=x&at={at}", "rowid")):
             with self.subTest(query):

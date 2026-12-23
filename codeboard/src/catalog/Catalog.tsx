@@ -99,7 +99,7 @@ export function Catalog(props: CatalogProps) {
   return (
     <div className="cb-catalog">
       <div className="cb-actions">
-        <button type="button" aria-current={!record} onClick={() => open()}>Repository overview</button>
+        <button type="button" aria-current={!record} onClick={() => open()}>Repository Overview</button>
       </div>
       <details className="cb-menu" onKeyDown={(event) => {
         if (event.key !== "Escape" || !event.currentTarget.open) return;

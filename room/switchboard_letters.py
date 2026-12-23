@@ -13,6 +13,7 @@ against the receipt's content hash first: the same content answers "delivered" (
 The destination's own store dedups on (source_room, delivery_id) (db.take_inbound).
 Off unless SWITCHBOARD_LETTERS=1, in which case the route is not registered at all.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -30,6 +31,67 @@ MAX_TO = 64
 STATUS_FIELDS = {"delivery_id", "dest_tag"}
 HASHED = ("source_room", "dest_room", "from", "to", "body")
 _SPOOL = threading.Lock()
+DEST_WAIT_S = 30
+_DEST, _OWNER, _DEST_GUARD = {}, {}, threading.Lock()
+
+
+class DestBusy(RuntimeError):
+    """A destination's spool lock was not free in time. A named result for the caller; never a retry record."""
+
+
+def check_dest(dest):
+    """A destination is a registered-room id (registry.ID) before it becomes a lock key or a spool folder name. -> dest; ValueError by name."""
+    if not isinstance(dest, str) or not registry.ID.fullmatch(dest):
+        raise ValueError(f"{dest!r} is not a room id")
+    return dest
+
+
+@contextlib.contextmanager
+def dest_lock(dest, wait=None):
+    """P55-9: one lock per destination room, for everything that reads or changes that destination's retry state: a delivery (the retry
+    read, the failed and back-off decision, the probe, the POST, the receipt and every `.try` write) and a park's reset. NOT reentrant: a
+    caller that already holds it uses the `_locked` helpers. Always taken outside `_SPOOL`, the order `deliver_one` -> `mark_delivered`
+    already has. The delivery thread and every route that uses this live in the one switchboard process. Raises DestBusy after `wait` s.
+    The holder's thread is recorded, so a `_locked` helper can tell its own scope from another thread's."""
+    check_dest(dest)
+    wait = DEST_WAIT_S if wait is None else wait
+    with _DEST_GUARD:
+        lock = _DEST.setdefault(dest, threading.Lock())
+    if not lock.acquire(timeout=wait):
+        raise DestBusy(f"the spool lock for room {dest} was not free within {wait} s")
+    _OWNER[dest] = threading.get_ident()
+    try:
+        yield
+    finally:
+        _OWNER.pop(dest, None)
+        lock.release()
+
+
+def reset_tries_locked(dest):
+    """Delete every `.try` file in this destination's spool folder, never an envelope or a receipt. The caller must be inside its own
+    dest_lock(dest) scope on THIS thread: another thread's hold, or none, is a RuntimeError, so a forgotten acquire cannot pass.
+    -> {"removed": [names], "failed": [(name, reason)]}."""
+    if _OWNER.get(check_dest(dest)) != threading.get_ident():
+        raise RuntimeError(f"reset_tries_locked({dest!r}) needs this thread to hold dest_lock({dest!r})")
+    removed, failed = [], []
+    with _SPOOL:
+        try:
+            names = sorted(spool_root().joinpath(dest).glob("*.try"))
+        except OSError as exc:
+            return {"removed": [], "failed": [(dest, f"the spool folder will not list ({type(exc).__name__})")]}
+        for path in names:
+            try:
+                path.unlink(missing_ok=True)
+                removed.append(path.name)
+            except OSError as exc:
+                failed.append((path.name, type(exc).__name__))
+    return {"removed": removed, "failed": failed}
+
+
+def reset_tries(dest, wait=None):
+    """reset_tries_locked under one acquisition of the destination's lock."""
+    with dest_lock(dest, wait):
+        return reset_tries_locked(dest)
 
 
 def enabled(flags=None):

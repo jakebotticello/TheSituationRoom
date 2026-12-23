@@ -144,12 +144,28 @@ test("a request with no Desk ask, an expired one (also at exactly zero) and one 
 test("a last-observed, unavailable, unknown or failed status draws no timer, no grant and no slot, and says why", () => {
   const stale = controlHtml(cview(status({grant: {destination: "o/r", approved_utc: 1, expires_utc: BT + 900}}, {state: "last-observed", reason: "broker poll failed"})), DRAW);
   assert.match(stale, /Room <b class="pb-ctl-room">demo<\/b>: last observed under 1m ago, not a live grant: broker poll failed\./);
-  assert.doesNotMatch(stale, /data-decide|pb-req|pb-grant| left|o\/r/);
+  assert.doesNotMatch(stale, /data-decide|pb-grant| left|<button|pb-noask/);                                // the grant and every slot stay hidden; the cached request is drawn as last seen (P57-9)
   assert.match(controlHtml(cview(status({}, {state: "unavailable", reason: "no snapshot yet", data: null})), DRAW), /Unavailable: no snapshot yet<\/p>/);
   assert.match(controlHtml(cview(status({}, {state: "weird"})), DRAW), /Unavailable: the broker status has an unknown state/);
   assert.match(controlHtml(cview(status({}, {data: null})), DRAW), /Unavailable: the broker status carried no data/);
   assert.match(controlHtml(cview(null, "HTTP 503"), DRAW), /Unavailable: HTTP 503/);
   for (const html of [stale, controlHtml(cview(null, "HTTP 503"), DRAW)]) assert.doesNotMatch(html, /undefined|NaN/);
+});
+
+test("P57-9: after a failed poll the cached waiting request is drawn read-only as last seen; a live read still draws its clock and buttons", () => {
+  const poll = (pending) => controlHtml(cview(status({pending}, {state: "last-observed", reason: "broker poll failed"})), DRAW);
+  const stale = poll([pend(), pend({request_id: "b".repeat(32), destination: "p/q", expires_utc: BT + 1})]);
+  assert.match(stale, /<li class="pb-req pb-lastseen" data-request="a{32}"><b>o\/r<\/b> <span class="pb-oid">abcdef012345<\/span> <em class="pb-unknown">last seen waiting, not live<\/em><\/li>/);
+  assert.match(stale, /data-request="b{32}"><b>p\/q<\/b>/);                                    // an already-past expiry is not read as a countdown either
+  assert.doesNotMatch(stale, /<button|data-decide|data-ask|pb-left| left|expired|time unknown|pb-open|pb-noask|not live: waiting for a fresh read/);
+  assert.equal((stale.match(/<li /g) || []).length, 2);
+  assert.doesNotMatch(poll([]), /pb-lastseen|<ul/);                                            // nothing cached, nothing drawn beyond the stale line
+  assert.doesNotMatch(controlHtml(cview(status({pending: [pend({destination: "<script>x</script>"})]}, {state: "last-observed"})), DRAW), /<script>/);
+  assert.deepEqual(countdowns(cview(status({}, {state: "last-observed"})), DRAW), []);        // no clock is ever registered for it
+  const live = controlHtml(cview(status()), DRAW);                                             // the live state keeps its clock and both buttons
+  assert.match(live, /pb-left">11m 00s left/);
+  assert.equal((live.match(/data-decide="/g) || []).length, 2);
+  assert.doesNotMatch(live, /pb-lastseen/);
 });
 
 test("countdowns lists the grant's and each request's seconds left (a grant alone included) only for an observed snapshot, and null for an unknown time", () => {

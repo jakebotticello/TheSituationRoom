@@ -3,7 +3,7 @@
 // mouse drag over CDP, then the events the daemon sends: the selection must survive, Ctrl+C must copy it, the held
 // repaint must run with the NEWEST update once the selection clears, and a command's copy button must fill the clipboard.
 // Run against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1   (in the repo or worktree root)
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_copy_selection.mjs http://127.0.0.1:8799/web/index.html?fixtures=1 <cdp port>
 import {CDP_PORT} from "./cdp_port.mjs";
 const base = process.argv[2] || "http://127.0.0.1:8799/web/index.html?fixtures=1", port = process.argv[3] || CDP_PORT;
@@ -92,11 +92,18 @@ await js(`(async () => { const {room} = await import('/web/room.js'); room.emit(
 await sleep(800);
 check("stream: the selection survives a state event", (await js(`String(getSelection())`)) === streamSel, await js(`String(getSelection())`));
 check("stream: Ctrl+C copies the selection", (await copied()) === streamSel, null);
-await js(`document.querySelectorAll('#probe-stream .ev').forEach((r) => { r.dataset.old = '1'; }); 1`);   // a rebuild drops the mark
+// Rows are kept across a repaint (P54-36), so the proof is a changed state: two held states, only the newest painted.
+// A held state replaces the one before it (Room.hold), so HELD_OLDER never reaches the project filter.
+await js(`(async () => { const {room} = await import('/web/room.js');
+  for (const arc of ['HELD_OLDER', 'HELD_NEWEST']) room.emit('state', {...room.state, arcs: [...room.state.arcs, arc]}); return 1; })()`);
+await sleep(300);
+const heldArcs = () => js(`[...document.querySelectorAll('#probe-stream select[data-f=arc] option')].map((o) => o.value).filter((v) => v.startsWith('HELD_'))`);
+const underSelection = await heldArcs();
+check("stream: a new state is not painted under the selection", underSelection.length === 0, underSelection);
 await click(880, 590);
 await sleep(1200);
-const rows = await js(`({rows: document.querySelectorAll('#probe-stream .ev').length, old: document.querySelectorAll('#probe-stream .ev[data-old]').length})`);
-check("stream: once the selection clears, the held state rebuilds the rows", rows.rows > 0 && rows.old === 0, rows);
+const painted = await heldArcs();
+check("stream: once the selection clears, only the NEWEST held state is painted", painted.join() === "HELD_NEWEST", painted);
 
 // ---- the markdown copy buttons ----
 const mdOut = await js(`(async () => { const {md} = await import('/web/room.js');

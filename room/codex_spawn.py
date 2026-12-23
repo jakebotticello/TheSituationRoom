@@ -1,4 +1,4 @@
-"""P23-206 stage 2, lane T, S2.2a: launch ONE Codex pane seat under the room's shim. One function, `spawn_pane(spec) -> echo`.
+"""codex_spawn.py v1.1: launch ONE Codex pane seat under the room's shim. One function, `spawn_pane(spec) -> echo`.
 
     echo = spawn_pane({"chair": "engi99", "generation": 1, "workspace": ..., "model": ..., "sandbox": "read-only", "approval": "on-request",
                        "origin": "http://127.0.0.1:<port>", "room_id": ..., "token": ..., "python": "python", "script": ..., "session_script": ...})
@@ -27,7 +27,7 @@ import secrets
 import sys
 import time
 
-from . import codex, codex_pane, hook_codex_session, spawn
+from . import api_keys, auth_mode, codex, codex_pane, hook_codex_session, spawn
 from .spawn import SpawnError
 from .writes import stamp
 
@@ -77,6 +77,10 @@ def spawn_pane(spec, *, launch=None, chairs=None, base_env=None, intended_python
     interpreter the child's `python` must resolve to."""
     t_launch = clock()
     validate(spec)
+    try:
+        billing, _ = auth_mode.ModeStore().for_launch("codex", {}, unsupported="Codex TUI")
+    except (auth_mode.ModeError, api_keys.KeyStoreError) as e:
+        raise SpawnError(str(e)) from None
     if launch is not None:
         root = pathlib.Path(chairs).resolve() if chairs else None
         if root is None or root == spawn.CHAIRS.resolve():
@@ -106,7 +110,7 @@ def spawn_pane(spec, *, launch=None, chairs=None, base_env=None, intended_python
     argv = spawn.shim_command(chair, cdir, workspace, vendor, nonce, sys.executable, rkey, headless=True, room=spec["room_id"])
     echo = {"chair": chair, "vendor": "codex", "lane": "T", "action": "spawn", "model": spec["model"], "argv": argv, "headless": True,
             "workspace": str(workspace), "generation": generation, "sandbox": spec["sandbox"], "approval": spec["approval"],
-            "t_launch": t_launch, "at": stamp(), "pid": None, "child_pid": None,
+            "t_launch": t_launch, "at": stamp(), "pid": None, "child_pid": None, "auth_mode": billing,
             "user_hooks": [{"file": path, "event": event, "digest16": digest[:16]} for path, event, digest in user_hooks]}
     try:
         (launch or (lambda a, e: spawn._launch_headless(a, err_path, e)))(argv, env)

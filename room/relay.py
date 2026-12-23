@@ -59,6 +59,46 @@ def subject_of(body):
     return ""
 
 
+class RelayRow(dict):
+    """A relay file's event as the Store and the scanner hold it (P55-3 rank 4): `body` is stored as UTF-8 bytes, since one
+    arrow or emoji widens a whole str to 2 or 4 bytes a character. The supported reads (indexing, `get`, copies, `items`,
+    `values`, equality, JSON) give the str; `repr`/`str`, a base read such as `dict.get(row, ...)` and the mutators
+    `pop`/`setdefault` expose the raw bytes, so a row is READ ONLY, as every Store event is. A row built from a row shares
+    its bytes."""
+    __slots__ = ()
+
+    def __init__(self, ev, **more):
+        super().__init__(dict.items(ev), **more)
+        body = dict.get(self, "body")
+        if type(body) is str:
+            dict.__setitem__(self, "body", body.encode("utf-8"))
+
+    def __getitem__(self, key):
+        value = dict.__getitem__(self, key)
+        return value.decode("utf-8") if key == "body" and type(value) is bytes else value
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+    def __iter__(self):
+        return dict.__iter__(self)      # overridden so dict(), {**row}, | and update() read through __getitem__
+
+    def copy(self):
+        return dict(self)
+
+    def items(self):
+        return dict(self).items()
+
+    def values(self):
+        return dict(self).values()
+
+    def __eq__(self, other):
+        return dict(self) == other if isinstance(other, dict) else NotImplemented
+
+    def __ne__(self, other):
+        return dict(self) != other if isinstance(other, dict) else NotImplemented
+
+
 FULL_RESCAN_EVERY = 30   # passes
 
 
@@ -107,7 +147,7 @@ class RelayScanner:
         if root is None:
             raise ValueError("no relay tree is set (ROOM_RELAY_ROOT): there is nothing to scan")
         self.root = str(root)
-        self._parsed = {}    # path -> (mtime, size, fields, body)
+        self._parsed = {}    # path -> (mtime, size, fields, subject, body as UTF-8 bytes: the object its row holds)
         self._fingerprint = {}  # event id -> (folder, mtime, size, read_by tuple)
         self._first = True
         self._passes = 0
@@ -117,15 +157,16 @@ class RelayScanner:
     def _read(self, path, st):
         hit = self._parsed.get(path)
         if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
-            return hit[2], hit[3]
+            return hit[2:]
         with open(path, "rb") as fh:
             # utf-8-SIG: a BOM before the `---` fence stops the header parsing, so relay-kind is
             # lost and a BOM'd ask file disappears from the Desk with nothing said. Windows tools
             # write BOMs. Decoding as utf-8-sig strips one if present and is identical otherwise.
             raw = fh.read(config.READ_MAX_BYTES).decode("utf-8-sig", "replace").replace("\r\n", "\n")
         fields, body = parse_header(raw)
-        self._parsed[path] = (st.st_mtime, st.st_size, fields, body)
-        return fields, body
+        parsed = fields, subject_of(body), body.encode("utf-8")
+        self._parsed[path] = (st.st_mtime, st.st_size, *parsed)
+        return parsed
 
     def scan(self):
         if not os.path.isdir(self.root):
@@ -145,7 +186,7 @@ class RelayScanner:
                 arcs.append(seen[1])
                 continue
             n_errors = len(errors)
-            files, markers, latest = 0, {}, None
+            files, markers, latest, listed = 0, {}, None, set()
             winners = {}   # event id -> (folder rank, fingerprint, event); one copy per id wins
             for folder in config.RELAY_FOLDERS:
                 fdir = os.path.join(arc_dir, folder)
@@ -165,9 +206,10 @@ class RelayScanner:
                     if not fm:
                         continue
                     path = os.path.join(fdir, name)
+                    listed.add(path)
                     try:
                         st = os.stat(path)
-                        fields, body = self._read(path, st)
+                        fields, subject, body = self._read(path, st)
                     except OSError as e:
                         errors.append(f"{arc}/{folder}/{name}: {type(e).__name__}: {e}")
                         continue
@@ -188,18 +230,18 @@ class RelayScanner:
                     if eid in winners and winners[eid][0] <= rank:
                         continue
                     fp = (folder, st.st_mtime, st.st_size, tuple(read_by))
-                    winners[eid] = (rank, fp, {
+                    winners[eid] = (rank, fp, RelayRow({
                         "id": eid, "ts": ts, "arc": arc,
                         "from": author, "to": ["all"] if to_all else [recipient],
                         "kind": "broadcast" if to_all else relay_kind,
                         "relay_kind": relay_kind,
                         "seq_in_file": int(fm.group(3)),
-                        "subject": subject_of(body), "body": body,
+                        "subject": subject, "body": body,
                         "attachments": [], "read_by": read_by,
                         "header": fields,
                         "source": {"type": "relay_file", "path": path, "folder": folder,
                                    "mtime": mtime_utc(st.st_mtime)},
-                    })
+                    }))
             for eid, (_, fp, ev) in winners.items():
                 if self._fingerprint.get(eid) != fp:
                     self._fingerprint[eid] = fp
@@ -213,6 +255,10 @@ class RelayScanner:
             arcs.append(row)
             if len(errors) == n_errors:
                 self._seen[arc] = (mtimes, row)
+                # A clean walk listed every file the arc holds, so a cached path under it that wasn't listed is gone.
+                under = os.path.join(arc_dir, "")
+                for path in [p for p in self._parsed if p not in listed and p.startswith(under)]:
+                    del self._parsed[path]
             else:
                 self._seen.pop(arc, None)
         # First pass: seqs follow time so the initial cursor order reads like a log.

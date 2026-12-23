@@ -770,6 +770,12 @@ class RevokeEffects(unittest.TestCase):
     def setUp(self):
         self.utility = types.SimpleNamespace(StopService=Mock(), WaitForServiceStatus=Mock())
         self.addCleanup(patch.stopall)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.machine = pathlib.Path(self.tmp.name)       # never the installed broker's audit.db
+        (self.machine / "broker").mkdir()
+        self.audit = self.machine / "broker" / "audit.db"
+        patch.object(service, "ROOT", self.machine).start()
         patch.dict(sys.modules, {"win32serviceutil": self.utility,
             "win32service": types.SimpleNamespace(SERVICE_STOPPED=1),
             "winerror": types.SimpleNamespace(ERROR_SERVICE_NOT_ACTIVE=1062,
@@ -824,6 +830,58 @@ class RevokeEffects(unittest.TestCase):
         self.assertEqual(calls, [(op, name) for op in ("stop", "confirm")
                                 for name in ("TSaRPushClient", "TSaRPushBroker")])
         self.assertIn("services stopped", output.getvalue())
+
+    def live_rows(self, rows=(("g1", "live"), ("g2", "live"), ("g0", "ended"))):
+        with contextlib.closing(sqlite3.connect(self.audit)) as db, db:
+            db.execute("CREATE TABLE grants (grant_id TEXT PRIMARY KEY, key TEXT, scope_hash TEXT, approved_utc REAL, "
+                       "expires_utc REAL, state TEXT, reason TEXT)")
+            db.executemany("INSERT INTO grants(grant_id, state) VALUES (?, ?)", rows)
+
+    def states(self):
+        with contextlib.closing(sqlite3.connect(self.audit)) as db:
+            return db.execute("SELECT grant_id, state, reason FROM grants ORDER BY grant_id").fetchall()
+
+    def test_revoke_ends_every_live_row_in_the_audit_db_and_reads_back_zero_live(self):
+        self.live_rows()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            admin.revoke()
+        self.assertEqual(self.states(), [("g0", "ended", None), ("g1", "revoked", "admin revoke"), ("g2", "revoked", "admin revoke")])
+        self.assertIn("2 live grant(s) revoked", output.getvalue())
+
+    def test_revoke_with_no_audit_db_or_no_grants_table_ends_nothing_and_creates_nothing(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            admin.revoke()
+        self.assertFalse(self.audit.exists())
+        self.assertIn("0 live grant(s)", output.getvalue())
+        sqlite3.connect(self.audit).close()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            admin.revoke()
+        self.assertIn("0 live grant(s)", output.getvalue())
+
+    def test_revoke_refuses_by_name_when_a_row_cannot_be_ended_or_read_back(self):
+        self.live_rows()
+        with patch("tools.push_broker_admin.sqlite3.connect", side_effect=sqlite3.OperationalError("private sentinel")):
+            with contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(policy.Refused) as caught:
+                admin.revoke()
+        self.assertIn("not confirmed ended", str(caught.exception))
+        self.assertNotIn("sentinel", str(caught.exception))
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(self.states()[1], ("g1", "live", None))
+
+    def test_a_row_still_live_on_readback_is_refused(self):
+        self.live_rows()
+        with contextlib.closing(sqlite3.connect(self.audit)) as db, db:
+            db.execute("CREATE TRIGGER keep AFTER UPDATE ON grants BEGIN UPDATE grants SET state='live' WHERE grant_id=new.grant_id; END")
+        with contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(policy.Refused, "not confirmed ended"):
+            admin.revoke()
+        self.assertEqual(output.getvalue(), "")
+
+    def test_a_failed_service_stop_ends_no_row(self):
+        self.live_rows()
+        self.utility.StopService.side_effect = [OSError("private sentinel"), None]
+        with self.assertRaises(policy.Refused):
+            admin.revoke()
+        self.assertEqual(self.states()[1], ("g1", "live", None))
 
     def test_elevation_failure_has_no_service_effect(self):
         with patch.object(admin, "elevated", side_effect=policy.Refused("elevation")):
@@ -2171,6 +2229,38 @@ class SetRoomUser(unittest.TestCase):
         self.assertFalse(self.path.with_suffix(".new").exists())
         self.assertIn("Room user set", self.out.getvalue())
         self.assertNotIn("c" * 64, self.out.getvalue())
+
+    def make_audit(self):
+        (self.root / "broker").mkdir()
+        audit = self.root / "broker" / "audit.db"
+        with contextlib.closing(sqlite3.connect(audit)) as db, db:
+            db.execute("CREATE TABLE grants (grant_id TEXT PRIMARY KEY, key TEXT, scope_hash TEXT, approved_utc REAL, "
+                       "expires_utc REAL, state TEXT, reason TEXT)")
+            db.execute("INSERT INTO grants(grant_id, state) VALUES ('g1', 'live')")
+        return audit
+
+    def grant_row(self, audit):
+        with contextlib.closing(sqlite3.connect(audit)) as db:
+            return db.execute("SELECT state, reason FROM grants").fetchone()
+
+    def test_a_changed_user_ends_every_live_grant_first_and_an_equal_one_leaves_them(self):
+        audit = self.make_audit()
+        self.sid.side_effect = lambda account: self.OLD
+        self.run_set()
+        self.assertEqual(self.grant_row(audit), ("live", None))
+        self.sid.side_effect = lambda account: self.NEW
+        self.run_set()
+        self.assertEqual(self.grant_row(audit), ("revoked", "room user changed"))
+        self.assertIn("1 live grant(s) ended", self.out.getvalue())
+
+    def test_an_unreadable_audit_db_stops_a_changed_user_before_the_config_is_written(self):
+        audit = self.make_audit()
+        before = self.path.read_bytes()
+        with patch.object(admin, "_end_live_grants", side_effect=policy.Refused("live grants were not confirmed ended")):
+            with self.assertRaisesRegex(policy.Refused, "not confirmed ended"):
+                self.run_set()
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.grant_row(audit), ("live", None))
 
     def test_an_equal_sid_is_unchanged_and_writes_nothing(self):
         self.sid.side_effect = lambda account: self.OLD

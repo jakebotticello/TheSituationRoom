@@ -8,7 +8,7 @@ and a chain that carries a delete is denied.
 import pathlib
 import tempfile
 
-from room import config, rules
+from room import config, lifecycle, rules
 from room.tests import rootfix
 from room.tests.test_roles import Frozen
 
@@ -96,6 +96,18 @@ class ReviewSeatOwnTree(Frozen):
                     with self.subTest(chair=chair, target=target, tool=tool):
                         v = self.write(chair, target, tool)
                         self.assertEqual((v["disposition"], v["class"]), ("deny", "review seat"), v)
+
+    def test_the_handoff_document_the_compaction_order_names_is_inside_the_fence_and_the_project_tree_copy_is_not(self):
+        """P54-12 (orch#541): the order names <own workspace>\\_scratch\\handoff\\<chair>_<session>.md. The fence admits exactly that
+        and still refuses the same name under the project tree, which is where a seat guessing the base would have written it."""
+        for chair in ("cxc", "cxw", "occ"):
+            doc = lifecycle.handoff_doc(chair, "01a17904-1111-7111-8111-111111111111").replace("/", "\\")
+            for tool in ("Write", "Edit"):
+                with self.subTest(chair=chair, tool=tool):
+                    v = self.write(chair, f"{self.ws}\\{doc}", tool)
+                    self.assertEqual((v["disposition"], v["class"]), ("allow", "default"), v)
+                    v = self.write(chair, rf"C:\projects\sample\tsar\{doc}", tool)
+                    self.assertEqual((v["disposition"], v["class"]), ("deny", "review seat"), v)
 
     def test_one_stray_path_spoils_it_and_an_author_is_not_a_reviewer(self):
         v = self.r.evaluate("MultiEdit", {"file_path": r"C:\projects\sample\tsar\room\x.py", "edits": []},

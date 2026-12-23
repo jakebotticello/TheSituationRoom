@@ -15,6 +15,7 @@ codeboard-runtime/semantic/** -text
 /canon/BOOT.md export-ignore
 /canon/phases.json export-ignore
 /canon/project/Anchor_Card.md export-ignore
+/canon/project/Public_Distro.md export-ignore
 /.canon-manifest.json export-ignore
 /CLAUDE.md export-ignore
 /AGENTS.md export-ignore
@@ -23,3 +24,5 @@ codeboard-runtime/semantic/** -text
 /tools/runner export-ignore
 /room/tests/test_runner.py export-ignore
 /web/vendor/LICENSE-mermaid.txt export-ignore
+# P56-10: vendored tzdata is the wheel's own bytes (binary zone files, RECORD-pinned): no line-ending conversion either way.
+vendor/tzdata/** -text

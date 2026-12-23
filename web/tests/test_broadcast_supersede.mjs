@@ -37,7 +37,7 @@ let fails = 0, checks = 0;
 const check = (name, ok, got) => { console.log(`${ok ? "PASS" : "FAIL"} ${name} :: ${JSON.stringify(got)}`); checks++; if (!ok) fails++; };
 
 const a = await ev(read);
-check("1 label == daemon field", a.label === (a.field ? `supersedes ${a.field}` : "supersedes") && a.disabled === !a.field, a);
+check("1 label == daemon field", a.label === (a.field ? `Previous broadcast ${a.field}` : "No previous broadcast on this project to supersede.") && a.disabled === !a.field, a);
 
 // A Desk answer from the owner, numbered AFTER the last broadcast.
 const d = await ev(`(async () => {
@@ -52,13 +52,13 @@ check("2 Desk answer " + d + " does not move the target", b.label === a.label &&
 
 // The owner's own broadcast, through the real Send button, with supersedes ticked.
 await ev(`(() => { const box = document.querySelector("[data-sup-text]").closest(".bc");
-  box.querySelector("[data-body]").value = "sup18 check"; const c = box.querySelector("[data-supersedes]"); c.checked = true;
+  box.querySelector("[data-body]").value = "sup18 check"; box.querySelector("[data-supersedes]").click();
   box.querySelector("[data-send]").click(); })()`);
 await sleep(2500);
 const c = await ev(read);
 const result = await ev(`document.querySelector("[data-sup-text]").closest(".bc").querySelector(".result").textContent`);
-const wrote = (result.match(/wrote (\S+)/) || [])[1];
-check("3 own broadcast moves the target to the new file", c.field === wrote && c.label === `supersedes ${wrote}`, {wrote, ...c});
+const wrote = (result.match(/(from_jake_to_all_\d+\.md) \(#\d+\) written/) || [])[1];
+check("3 own broadcast moves the target to the new file", c.field === wrote && c.label === `Previous broadcast ${wrote}`, {wrote, ...c});
 check("4 echo names the retired file", result.includes(`It supersedes ${a.field}.`), result);
 if (logs.length) { console.log(logs.join("\n")); fails++; } else console.log("page console: clean");
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");

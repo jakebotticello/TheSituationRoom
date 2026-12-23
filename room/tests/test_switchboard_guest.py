@@ -317,6 +317,15 @@ class Guests(Server):
                 self.room.wake_echo = echo
                 self.assertIn(words, self.join()[1])
 
+    def test_the_join_text_warns_only_when_the_room_found_no_rollout(self):
+        queued = {"armed": True, "kind": "codex_queue", "reason": None, "effective": {"kind": "codex_queue", "thread": SESSION}}
+        for echo, warned in ((queued, False), ({**queued, "no_rollout": True}, True)):
+            with self.subTest(warned=warned):
+                self.room.wake_echo = echo
+                text = self.join()[1]
+                self.assertIn("wake armed: the room queues a line on your Codex thread", text)
+                self.assertEqual("No local Codex session file was found" in text, warned, text)
+
     def test_a_refused_claim_is_one_text_and_binds_nothing(self):
         err, text = self.text("join", room="osprey", guest="nobody")
         self.assertEqual((err, text), (True, "join refused"))

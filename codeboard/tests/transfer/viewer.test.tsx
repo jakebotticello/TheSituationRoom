@@ -39,6 +39,8 @@ describe("shared snapshot", () => {
     expect(place.querySelector(".cb-controls, .cb-title")).toBeNull();
     expect(place.querySelector("iframe")).toBeNull();                             // nobody opening a share drew it
     await vi.waitFor(() => expect(place.textContent).toContain("Drawing from outside this room"));
+    expect(place.textContent).toContain("Imported and shared drawings are not run.");
+    expect([...place.querySelectorAll("button")].map((one) => one.textContent?.trim())).not.toContain("Enable");
     expect(document_.origin).toBeUndefined();
     await act(async () => place.querySelector<HTMLButtonElement>('[data-block="peek1"] .cb-source')!.click());
     expect(place.querySelector(".cb-excerpt pre")!.textContent).toBe("frozen line");

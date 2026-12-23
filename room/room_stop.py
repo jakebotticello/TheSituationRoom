@@ -266,17 +266,28 @@ def _ledger(home):
 
 
 def null_line_text(controls, mine):
-    """-> None when the process read has no unreadable candidate, else the refusal text naming each one. The candidate set is
-    GLOBAL (every python, pythonw, wt, claude, node and codex on the box): a row whose pid owns this room's port is labelled
-    "room-associated" and listed first, the rest "global fallback". A label describes; it never identifies a process to end.
-    Each candidate was re-read once against its own pid and creation time (room_tasks.ps1 ProofBatch); a process that starts after
-    the final snapshot is not guaranteed caught."""
+    """-> (refusal text or None, note). The refusal is None when the process read has no unreadable candidate, else the text naming each
+    one. The candidate set is GLOBAL (every python, pythonw, wt, claude, node and codex on the box): a row whose pid owns this room's
+    port is labelled "room-associated" and listed first, the rest "global fallback". A label describes; it never identifies a process
+    to end. Each candidate was re-read once against its own pid and creation time (room_tasks.ps1 ProofBatch); a process that starts
+    after the final snapshot is not guaranteed caught.
+    `null_session0` holds the still-unreadable rows whose SessionId read 0 both times. They are set aside only when THIS room's run task
+    is Interactive (`task_logon`): its seats are made by plain CreateProcess from its daemon, so they share the daemon's interactive
+    session, which is never 0. Any other logon type, a missing task, a row that owns THIS room's listener (`listener_pid`; another
+    app's or room's listener does not keep it) or a malformed row keeps them as blockers. The note names the rows set aside and rides both the refusal and the success evidence; absent control sets none."""
     rows = controls.get("null_lines")
     if not isinstance(rows, list):
-        return "the no-command-line control is missing or malformed"
-    if not rows:
-        return None
+        return "the no-command-line control is missing or malformed", ""
+    zero = controls.get("null_session0", [])
+    if not isinstance(zero, list) or not all(isinstance(r, dict) and _int(r.get("pid")) and isinstance(r.get("name"), str) for r in zero):
+        return "the session-0 control is malformed", ""
     owners = {p for p in (mine.get("listener_pid") if isinstance(mine.get("listener_pid"), list) else []) if _int(p)}
+    aside = [r for r in zero if mine.get("task_logon") == "Interactive" and r["pid"] not in owners]
+    rows = rows + [r for r in zero if r not in aside]
+    named = ", ".join(f"{r['name']} {r['pid']}" for r in aside)
+    note = f"; {len(aside)} unreadable session-0 process(es) set aside ({named}): this room's task is Interactive, so none is one of its seats" if aside else ""
+    if not rows:
+        return None, note
     tagged = []
     for r in rows:
         legacy = not isinstance(r, dict)                           # an older batch carried bare names
@@ -286,7 +297,7 @@ def null_line_text(controls, mine):
                        + (" room-associated" if r.get("pid") in owners else " global fallback")))
     counts = f"; rechecked once: {controls['null_gone']} gone, {controls['null_resolved']} resolved" \
         if _int(controls.get("null_gone")) and _int(controls.get("null_resolved")) else ""
-    return "no command line: " + ", ".join(text for _, text in sorted(tagged, key=lambda t: t[0])) + counts
+    return "no command line: " + ", ".join(text for _, text in sorted(tagged, key=lambda t: t[0])) + counts + note, note
 
 
 def batch_parts(batch, room_id):
@@ -335,7 +346,7 @@ def proved_stopped(entry, row, batch, probe=local_http.identity):
         return False, f"{mine.get('daemons')!r} daemon process(es) match it"
     if mine.get("lifecycle") != []:
         return False, f"a lifecycle operation is running (pid {mine.get('lifecycle')})"
-    unreadable = null_line_text(controls, mine)
+    unreadable, aside = null_line_text(controls, mine)
     if unreadable:
         return False, f"the census is unreadable ({unreadable})"
     census = mine.get("census")
@@ -367,7 +378,7 @@ def proved_stopped(entry, row, batch, probe=local_http.identity):
             "chairs-folder census, which covers a live shim (its --dir) and a Claude child never put in the job (its --settings and "
             "--mcp-config); a child that was assigned ended with the shim by KILL_ON_JOB_CLOSE; the report does not say the "
             "launch never happened") if unpaired else ""
-    return True, (f"task Disabled; port {entry['port']} refuses; no daemon; {accounted} pane report(s) gone{note}; "
+    return True, (f"task Disabled; port {entry['port']} refuses; no daemon{aside}; {accounted} pane report(s) gone{note}; "
                   f"{len(rows)} recorded app-server(s) gone (recorded only: an unrecorded one is not ruled out)")
 
 
@@ -380,7 +391,7 @@ def _seat_read(entry, batch):
     mine, controls = batch_parts(batch, entry["id"])
     if controls.get("pid_seen") is not True or controls.get("port_135") is not True:
         raise ValueError("the process and listener read is incomplete (a positive control is missing)")
-    unreadable = null_line_text(controls, mine)
+    unreadable, _ = null_line_text(controls, mine)
     if unreadable:
         raise ValueError(f"the census is unreadable ({unreadable})")
     census = mine.get("census")

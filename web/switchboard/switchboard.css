@@ -1,10 +1,13 @@
+/* switchboard.css v1.1 — shared Console, Projects and Steward presentation. */
 :root { color-scheme: dark; --bg: #07101f; --card: #172c48; --line: #3a5578; --text: #f4f8ff; --dim: #b8c7da; --blue: #6aa9ff; --btn: #1f3a5c; --ok: #3fb950; --bad: #f85149; }   /* the cockpit's blues (room.css :root) */
+/* Framed by a light cockpit (?theme=light, then postMessage; panels/theme_frame.js): the cockpit's light tokens (room.css :root[data-theme="light"]). */
+:root[data-theme="light"] { color-scheme: light; --bg: #f3f5f8; --card: #fff; --line: #d7dde5; --text: #16202b; --dim: #5b6877; --blue: #1558b8; --btn: #e8ecf2; --ok: #1f6d2a; --bad: #8a2818; }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
 header { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--line); }
 h1 { font-size: 18px; margin: 0; }
 h2 { font-size: 15px; margin: 0 0 8px; }
-main { max-width: 1200px; margin: 0 auto; padding: 16px 20px; display: grid; gap: 14px; }
+main { min-width: 0; margin: 0; padding: 16px 20px; display: grid; gap: 14px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; vertical-align: top; padding: 8px; border-bottom: 1px solid var(--line); }
@@ -26,21 +29,36 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 4px; }
 [hidden] { display: none !important; }
 /* The empty console (console.html, P21-67): a left menu and a stage; the Projects view shows on #projects:target, the empty pane otherwise. */
 body.console { display: grid; grid-template-columns: 180px 1fr; min-height: 100vh; }
+body.console[data-framed] { grid-template-columns: 1fr; }
+body[data-framed] .rail { display: none; }
+.appearance-status { grid-column: 1 / -1; }
 .rail { border-right: 1px solid var(--line); padding: 14px 10px; }
 .rail nav { display: grid; gap: 4px; }
 .rail-item { color: var(--text); text-decoration: none; padding: 8px 10px; border-radius: 6px; }
 .rail-item:hover { background: var(--card); }
-.stage { padding: 16px 20px; }
+.stage { padding: 16px 20px; min-width: 0; }   /* a wide page's preferred width never stretches the body column past the window */
 .empty { max-width: 420px; }
 .view { display: none; }
 .view:target { display: block; }
 .stage:has(.view:target) .empty { display: none; }
 a { color: var(--blue); }
-/* The Steward page (steward.html, orch#66): cards in one column, key/value rows for the Steward's own report. */
-.steward-grid { display: grid; gap: 14px; max-width: 900px; }
+/* Steward cards use the available columns; rooms and the queue span the grid. Status ink stays local. */
+.steward-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(max(min(100%, 20rem), calc((100% - 70px) / 6)), 1fr)); gap: 14px;
+  overflow-wrap: anywhere; --stew-ok: #95dbb3; --stew-bad: #ffbcb6; }
+:root[data-theme="light"] .steward-grid { --stew-ok: #216140; --stew-bad: #97362b; }
+.steward-grid > * { min-width: 0; }
+.steward-grid > :is(h1, #rooms-card, #telegram-queue, #card-note) { grid-column: 1 / -1; }
+.steward-grid :is(.up, .msg.ok) { color: var(--stew-ok); }
+.steward-grid :is(.down, .msg.warn) { color: var(--stew-bad); }
+.steward-grid .kv { grid-template-columns: fit-content(60%) minmax(0, 1fr); }
+/* The cockpit's frame has its own Steward heading, and a single card has its own title. */
+body:is([data-framed], [data-card]) .steward-grid > h1 { display: none; }
 /* ?card=<id> (orch#217): the cockpit frames one card; the rail and every other card are off. */
 body.console[data-card] { grid-template-columns: 1fr; }
 body[data-card] .rail, body[data-card] .steward-grid > .card:not(.card-pick) { display: none; }
+body[data-card] .steward-grid { grid-template-columns: minmax(0, 1fr); }
+/* Loaded directly on a narrow screen, the rail sits above the cards. */
+@media (max-width: 40rem) { body.console:has(.steward-grid) { grid-template-columns: minmax(0, 1fr); align-content: start; } }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
 .kv dt { color: var(--dim); }
 .kv dd { margin: 0; }
@@ -69,3 +87,135 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .steps li.failed { color: var(--bad); }
 .steps li.pending, .steps li.skipped { color: var(--dim); }
 .steps li.waiting, .steps li.running { color: var(--blue); }
+.github-accounts-page { container: github-accounts / inline-size; min-inline-size: 0; max-inline-size: none; margin: 0; padding: 1.25rem; gap: .85rem; overflow-wrap: anywhere; }
+.github-accounts-page > * { min-inline-size: 0; }
+.github-accounts-page p { margin: 0; }
+.github-accounts-page h2 { margin: 0 0 .35rem; font-size: 1.05rem; }
+.github-accounts-page .dim, .github-accounts-page .msg { font-size: .84rem; }
+.github-accounts-page ul { display: grid; gap: .65rem; margin: 0; padding: 0; list-style: none; }
+.github-accounts-page li { padding-block: .65rem; border-block-start: 1px solid var(--line); }
+.github-accounts-heading { align-items: flex-start; gap: .75rem; padding: 0; border: 0; }
+.github-accounts-heading > div { min-inline-size: 0; }
+.github-accounts-heading > button { flex-shrink: 0; margin: 0; }
+.github-accounts-page button { min-block-size: 2.25rem; white-space: nowrap; }
+.github-accounts-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
+.github-accounts-page fieldset { min-inline-size: 0; margin: 0; padding: .8rem; }
+.github-accounts-page .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.github-accounts-page .field { min-inline-size: 0; }
+.github-accounts-page input { min-block-size: 2.25rem; }
+.github-accounts-page #public-result { display: grid; justify-items: start; gap: .6rem; min-inline-size: 0; }
+.github-accounts-page .public-key { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; margin: 0; padding: .7rem; border: 1px solid var(--line); border-radius: .45rem; background: var(--room-raised, var(--btn)); font-size: .8rem; }
+.public-key { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+body[data-framed]:has(.github-accounts-page) { background: var(--card); }
+@container github-accounts (max-width: 28rem) {
+  .github-accounts-heading { flex-wrap: wrap; }
+  .github-accounts-page .fields { grid-template-columns: minmax(0, 1fr); }
+}
+/* Only validated embeds carry these roles. Standalone pages keep the mode literals above and fixed status colors. */
+:root[data-room-palette="on"] {
+  --bg: var(--room-canvas); --card: var(--room-card); --line: var(--room-divider);
+  --text: var(--room-ink); --dim: var(--room-ink-2); --blue: var(--room-accent-ink); --btn: var(--room-raised);
+}
+:root[data-room-palette="on"] header, :root[data-room-palette="on"] .rail { background: var(--room-rail); }
+:root[data-room-palette="on"] :is(input, select) { background: var(--room-input); border-color: var(--room-edge); accent-color: var(--room-fill); }
+:root[data-room-palette="on"] :is(button, a.button, .mode, .seat) { border-color: var(--room-edge); }
+:root[data-room-palette="on"] :is(button, a.button, .rail-item):hover { background: var(--room-selected); }
+:root[data-room-palette="on"] :is(button, a.button):active { background: var(--room-raised); }
+:root[data-room-palette="on"] .mode:has(input:checked) { background: var(--room-selected); border-color: var(--room-accent-ink); }
+:root[data-room-palette="on"] :is(form button:not([type]), button[type="submit"], [data-settings-save]) {
+  background: var(--room-fill); color: var(--room-on-fill); border-color: var(--room-fill);
+}
+:root[data-room-palette="on"] :is(form button:not([type]), button[type="submit"], [data-settings-save]):hover { background: var(--room-fill-hover); border-color: var(--room-fill-hover); }
+:root[data-room-palette="on"] :is(form button:not([type]), button[type="submit"], [data-settings-save]):active { background: var(--room-fill-press); border-color: var(--room-fill-press); }
+:root[data-room-palette="on"] :focus-visible { outline: 2px solid var(--room-accent-ink); outline-offset: 2px; }
+:root[data-room-palette="on"] .github-accounts-heading { background: transparent; }
+
+/* Projects owns its status ink and reading geometry; other switchboard pages keep their own layout. */
+.projects-page { --project-ok: #95dbb3; --project-warn: #f6cf92; --project-bad: #ffbcb6; container: projects / inline-size;
+  max-inline-size: none; min-inline-size: 0; margin: 0; padding: 1rem clamp(.75rem, 2.5vw, 2rem) 2rem; gap: .85rem; overflow-wrap: anywhere; }
+[data-theme="light"] .projects-page { --project-ok: #216140; --project-warn: #795215; --project-bad: #97362b; }
+body[data-framed] .projects-heading { display: none; }
+.projects-page > *, .projects-page :is(.field, fieldset, form) { min-inline-size: 0; }
+.projects-page p { margin: .25rem 0; }
+.projects-page .card { padding: .85rem 1rem; border-radius: .65rem; }
+.projects-page .dim, .projects-page .msg { font-size: .82rem; }
+.projects-page :is(.projects-toolbar, .project-buttons, .project-form-footer, .project-seats, .subseats) { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .65rem; }
+.projects-page :is(.projects-toolbar, .project-form-footer) { justify-content: space-between; }
+.projects-page h2 { margin: 0; font-size: 1rem; }
+.projects-page button { min-block-size: 2.1rem; margin: 0; max-inline-size: 100%; overflow-wrap: anywhere; }
+.projects-page button[aria-expanded="true"] { background: var(--room-selected, var(--btn)); border-color: var(--blue); }
+.projects-page .project-primary, :root[data-room-palette="on"] .projects-page .project-primary { background: var(--room-fill, #6aa9ff); color: var(--room-on-fill, #07101f); border-color: var(--room-fill, #6aa9ff); }
+.projects-page .project-primary:hover { background: var(--room-fill-hover, #8dbdff); }
+.projects-page .project-primary:active { background: var(--room-fill-press, #4d8de0); }
+.projects-page :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.projects-page :is(.project-note, .project-result, .project-confirm) { padding: .65rem .9rem; white-space: pre-wrap; background: var(--room-rail, var(--bg)); border-radius: .45rem; }
+.projects-page :is(.msg, .project-note):empty { display: none; }
+.projects-page .projects-list { display: grid; grid-template-columns: fit-content(24rem) fit-content(20rem) fit-content(16rem) minmax(0, 1fr); padding: 0; }
+.projects-page #rows { list-style: none; padding: 0; margin: 0; }
+.projects-page #rows, .projects-page :is(.project-item, .project-row) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; min-inline-size: 0; }
+.projects-page .project-row { gap: .5rem 1rem; padding: .8rem 1rem; align-items: start; }
+.projects-page .project-row > * { min-inline-size: 0; }
+.projects-page :is(.project-details, .project-result) { grid-column: 1 / -1; }
+.projects-page .project-header { color: var(--dim); background: var(--room-rail, var(--bg)); font-size: .8rem; border-radius: .65rem .65rem 0 0; }
+.projects-page .project-header > :last-child { text-align: start; }
+.projects-page .project-item { border-block-start: 1px solid var(--line); }
+.projects-page .project-identity strong { font-weight: 700; }
+.projects-page .project-state { font-weight: 650; }
+.projects-page .project-actions { justify-content: flex-start; }
+.projects-page .project-details { padding: .8rem 1rem; border-block-start: 1px solid var(--line); background: var(--room-rail, var(--bg)); }
+.projects-page .project-details h3 { margin: 0 0 .5rem; font-size: .95rem; }
+.projects-page .project-details form { max-inline-size: 54rem; margin-block-end: .75rem; }
+.projects-page .project-details form > button { margin-block-start: .5rem; }
+.projects-page .project-result { margin: .3rem .8rem .7rem; }
+.projects-page .project-confirm p { margin: 0 0 .5rem; }
+.projects-page .project-version { font-size: .8rem; color: var(--dim); }
+.projects-page .project-version code { background: transparent; padding: 0; }
+.projects-page .project-form { inline-size: 100%; }
+.projects-page .grp { padding: .75rem; margin: .8rem 0; }
+.projects-page .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem .8rem; }
+.projects-page .project-form .fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.projects-page :is(.mode, .seat) { background: transparent; border: 0; padding: .2rem 0; }
+.projects-page .mode:has(input:checked) { color: var(--blue); }
+.projects-page .subseats { margin: .35rem 0 .65rem .75rem; }
+.projects-page .field input, .projects-page .field select { min-block-size: 2.15rem; }
+.projects-page .project-form-footer { align-items: end; }
+.projects-page .project-form-footer > div:first-child { flex: 1 1 20rem; }
+.projects-page .create-history > summary { cursor: pointer; padding-block: .65rem; font-weight: 650; }
+.projects-page .create > h3 { margin: .25rem 0; font-size: .95rem; }
+.projects-page .project-ok, .projects-page .msg.ok, .projects-page .steps :is(.done, .kept) { color: var(--project-ok); }
+.projects-page .project-warn { color: var(--project-warn); }
+.projects-page .project-bad, .projects-page .msg.warn, .projects-page .steps .failed { color: var(--project-bad); }
+@container projects (max-width: 47rem) {
+  .projects-page .project-header { display: none; }
+  .projects-page .project-item:first-child { border-block-start: 0; }
+  .projects-page .projects-list { grid-template-columns: minmax(0, 1fr) minmax(6rem, .7fr); }
+  .projects-page .project-row { padding: .75rem; }
+  .projects-page .project-status { text-align: end; }
+}
+@container projects (max-width: 31rem) {
+  .projects-page .fields { grid-template-columns: minmax(0, 1fr); }
+  .projects-page .project-actions { grid-column: 1 / -1; justify-content: flex-start; }
+  .projects-page :is(.project-form, .project-details) { padding-inline: .75rem; }
+}
+/* P54-41: two cards a line once two whole cards fit. 39rem = 2 x a card measured at 293px (the narrowest that keeps the longest sample meta line on one line;
+   the actions row alone holds to 173px) + the .75rem gap + the list's 1.5rem side padding + 2px of border. Below it: today's table. */
+@container projects (min-width: 39rem) {
+  .projects-page .projects-list { padding: .75rem; }
+  .projects-page .project-header { display: none; }
+  .projects-page #rows { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+  .projects-page .project-item { grid-column: auto; grid-template-columns: minmax(0, 1fr); align-content: start; border: 1px solid var(--line); border-radius: .55rem; overflow: clip; }
+  .projects-page .project-item:has(> .project-details:not([hidden])) { grid-column: 1 / -1; }
+  .projects-page .project-row { grid-column: auto; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: .8rem 1rem; }
+  .projects-page :is(.project-identity, .project-actions) { grid-column: 1 / -1; }
+  .projects-page .project-status { text-align: start; }
+  .projects-page :is(.project-status, .project-version, .project-actions)::before { display: block; flex-basis: 100%; color: var(--dim); font-size: .8rem; }
+  .projects-page .project-status::before { content: "Status"; }
+  .projects-page .project-version::before { content: "Version"; }
+  .projects-page .project-actions::before { content: "Actions"; }
+}
+@media (max-width: 38rem) {
+  body.console:has(.projects-page) { grid-template-columns: 1fr; }
+  body.console:has(.projects-page) .stage { min-inline-size: 0; padding: .5rem; }
+  body.console:has(.projects-page) .rail { border-right: 0; border-bottom: 1px solid var(--line); }
+  body.console:has(.projects-page) .rail nav { display: flex; flex-wrap: wrap; }
+}

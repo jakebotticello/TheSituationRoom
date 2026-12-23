@@ -159,7 +159,7 @@ def frame():
     f.url, f.quitting, f.hwnd = ROOM, False, None
     f.api, f.popouts, f.pop_lock, f.opens = host.FrameApi(f), {}, threading.Lock(), queue.Queue(host.MAX_POPOUTS)
     f.window = f.api._window = FakeWindow("main", ROOM)
-    f.raised = 0
+    f.raised, f.waiting = 0, False                                  # loaded() records page_loaded with the waiting flag
     f.toast_opens = types.SimpleNamespace(ready=lambda: None)       # loaded() releases a toast clicked before the page was up (P14)
     f.raise_ = lambda: setattr(f, "raised", f.raised + 1)
     return f
@@ -350,7 +350,7 @@ class Title(unittest.TestCase):
         self.assertEqual((a.titles, b.titles, f.window.titles),
                          (["a · Shoulder-surf · The Situation Room"], [], ["The Situation Room"]))
         # the api has no way to name another window: its only arguments are the text
-        self.assertEqual([n for n in dir(a.js_api) if not n.startswith("_")], ["popout", "title"])
+        self.assertEqual([n for n in dir(a.js_api) if not n.startswith("_")], ["popout", "stamp", "title"])
 
     def test_control_characters_go_the_length_is_capped_and_unchanged_is_a_no_op(self):
         f = frame()

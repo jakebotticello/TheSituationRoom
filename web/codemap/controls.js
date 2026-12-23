@@ -103,7 +103,7 @@ export function paintEntity(side, v) {
   if (e.location) acts.append(button("Copy path", v.act.copy));
   side.append(acts);
   side.append(section("Uses"), disclosed(v.uses.map((r) => link(r.label, () => v.go(r.id), r.note, r.why)), "Nothing in this snapshot"));
-  side.append(section("Used by"), disclosed(v.usedBy.map((r) => link(r.label, () => v.go(r.id), r.note, r.why)), "Nothing in this snapshot"));
+  side.append(section("Used By"), disclosed(v.usedBy.map((r) => link(r.label, () => v.go(r.id), r.note, r.why)), "Nothing in this snapshot"));
   if (v.internal) side.append(el("p", "empty", `${v.internal} connection${v.internal === 1 ? "" : "s"} stay inside this part.`));
 }
 
@@ -112,7 +112,7 @@ export function paintEdge(side, v) {
   side.replaceChildren(el("span", "cmx-eyebrow", `Connection · ${v.kind} · ${v.provenance}`), el("h3", null, `${v.source.label} to ${v.target.label}`));
   if (v.label) side.append(el("p", null, v.label));
   if (v.count > 1) side.append(el("p", "empty", `${v.count} underlying connections are drawn as this one.`));
-  side.append(section("Supporting locations"));
+  side.append(section("Supporting Locations"));
   const rows = v.evidence.map((x) => {
     const li = el("li"), text = x.location ? where(x.location) : x.extractor;
     li.append(x.location && x.open ? button(text, x.open, "link") : el("span", null, text), el("span", "ev", `${x.extractor} · ${x.certainty}`));
@@ -124,7 +124,7 @@ export function paintEdge(side, v) {
 
 export function paintResults(side, v) {
   // v: {query, hits: [{label, trail, field}], more, go(index)}
-  side.replaceChildren(el("h3", null, "Search results"));
+  side.replaceChildren(el("h3", null, "Search Results"));
   if (!v.hits.length) { side.append(el("p", "empty", `No part, file or endpoint matches “${v.query}”. Try a file name or a word from its purpose.`)); return; }
   side.append(list(v.hits.map((h, i) => link(h.label, () => v.go(i), `${h.trail.length ? `in ${h.trail.join(" / ")} · ` : ""}matched ${h.field}`)), ""));
   if (v.more) side.append(el("p", "empty", "More matches exist. Narrow the search to see them."));
@@ -132,7 +132,7 @@ export function paintResults(side, v) {
 
 export function paintFlow(side, v) {
   // v: {label, summary, index, total, from, to, note, evidence, unresolved, prev, next, play, playing, exit}
-  side.replaceChildren(el("span", "cmx-eyebrow", `Flow · step ${v.index + 1} of ${v.total}`), el("h3", null, v.label));
+  side.replaceChildren(el("span", "cmx-eyebrow", `Flow · Step ${v.index + 1} of ${v.total}`), el("h3", null, v.label));
   if (v.summary) side.append(el("p", null, v.summary));
   const now = el("div", "cmx-step");
   if (v.unresolved) now.append(el("strong", null, "No evidence for this step"), el("p", null, v.note || "The map found no declared connection here."));

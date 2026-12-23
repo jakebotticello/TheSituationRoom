@@ -20,14 +20,14 @@ import typing
 
 import os
 
-from . import eviction, flags as flag_file, guest_room, guests as guests_mod, push_client
-from . import receipts as receipts_mod, spool as receipt_spool
+from . import eviction, flags as flag_file, guest_room, guests as guests_mod, idle_seats, push_client
+from . import manual, receipts as receipts_mod, spool as receipt_spool
 from . import roles as role_table
 from . import checkpoints, desktop, disk_watch, codeboard_model, codeboard_remote, codeboard_share, codeboard_source, codeboard_store, codeboard_targets, codeboard_transfer
 from . import codeboard_activity, codeboard_index, codeboard_language_catalog, codeboard_languages, codeboard_questions, codeboard_semantic, codeboard_tools
 from . import (activity, adapter, agenthours, anchor, arcid, auth_lapse, bridge, canon, changelog, codex, commands, config, context, db, deletes, drift, fable, frame_client, gates, handoff_override, ledger, letters_out, lifecycle, mcp,
-               memory, migrate, mode, native, native_watch, occupancy, pager, prompts, prune_rules, remote, requests, reviews, roomconfig, roster_seed, runner_poll, second_read, seatreg, silence, steward, steward_emit, steward_heal, steward_link, steward_pushpull, steward_seat, steward_settings, steward_timers, steward_vacancy, steward_watch, stream, telegram, utilization,
-               vendors, worktrees)
+               memory, migrate, mode, native, native_watch, occupancy, pager, prompts, prune_rules, remote, requests, roomconfig, roster_seed, runner_poll, seatedcard, second_read, seatreg, silence, steward, steward_emit, steward_heal, steward_link, steward_pushpull, steward_seat, steward_settings, steward_timers, steward_vacancy, steward_watch, stream, telegram, utilization,
+               vendors, worktree_reap, worktrees)
 from .approve import Approvals, cap_input
 from .board import import_files as import_boards
 from .desk import import_dirty_relay
@@ -184,6 +184,8 @@ class CodeboardServices(typing.NamedTuple):
     shares: object              # what both listeners serve /share/ from
     semantic: object            # the semantic workers a stop has to close
     languages: object           # the language servers a stop has to close and a poller sweeps
+    overview: object            # fixed owner of the retained map answers
+    presence: object            # fixed owner of Codeboard presence
 
 
 def _codeboard_map_read(log, store, ctx, receipt):
@@ -221,7 +223,8 @@ def codeboard_services(log, store):
         if twice:
             raise RuntimeError(f"two Code Map services answer {twice}")
         handlers.update(own)
-    return CodeboardServices(handlers, functools.partial(codeboard_tools.call, handlers, activity), shares, semantic, languages)
+    return CodeboardServices(handlers, functools.partial(codeboard_tools.call, handlers, activity), shares, semantic,
+                             languages, overview, activity)
 
 
 def steward_vacant_alarm(log, store, o, oc, how, since):
@@ -372,8 +375,7 @@ def _boot(port, stop, held, started, started_at):
 
     def relay_pass():
         relay.scan()
-        with store.lock:
-            annotate_arcs(store.arcs, relay_root)
+        annotate_arcs(store.arcs, relay_root, store.lock)      # the disk reads run with the Store lock NOT held (P54-50 Fix 6)
         # Phase 4 row 3: each arc's relay Desk files go into the LOG, once each (the files stay, row 6). The Desk
         # itself is folded from the log in board_pass, so it keeps working with this pass off (the bridge off).
         diags = import_dirty_relay(store, log, relay.dirty_arcs)
@@ -440,8 +442,15 @@ def _boot(port, stop, held, started, started_at):
                 store.set_error("lifecycle", None)
             except Exception as e:             # noqa: BLE001 — named in errors, the roster already set
                 store.set_error("lifecycle", f"{type(e).__name__}: {e}")
+        # P54-3: the Agent Hours card counts finished turns; the tracker sees them only by this look at the new rows. Its own
+        # try, like the two above: a failure costs the figure, never the roster.
+        try:
+            hours.catch_up()
+            store.set_error("agent_hours", None)
+        except Exception as e:             # noqa: BLE001 — named in errors, the roster already set
+            store.set_error("agent_hours", f"{type(e).__name__}: {e}")
 
-    board_gate, desk_gate = gates.BoardGate(store), gates.DeskGate(store)
+    board_gate = gates.BoardGate(store)
 
     def board_pass():
         commands.deliver_pending(log, store)       # the idle owner of db.catch_up: a failed publish recovers with no say traffic
@@ -473,10 +482,6 @@ def _boot(port, stop, held, started, started_at):
         for arc in known_arcs():
             testboards.setdefault(arc, TestBoard(store, arc=arc)).pass_()
 
-    def reviews_pass():
-        for arc in known_arcs():
-            reviews.pass_(store, arc=arc)
-
     store.set_usage(usage_now())
 
     # The durable log: replay it into the stream, then record this boot in it. A boot row is what
@@ -484,6 +489,7 @@ def _boot(port, stop, held, started, started_at):
     # morning's unexplained death could not answer.
     log = db.Log(config.ROOM_DB)
     eviction.register(store, log)               # orch#99: before the replay, so every event feeds the folds the Store may then drop
+    desk_gate = gates.DeskGate(store, log)      # needs log, bound above; board_pass reads it as a closure
     boot_marker("db.replay start")
     replay_began = time.monotonic()
     replayed = db.replay(log, store)
@@ -498,7 +504,9 @@ def _boot(port, stop, held, started, started_at):
         _, shadow_ms = _timed(boot_marker, "checkpoints.run_shadow", lambda: checkpoints.run_shadow(log, store, configured))
     (hours, changes), hours_ms = _timed(boot_marker, "hours and changes", lambda: (
         agenthours.Tracker(log),
-        changelog.Watch(log, store) if changelog.has_git(config.PROJECT_DIR) else None))     # no repo (the steward room): no main to render
+        # the marker splits the span between the two; it returns None, so `or` yields the Watch
+        boot_marker("agenthours.Tracker end")
+        or (changelog.Watch(log, store) if changelog.has_git(config.PROJECT_DIR) else None)))     # no repo (the steward room): no main to render
     db.record(log, store, frm="room", to=["room"], kind="system",
               body=f"daemon boot {store.boot_id}" + ("" if config.BRIDGE_ENABLED else ", relay bridge OFF"),
               meta={"event": "boot", "boot_id": store.boot_id, "replayed": replayed, "replay_ms": replay_ms,
@@ -544,6 +552,7 @@ def _boot(port, stop, held, started, started_at):
     # oc#96 slice 2: the owner's words typed into an OC pane from their phone or its keyboard, into the log (room/prompts.py).
     tailer = prompts.Tailer(log, store, config.ROOM_ARC, typing=lambda: occ["o"].typing)
     lapses = {}                                 # the Remote Control lapse detector, once the phone exists (below)
+    idle_watch = {}
 
     def bridge_pass():
         o = occ.get("o")
@@ -559,6 +568,12 @@ def _boot(port, stop, held, started, started_at):
                     failed.append(f"{chair}: {type(e).__name__}: {e}")
             if reqs.get("r") is not None:
                 reqs["r"].pass_()
+            if idle_watch.get("w") is not None:
+                try:
+                    idle_watch["w"].pass_()
+                    store.set_error("idle_seats", None)
+                except Exception as e:
+                    store.set_error("idle_seats", f"{type(e).__name__}: {e}")
             if watch.get("room") is not None:             # a native chair whose mail stopped moving is fenced, loudly (S2)
                 try:
                     native_watch.watch_pass(watch["room"])
@@ -591,8 +606,7 @@ def _boot(port, stop, held, started, started_at):
     from .phases import service_for as phase_service
     phase_ledger = phase_service(log, store, config.ROOM_ARC, config.PROJECT_DIR, config.PROJECT, config.PHASES, config.dev_room())
     for name, fn in (("roster", roster_pass), ("board", board_pass), ("bridge", bridge_pass),      # the relay poller starts after the bind
-                     ("native", native_pass), ("tests", tests_pass), ("reviews", reviews_pass),
-                     ("phases", phase_ledger.poll)):
+                     ("native", native_pass), ("tests", tests_pass), ("phases", phase_ledger.poll)):
         threading.Thread(target=poller, args=(name, config.INTERVALS[name], fn, store, stop),
                          name=f"poll-{name}", daemon=True).start()
     _check(stop, "the pollers")
@@ -603,7 +617,7 @@ def _boot(port, stop, held, started, started_at):
     room = mcp.Room(store, log, config.ROOM_ARC, chairs=chairs, relay_root=relay_root)
     room.phase_ledger = phase_ledger
     room.push_client = push_client.Client(log, store, config.ROOM_ARC, config.PROJECT,
-                                         config.STATE / "push_client.json")
+                                         config.STATE / "push_client.json", workspace=config.PROJECT_DIR)
     watch["w"] = lifecycle.Watch(room)
     watch["room"] = room
     if room.receipts.registered:                                                # the Store's fold saw every receipt at replay
@@ -625,6 +639,8 @@ def _boot(port, stop, held, started, started_at):
     room.desk_lease = approvals.desk_lease
     threading.Thread(target=poller, args=("rules", config.INTERVALS["roster"], approvals.rules_pass, store, stop),
                      name="poll-rules", daemon=True).start()          # cc1#3: a refused rules.toml reload shows in errors
+    threading.Thread(target=poller, args=("seams", config.INTERVALS["roster"], approvals.seam_recover, store, stop),
+                     name="poll-seams", daemon=True).start()          # P54-9: a seam run whose receipt landed after its PostToolUse
 
     # Lane H (codex.py): chairs the daemon owns as app-servers. An approval reaches the same ladder a Claude
     # chair's hook does; a finished item or turn goes in the log; a wake becomes a turn.
@@ -678,11 +694,14 @@ def _boot(port, stop, held, started, started_at):
 
     def chair_manifest(chair, generation, identity=None, sop=None):
         project, sources = canon.project_for_arc(arc_of(chair))
-        seat = roomconfig.current().chairs.get(chair)
+        cfg = roomconfig.current()
+        seat = cfg.chairs.get(chair)
+        roles = approvals.rules.roles(chair)
+        tools = manual.boot_text(list(roles), config.PROJECT, seat.vendor, cfg.permissions_of(chair)) if seat and roles else None
         return canon.manifest(project, chair, generation, sources=sources,
                               context=boot_notes(chair),
                               workspace=seating.workspace(chair), vendor=seat.vendor if seat else None,
-                              roles=approvals.rules.roles(chair), identity=identity, sop=sop)
+                              roles=roles, identity=identity, sop=sop, tools=tools)
 
     # The seam (p5 §7.2): one adapter per chair, built once, here. The room holds every occupant's handle, and
     # the spawn route, the roster, the waker and event ingestion ask the Occupancy, never a vendor. Both vendors take
@@ -779,7 +798,18 @@ def _boot(port, stop, held, started, started_at):
                 store.set_error("requests", None)
             except Exception as e:             # noqa: BLE001 — named in errors; the bridge pass tries again
                 store.set_error("requests", f"{chair}: {type(e).__name__}: {e}")
-    act["a"] = activity.Activity(store, seating.adapters, turn_end)
+    def turn_time(chair, generation, turn, duration_ms, ts, uuid, session_id):
+        # P54-3c: a Claude chair's finished turn, from its transcript's own turn_duration line, is one `claude_turn` row the
+        # Agent Hours tracker credits as it is written. The row keeps the line's own identity (session id, line uuid) and
+        # timestamp, so a backfill can skip exactly the turns already credited. A failed write costs this one credit and
+        # names itself in errors.
+        try:
+            hours.record(store, chair=chair, event="claude_turn", body=f"{chair} turn finished", arc=arc_of(chair),
+                         turn=turn, duration_ms=duration_ms, turn_ts=ts, turn_uuid=uuid, turn_session=session_id)
+            store.set_error("claude_turn", None)
+        except Exception as e:             # noqa: BLE001 — named in errors; the next turn's credit is its own
+            store.set_error("claude_turn", f"{chair}: {type(e).__name__}: {e}")
+    act["a"] = activity.Activity(store, seating.adapters, turn_end, on_turn_time=turn_time)
     room.turn_of = act["a"].turn               # oc room:4945: a chair's say/ask/answer carries its turn
     threading.Thread(target=poller, args=("activity", config.INTERVALS["activity"], act["a"].pass_, store, stop),
                      name="poll-activity", daemon=True).start()
@@ -834,6 +864,18 @@ def _boot(port, stop, held, started, started_at):
         grace = steward_timers.Grace(steward_seat.missing, lambda: steward_settings.load().values, steward_link.send_event)
         threading.Thread(target=poller, args=("steward_grace", steward_timers.POLL_S, grace.pass_, store, stop),
                          name="poll-steward-grace", daemon=True).start()
+        # P54-44: after a boot, an OC proven dead (a PC reboot kills a Claude pane) comes back once by the Steward room's own Heal
+        revive = steward_heal.Revive(
+            lambda: roomconfig.current().holders("OC", config.ROOM_ARC),
+            lambda oc: occ["o"].seat_state(oc) if "o" in occ else None,
+            steward_heal.Heal(
+                lambda oc, guard: steward_heal.resume(occ["o"], srv.origin, oc, guard), lambda oc: occ["o"].stop_epoch(oc),
+                lambda text, meta: db.record(log, store, frm="room", to=["room"], kind="system", arc=config.ROOM_ARC, body=text,
+                                             meta=meta),
+                left_vacant=lambda oc: occ["o"].own_vacancy(oc), label="OC revive"),
+            lambda: "o" in occ and settled.is_set())
+        threading.Thread(target=poller, args=("oc_revive", steward_timers.POLL_S, revive.pass_, store, stop),
+                         name="poll-oc-revive", daemon=True).start()
     # oc#201 (room:159831): the owner's Telegram chat. Inbound is a poll of the Bot API; outbound is `say to=phone`.
     # oc#274: one owner, one phone. Every room sends through the machine's one pairing and drains its own spool;
     # whichever daemon holds the bot's poll lock polls it.
@@ -985,14 +1027,46 @@ def _boot(port, stop, held, started, started_at):
     srv = make_server(store, token, port=port, room=room, chairs=chairs, approvals=approvals, seating=seating,
                       adapters=seating.adapters, occupancy=o)
     held["srv"] = srv
+    idle_watch["w"] = idle_seats.Watch(
+        o, srv.spawnjobs, srv.origin, activity_at=act["a"].last_at,
+        worktrees_of=lambda: worktrees.bound(str(config.PROJECT_DIR), strict=True),
+        runs_of=approvals.seams.open_rows,
+        handoffs_of=lambda c: bool(reqs.get("r") and reqs["r"].open_for(c)), ready=settled.is_set)
+    room.idle_reader = idle_watch["w"].snapshot
+
+    # P54-39: a landed builder worktree removes itself. tsar's room only until it is observed (the owner 10-16: a product change reaches
+    # every room, and the others keep their old behaviour until it is); the pass assumes the project's trunk is `main`.
+    # A bound tree is never reaped (the Desk unbinds a tree it has landed), so no seat state is read: a chair that wakes cannot be
+    # told its tree is gone (REV 1682286, orch 1682357).
+    if config.PROJECT == "tsar":
+        reaper = worktree_reap.Reaper(
+            config.PROJECT_DIR, owners=lambda: worktrees.bound_by_key(str(config.PROJECT_DIR), strict=True, unverified=True),
+            ready=settled.is_set,
+            record=lambda event, meta: db.record(log, store, frm="room", to=["room"], kind="system", arc=config.ROOM_ARC,
+                                                 body=f"{event}: {json.dumps(meta, sort_keys=True)}"[:900], meta={"event": event, **meta}))
+        threading.Thread(target=poller, args=("worktree_reap", worktree_reap.POLL_S, reaper.pass_, store, stop),
+                         name="poll-worktree-reap", daemon=True).start()
     code = codeboard_services(log, store)
     held["codeboard"], held["languages"] = code.semantic, code.languages
+    from . import mem_stage1
+    room.memory_roots_reader = lambda: mem_stage1.read(room, fleet, code.languages,
+                                                     overview=code.overview, presence=code.presence)
     srv.codeboard, room.codeboard, srv.shares = code.handlers, code.tool, code.shares
-    threading.Thread(target=poller, args=("codeboard_lsp", 60, code.languages.sweep, store, stop),
+    def sweep_caches():
+        code.languages.sweep()
+        code.presence.sweep()
+        adapter.ClaudeAdapter.TAILER.sweep()
+        codex.CodexAdapter.TAILER.sweep()
+
+    threading.Thread(target=poller, args=("codeboard_lsp", 60, sweep_caches, store, stop),
                      name="poll-codeboard-lsp", daemon=True).start()
     srv.boot_marker = boot_marker
     boot_marker("server bound")
     _check(stop, "the server bind")
+    threading.Thread(target=poller, args=(      # P54-3: the Agent Hours card's figure, started after the bind: a first build is long
+        "seated_hours", seatedcard.REFRESH_S,
+        lambda: seatedcard.refresh(log.path, lambda: store.publish("arcs", {}), stop),
+        store, stop), name="poll-seated-hours", daemon=True).start()
     if relay_root is not None:                  # bridge off: the relay is not read. Its first pass is the cold scan, now off the boot path
         threading.Thread(target=poller, args=("relay", config.INTERVALS["relay"], relay_pass, store, stop), name="poll-relay", daemon=True).start()
     room.seats.origin = srv.origin
@@ -1058,9 +1132,15 @@ def _boot(port, stop, held, started, started_at):
     room.fable.start()                          # its worker thread has no stop: a failed in-process start leaves it (named residual)
     boot_marker("fable started")
     _check(stop, "the fable start")
-    # oc#189: each rendered move of main marks the code it changed as due for QCA.
+    # oc#189: each rendered move of main marks the code and canon it changed as due for QCA.
     threading.Thread(target=poller, args=("fable_due", config.INTERVALS["reviews"], room.fable.mark, store, stop),
                      name="poll-fable-due", daemon=True).start()
+
+    def reviews_pass():
+        """The Reviews card is QCA's Fable queue (engi3#14). Built every tick: a disk edit changes what is due with no event."""
+        room.fable.publish_all(known_arcs())
+    threading.Thread(target=poller, args=("reviews", config.INTERVALS["reviews"], reviews_pass, store, stop),
+                     name="poll-reviews", daemon=True).start()
     room.declared = lambda arc: declared_instances(arc=arc)     # oc#208: the live declarations, read per send
     # oc#202: guests, outside apps that talk to the room through their own route. A guest name may not be a relay address
     # visible now: a declared instance, or a sender or recipient the relay bridge has carried on this arc.

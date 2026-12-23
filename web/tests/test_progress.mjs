@@ -1,8 +1,8 @@
 // P36-32: the Progress tab. Ten rings with long labels fit the card; each ring's label sits under it; Current is above Goal with a
 // line between; the blue arc, the white tick and the percentage all read the room's one `pct`; the percentage has the same font size
-// and color as Current and Goal; blue and purple are the Project Card's colors; nothing in the page is markup; a stale answer is dropped;
+// and color as Current and Goal; the done arc is the room's accent ink and the undone arc is the Project Card's purple; nothing in the page is markup; a stale answer is dropped;
 // the tab makes one GET and no write. Run against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8799 --bind 127.0.0.1   (in the repo or worktree root)
+//   python <worktree>/web/tests/serve.py 8799 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_progress.mjs http://127.0.0.1:8799/web/index.html?fixtures=1 <cdp port>
 import {CDP_PORT} from "./cdp_port.mjs";
 const base = process.argv[2] || "http://127.0.0.1:8799/web/index.html?fixtures=1", port = process.argv[3] || CDP_PORT;
@@ -69,7 +69,7 @@ const geo = await js(`(() => {
       ys: nums.slice(0, 2).map((n) => n.getBoundingClientRect().top), bar: !!r.querySelector('.progress-bar')};
   });
   return {rings, ringShare: window.__ringShare(), hostArea: hb.width * hb.height, title: host.querySelector('.progress-title').innerHTML, titleText: host.querySelector('.progress-title').textContent,
-    cols: getComputedStyle(host.querySelector('.progress-grid')).gridTemplateColumns.split(' ').length, ran: window.__ran, bTags: host.querySelectorAll('b, i, script').length};
+    cols: getComputedStyle(host.querySelector('.progress-grid')).gridTemplateColumns.split(' ').length, ran: window.__ran, accentInk: getComputedStyle(document.documentElement).getPropertyValue('--room-accent-ink').trim(), bTags: host.querySelectorAll('b, i, script').length};
 })()`);
 
 check("ten rings are drawn, one per ring in the card", geo.rings.length === 10, geo.rings.length);
@@ -91,8 +91,11 @@ check("the percentage reads the room's pct, and an over-goal ring says 100", geo
 check("the percentage has the same font size and color as Current and Goal", geo.rings.every((r) => new Set(r.sizes).size === 1 && new Set(r.fills).size === 1), geo.rings.map((r) => [r.sizes, r.fills]));
 check("the blue arc length is the pct", geo.rings.every((r, n) => r.dash === `${RINGS[n].pct} 100`), geo.rings.map((r) => r.dash));
 check("the white tick sits at the pct's angle", geo.rings.every((r, n) => Math.abs(r.tickAngle - RINGS[n].pct * 3.6) % 360 < 0.5 || Math.abs(r.tickAngle - RINGS[n].pct * 3.6) % 360 > 359.5), geo.rings.map((r) => r.tickAngle));
-check("blue is done, purple is undone, the tick is white (the Project Card's colors)",
-  geo.rings.every((r) => r.doneStroke === "rgb(106, 169, 255)" && r.undoneStroke === "rgb(141, 153, 255)" && r.tickStroke === "rgb(255, 255, 255)"), [geo.rings[0].doneStroke, geo.rings[0].undoneStroke, geo.rings[0].tickStroke]);
+// The done arc paints the room's accent ink (room.css maps --lt-line-accent to the palette's --room-accent-ink, P53-5), blue #6aa9ff only
+// where no palette is applied; purple and the white tick are fixed.
+const doneWant = /^#[0-9a-f]{6}$/i.test(geo.accentInk) ? `rgb(${[1, 3, 5].map((i) => parseInt(geo.accentInk.slice(i, i + 2), 16)).join(", ")})` : "rgb(106, 169, 255)";
+check("the done arc is the room's accent ink, purple is undone, the tick is white",
+  geo.rings.every((r) => r.doneStroke === doneWant && r.undoneStroke === "rgb(141, 153, 255)" && r.tickStroke === "rgb(255, 255, 255)"), [doneWant, geo.rings[0].doneStroke, geo.rings[0].undoneStroke, geo.rings[0].tickStroke]);
 check("a long label stays inside its cell (clamped, full text in the tooltip)", geo.rings.every((r) => !r.labOver && r.labSide && r.labBottom <= r.cellBottom + 1), geo.rings.map((r) => [r.labW, r.labBottom, r.cellBottom, r.hostBottom]));
 check("nothing in the card became markup", geo.bTags === 0 && geo.ran === undefined && geo.titleText === card.title, geo.title);
 

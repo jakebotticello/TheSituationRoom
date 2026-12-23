@@ -6,7 +6,7 @@
 // panels/stew-masthead.js is checked first, with no browser.
 // Run through the runner against a STATIC server of the tree, never the live daemon. The URL is the plain fixtures page, so the command has no `&`;
 // the window profile is the test's own (the runner's third argument is the CDP port, which reads as "no profile given": steward):
-//   python -m http.server 8798 --bind 127.0.0.1 --directory <worktree>
+//   python <worktree>/web/tests/serve.py 8798 --bind 127.0.0.1 --directory <worktree>
 //   node <worktree>/web/tests/run_page.mjs test_steward_layout.mjs http://127.0.0.1:8798/web/index.html?fixtures=1
 import {CDP_PORT} from "./cdp_port.mjs";
 import {isFixturesUrl} from "./fixtures_url.mjs";
@@ -87,6 +87,18 @@ try {
     check(`${w}: no terminal frame is built`, s.terminal === 0, s.frames);
     check(`${w}: the column's top line says control is not sampled yet, and the log lists each sampled room and its rows`,
       /Control not sampled yet/.test(s.columnText) && /tsar/.test(s.columnText) && /website/.test(s.columnText) && /no pushes in this sample/.test(s.columnText) && /origin\/main/.test(s.columnText), s.columnText);
+  }
+  // P53-7: at a laptop width and a narrow one the ribbon wraps, every command label stays in its button and Open OC stays reachable.
+  for (const [w, h] of [[1366, 768], [1000, 700]]) {
+    await open(base, w, h, ".stew-masthead");
+    await ev("document.querySelector('[data-region=left]').click(); true"); await sleep(400);      // narrow shows one region at a time
+    const fit = await ev(`(() => { const qa = (s) => [...document.querySelectorAll(s)].filter((e) => e.getClientRects().length), r = document.querySelector('.status-ribbon');
+      return {ribbon: r.scrollWidth - r.clientWidth, spilled: qa('.steward-card-buttons button').filter((b) => b.scrollWidth > b.clientWidth).map((b) => b.textContent),
+        buttons: qa('.steward-card-buttons button').length,
+        openOc: qa('.stew-left .room-card-oc').map((b) => Math.round(b.getBoundingClientRect().right - b.closest('.active-rooms').getBoundingClientRect().right))}; })()`);
+    check(`${w}: the ribbon never scrolls sideways`, fit.ribbon <= 0, fit);
+    check(`${w}: no Stew Commands label spills out of its button`, fit.buttons > 0 && fit.spilled.length === 0, fit);
+    check(`${w}: every Open OC sits inside its column`, fit.openOc.length > 0 && fit.openOc.every((n) => n <= 0), fit);
   }
   // The column never collapses: each of the log's four states draws a line, as mounted (the page's own seeded answer, one load each).
   let seed = null;

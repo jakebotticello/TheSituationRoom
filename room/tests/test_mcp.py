@@ -11,6 +11,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 from room import db, mcp, usage
+from room import store as store_module
 from room.server import make_server
 from room.store import Store
 
@@ -155,6 +156,22 @@ class Tools(Base):
         move.assert_called_once_with("C:/p/a.txt", bound=[], lifted=True)
         self.assertFalse(out.get("isError"), out)
 
+    def test_trash_sends_a_temp_source_to_move_temp_with_the_rooms_held_sessions_and_only_to_a_ticked_seat(self):
+        moved = {"source": "c:/t/val-0123abcd", "destination": "c:/p/trash/val-0123abcd.0", "files": 1, "bytes": 1}
+        self.room.occupancy = types.SimpleNamespace(live_thread_ids=lambda: {"s1"})
+        with patch.object(mcp.trash, "is_temp_source", return_value=True), patch.object(mcp.trash, "move") as move, \
+                patch.object(mcp.trash, "move_temp", return_value=moved) as temp:
+            self.assertIn("needs the Delete permission", json.dumps(self.call("trash", {"source": "C:/t/val-0123abcd"})))
+            temp.assert_not_called()                                           # no Delete tick, no move of either kind
+            with patch.object(mcp.role_table, "may_delete", return_value=True):
+                out = self.call("trash", {"source": "C:/t/val-0123abcd"})
+                self.room.occupancy = types.SimpleNamespace(live_thread_ids=lambda: 1 / 0)
+                self.call("trash", {"source": "C:/t/val-0123abcd"})            # unreadable liveness reaches move_temp as None
+        self.assertEqual([c.args for c in temp.call_args_list], [("C:/t/val-0123abcd",)] * 2)
+        self.assertEqual([c.kwargs for c in temp.call_args_list], [{"held": {"s1"}}, {"held": None}])
+        move.assert_not_called()
+        self.assertFalse(out.get("isError"), out)
+
     def test_trash_delete_ops_split_the_desk_from_a_ticked_seat_and_refuse_the_unticked(self):
         cfg = types.SimpleNamespace(permissions_of=lambda chair: ("delete",), holders=lambda role, arc=None: ["dsk"],
                                arc_of=lambda chair: None)
@@ -228,6 +245,37 @@ class Tools(Base):
         out = self.call("status", {})["structuredContent"]
         self.assertEqual(out["bridge_gate"], snapshot)
         self.assertEqual(self.store.key_revision(("mail",), ("event", "spawn")), before)
+
+    def test_status_idle_is_opt_in_and_filters_cached_rows_to_visible_current_generations(self):
+        import copy
+        from unittest.mock import Mock
+        cached = {"available": True, "rows": [
+            {"chair": "c1", "generation": 2, "reason": "worktree"},
+            {"chair": "hidden", "generation": 1, "reason": "approval"},
+            {"chair": "gone", "generation": 1, "reason": "open_ask"},
+            {"chair": "c1", "generation": 1, "reason": "old_generation"}]}
+        self.store.set_roster([{"chair": "c1", "generation": 2},
+                               {"chair": "hidden", "generation": 1, "hidden": True}])
+        reader = Mock(side_effect=lambda: copy.deepcopy(cached))
+        self.room.idle_reader = reader
+        for args in ({}, {"idle": False}, {"idle": "yes"}):
+            self.assertNotIn("idle", self.call("status", args)["structuredContent"])
+        reader.assert_not_called()
+        revision, head = self.store.seq, self.log.head()
+        result = self.call("status", {"idle": True})
+        self.assertFalse(result.get("isError"), result)
+        snapshot = result["structuredContent"]["idle"]
+        self.assertEqual(snapshot["rows"], [{"chair": "c1", "generation": 2, "reason": "worktree"}])
+        reader.assert_called_once_with()
+        snapshot["rows"][0]["reason"] = "changed by reader"
+        self.assertEqual(cached["rows"][0]["reason"], "worktree")
+        self.assertEqual((self.store.seq, self.log.head()), (revision, head))
+
+    def test_status_idle_names_an_unwired_reader_as_unavailable(self):
+        result = self.call("status", {"idle": True})
+        self.assertFalse(result.get("isError"), result)
+        self.assertFalse(result["structuredContent"]["idle"]["available"])
+        self.assertEqual(result["structuredContent"]["idle"]["rows"], [])
 
     def test_status_measures_the_log_only_when_asked_and_names_a_scan_already_running(self):
         """orch#163 step 1: db=true adds the read-only measurement; a plain status never scans."""
@@ -306,6 +354,35 @@ class Tools(Base):
         named = [row for row in rows if row["native_id"] == worker.native_id]
         self.assertEqual(named, [{"name": "x" * 60, "native_id": worker.native_id, "daemon": True}], "a long name is cut to 60")
 
+    def test_status_desk_tally_is_asked_for_narrow_copied_and_never_zeroed_on_a_failed_count(self):
+        self.store.desk_fold.update(compared=3, oracle_compared=1)
+        self.store.desk_fold["readers"]["jake"] = 2
+        self.store.set_error("desk_fold", "differs")
+        self.store.set_error("elsewhere", "not mine")
+        with patch.object(self.log, "desk_counts", wraps=self.log.desk_counts) as counts:
+            for ask in ({}, {"desk": "yes"}, {"desk": 1}):
+                self.assertNotIn("desk", self.call("status", ask)["structuredContent"])
+            counts.assert_not_called()                                    # no SQL unless the boolean true asks
+            out = self.call("status", {"desk": True})["structuredContent"]
+            counts.assert_called_once_with("T_arc")                       # the daemon arc, as /api/state counts
+        desk = out["desk"]
+        self.assertEqual(set(desk), {"now", "cursor", "desk_fold", "desk_shadow", "errors", "counts_arc", "counts_error"})
+        self.assertEqual((desk["cursor"], desk["counts_arc"], desk["counts_error"]), (self.store.seq, "T_arc", None))
+        self.assertEqual(desk["desk_fold"], self.store.desk_fold)
+        self.assertEqual(desk["desk_shadow"], dict(self.store.desk_shadow, jake_asks=0, answer_refs=0))
+        self.assertEqual(set(desk["errors"]), {"desk_fold"}, "only the two named error lines")
+        got = mcp._desk(self.store, self.log, "T_arc")                    # the returned copies never alias the live tallies
+        got["desk_fold"]["readers"]["x"], got["desk_shadow"]["jake_asks"] = 1, 99
+        got["errors"]["desk_fold"]["detail"] = "changed"
+        self.assertEqual(self.store.desk_fold["readers"], {"jake": 2})
+        self.assertNotIn("jake_asks", self.store.desk_shadow)
+        self.assertEqual(self.store.errors["desk_fold"]["detail"], "differs")
+        with patch.object(self.log, "desk_counts", side_effect=RuntimeError("boom")):
+            bad = self.call("status", {"desk": True})["structuredContent"]["desk"]
+        self.assertEqual(bad["counts_error"], "counts: RuntimeError: boom")
+        self.assertNotIn("jake_asks", bad["desk_shadow"], "a failed count is named, never zero")
+        self.assertEqual(bad["errors"]["desk_shadow"]["detail"], "counts: RuntimeError: boom")
+
     def test_status_exposes_both_vendors_windows_and_source_age(self):
         self.store.set_usage({"reporters": [
             {"id": "claude", "label": "Claude", "source": "cc1's statusline", "read_at": "2026-09-28T17:58:30+00:00",
@@ -339,11 +416,11 @@ class Tools(Base):
         for wording in ("op record wakes nobody", "op land mails one advisory summary to the arc OC holders after the join",
                         "A repeat may repeat the advisory", "a notice failure leaves the landing committed"):
             self.assertIn(wording, description)
-        self.assertEqual(sorted(names), ["anchor", "answer", "ask", "board", "change", "cmds", "codeboard", "directive", "fable", "frame_click", "frame_key",
-                                         "frame_screenshot", "frame_type", "frame_windows", "guest", "handoff", "inbox", "ledger_add", "ledger_history", "ledger_item",
-                                         "ledger_open", "ledger_phase", "ledger_query", "ledger_unhomed", "ledger_update", "list", "log", "memory",
+        self.assertEqual(sorted(names), ["anchor", "answer", "ask", "board", "change", "claims", "cmds", "codeboard", "directive", "fable", "frame_click", "frame_key",
+                                         "frame_screenshot", "frame_type", "frame_windows", "guest", "handoff", "hours", "inbox", "ledger_add", "ledger_history", "ledger_item",
+                                         "ledger_open", "ledger_phase", "ledger_query", "ledger_unhomed", "ledger_update", "list", "log", "memory", "memory_roots",
                                          "mode", "note", "phase", "progress", "push", "receipts", "remote", "resource_watch", "review", "room_brief", "room_git", "room_lifecycle", "room_overrule", "room_overrule_preview", "room_push", "room_read", "room_remote", "room_say", "room_seat", "room_state", "room_stop_oc", "rooms", "rows", "runner", "say", "screen",
-                                         "seat", "second_read", "status", "steward_recover", "steward_start", "team", "title", "trash", "vendor", "walk", "worktree", "wrap"])
+                                         "seat", "second_read", "status", "steward_recover", "steward_start", "team", "title", "trash", "tsartools", "vendor", "walk", "worktree", "wrap"])
         #          wrap: W1's lease; board: row 3; title: oc room:5029; review: oc#72; seat: oc#50; handoff: oc#45;
         #          note: oc#96; screen: oc#97; worktree: oc#148; list: oc#177; change, rows: oc#188; fable: oc#186; memory: oc#190;
         #          walk: walk390 (orch 594502); cmds: P23-80; steward_recover, steward_start: orch#138; codeboard: P52-10
@@ -427,7 +504,7 @@ class Tools(Base):
                                                  '[chairs.c2]\nvendor = "claude"\nroles = ["ENG"]\n'))
         self.addCleanup(roomconfig.freeze, was)
         big = "x" * 5000
-        out = self.call("say", {"to": "jake", "body": big})
+        out = self.call("say", {"to": "jake", "body": big, "alert": True})      # P57-5: a routine say to jake is refused
         self.assertFalse(out["isError"])
         self.assertEqual(self.log.since(0)[0]["body"], big)                        # arrives whole
         for args, chair in (({"to": "jake", "body": big}, "c2"), ({"to": "c2", "body": big}, "c1"),
@@ -553,6 +630,16 @@ class Tools(Base):
         self.assertFalse(said["isError"])
         self.assertEqual(sent, [("hello", said["structuredContent"]["id"])])
 
+    def test_a_say_or_ask_to_cinder_is_refused_by_name_and_logs_nothing(self):
+        """P56-1 S1 (D12): the address is not carried in this build; the refusal is the tool's own, alone or beside another address."""
+        for tool, args in (("say", {"body": "wake"}), ("ask", {"items": ["D1: choose?"]})):
+            for to in ("cinder", ["oc", "cinder"]):
+                with self.subTest(tool=tool, to=to):
+                    refused = self.call(tool, {"to": to, **args})
+                    self.assertTrue(refused["isError"])
+                    self.assertIn(f"{tool}: cinder is not available", refused["content"][0]["text"])
+                    self.assertEqual(self.log.since(0), [])
+
     def test_only_whoever_was_asked_answers_and_anyone_may_withdraw(self):
         """QCA F1 (room:143298): a bystander's answer is refused, so it can't block the one asked."""
         ask = self.call("ask", {"to": "oc", "items": ["D1: allow Write to X?"]})["structuredContent"]
@@ -645,6 +732,34 @@ class Pages(Base):
             pages.append(self.bodies(page))
         self.assertEqual(pages, [(["m0"], True), (["m1"], True), (["m2"], False)])
 
+    def test_a_capped_log_scan_pages_a_sparse_filter_with_no_gap_or_repeat_and_copies_only_its_window(self):
+        for n in range(30):
+            self.mail(f"needle {n}" if n % 7 == 0 else f"hay {n}")
+        want = [e["body"] for e in self.store.events_since(0, q="needle", limit=100)]
+        self.assertEqual(len(want), 5)
+        for limit in (1, 2, 50):
+            with self.subTest(limit=limit), patch.object(store_module, "SCAN_BUDGET", 4), \
+                    patch.object(self.store, "_snapshot", wraps=self.store._snapshot) as snap:
+                page = self.call("log", {"since": 0, "q": "needle", "limit": limit})["structuredContent"]
+                pages = [page]
+                while page["more"]:
+                    page = self.call("log", {"since": page["cursor"], "boot": page["boot_id"], "q": "needle",
+                                             "limit": limit})["structuredContent"]
+                    pages.append(page)
+                self.assertEqual([e["body"] for p in pages for e in p["events"]], want)
+                self.assertLessEqual(max(c.args[1] - c.args[0] for c in snap.call_args_list), 4)      # the spine copy is capped too
+                if limit == 50:
+                    self.assertTrue(any(p["events"] == [] and p["more"] for p in pages))                 # empty, and still more
+
+    def test_a_partial_log_scan_with_no_match_is_empty_with_more_and_a_complete_one_ends_at_the_head(self):
+        for n in range(10):
+            self.mail(f"hay {n}")
+        with patch.object(store_module, "SCAN_BUDGET", 4):
+            part = self.call("log", {"since": 0, "q": "needle"})["structuredContent"]
+        self.assertEqual((part["events"], part["more"], part["cursor"]), ([], True, 4))
+        whole = self.call("log", {"since": 0, "q": "needle"})["structuredContent"]
+        self.assertEqual((whole["events"], whole["more"], whole["cursor"]), ([], False, self.store.seq))
+
     def land_after(self, name, **fields):
         """Make store.<name> append one event just after its real walk returns (the interleaving F1 is about)."""
         real = getattr(self.store, name)
@@ -658,7 +773,7 @@ class Pages(Base):
     def test_an_empty_log_page_does_not_skip_an_event_that_lands_during_the_walk(self):
         """orch#99 F1: the empty page's cursor is the head read BEFORE the walk, so the next page finds the late event."""
         self.mail("early")
-        with self.land_after("events_since", body="needle late", arc="T_arc"):
+        with self.land_after("events_scan", body="needle late", arc="T_arc"):
             empty = self.call("log", {"since": 0, "q": "needle"})["structuredContent"]
         self.assertEqual(empty["events"], [])
         nxt = self.call("log", {"since": empty["cursor"], "boot": empty["boot_id"], "q": "needle"})["structuredContent"]

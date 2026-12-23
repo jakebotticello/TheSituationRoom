@@ -17,8 +17,9 @@ WT = r"C:\projects\sample\tsar\_scratch\wt\demo"
 def setUpModule():
     rootfix.pin(REPO)        # rules.toml's @ROOT@ is this literal root here (P49-10)
 
-FILTER = (r'^(?:"[A-Za-z]:[^"]*\\python\.exe"|[A-Za-z]:[^\s"]*\\python\.exe|python(?:\.exe)?) -m http\.server (?!8787 )\d{4,5} '
-          r'--bind 127\.0\.0\.1 --directory (?:"C:[\\/]projects[\\/]sample[\\/]tsar[\\/]_scratch[\\/]wt[\\/][\w-][\w.-]*"'
+FILTER = (r'^(?:"[A-Za-z]:[^"]*\\python\.exe"|[A-Za-z]:[^\s"]*\\python\.exe|python(?:\.exe)?) '
+          r'(?:-m http\.server|(?:C:[\\/]projects[\\/]sample[\\/]tsar|C:[\\/]projects[\\/]sample[\\/]tsar[\\/]_scratch[\\/]wt[\\/][\w-][\w.-]*)[\\/]web[\\/]tests[\\/]serve\.py) '
+          r'(?!8787 )\d{4,5} --bind 127\.0\.0\.1 --directory (?:"C:[\\/]projects[\\/]sample[\\/]tsar[\\/]_scratch[\\/]wt[\\/][\w-][\w.-]*"'
           r'|C:[\\/]projects[\\/]sample[\\/]tsar[\\/]_scratch[\\/]wt[\\/][\w-][\w.-]*)$')
 STOP = ("Get-CimInstance Win32_Process -Filter \"%s\" | Where-Object { $_.CommandLine -match '%s' } | "
         "ForEach-Object { Stop-Process -Id $_.ProcessId%s }")
@@ -31,8 +32,19 @@ RUNS = (rf"python {SERVER}", rf"python.exe {SERVER}", rf"C:\Python313\python.exe
         rf'"C:\Program Files\Python313\python.exe" {SERVER}',
         rf"C:\projects\sample\tsar\frame\.venv\Scripts\python.exe {SERVER}",
         rf'python -m http.server 8806 --bind 127.0.0.1 --directory "{WT}"',
-        r"python -m http.server 8806 --bind 127.0.0.1 --directory C:/projects/sample/tsar/_scratch/wt/demo")
+        r"python -m http.server 8806 --bind 127.0.0.1 --directory C:/projects/sample/tsar/_scratch/wt/demo",
+        rf"python {WT}\web\tests\serve.py 8806 --bind 127.0.0.1 --directory {WT}",                            # orch#562
+        rf"C:\Python313\python.exe C:/projects/sample/tsar/web/tests/serve.py 8806 --bind 127.0.0.1 --directory {WT}")
+TAIL = rf"8806 --bind 127.0.0.1 --directory {WT}"
 NOT_RUNS = (
+    rf"python {WT}\serve.py {TAIL}",                                                                          # serve.py outside web/tests
+    rf"python {WT}\web\tests\other.py {TAIL}",                                                                # another script
+    rf"python {WT}\sub\web\tests\serve.py {TAIL}",
+    rf"python C:\Users\x\web\tests\serve.py {TAIL}",
+    rf"python web\tests\serve.py {TAIL}",                                                                     # relative: no tree named
+    rf"python {WT}\web\tests\serve.py 8787 --bind 127.0.0.1 --directory {WT}",
+    rf"python {WT}\web\tests\serve.py 8806 --bind 0.0.0.0 --directory {WT}",
+    rf"python {WT}\web\tests\serve.py 8806 --bind 127.0.0.1 --directory {REPO}",
     r"python -m http.server 8787 --bind 127.0.0.1 --directory C:\projects\sample\tsar",                     # the daemon's port and root
     rf"python -m http.server 8787 --bind 127.0.0.1 --directory {WT}",
     r"python -u -m room",
@@ -98,7 +110,8 @@ class ServerStopRule(Frozen):
     def test_an_edited_filter_or_a_chained_command_falls_through(self):
         loosened = (FILTER.replace("^", "", 1), FILTER.replace("$", ""), FILTER.replace(" (?!8787 )", ""),
                     FILTER.replace("--bind 127", "--bind \\d+"), ".*" + FILTER[1:], r"^.*http\.server.*$", FILTER + "|.*",
-                    FILTER.replace(r"[\w-][\w.-]*", r".*"), FILTER.replace(r"python(?:\.exe)?", r"\S*"))
+                    FILTER.replace(r"[\w-][\w.-]*", r".*"), FILTER.replace(r"python(?:\.exe)?", r"\S*"),
+                    FILTER.replace(r"serve\.py", r"\S*\.py"))
         edited = [STOP % (BY_PID, f, "") for f in loosened]
         edited += [CANON.replace("-match", "-like"), CANON.replace("python.exe'", "pythonw.exe'"),
                    CANON.replace("python.exe'", "*'"), CANON.replace("Win32_Process", "Win32_Process -ComputerName remote", 1),

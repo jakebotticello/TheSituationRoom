@@ -19,7 +19,7 @@ import urllib.request
 from room import activity, config, db, mcp, roles, roomconfig
 from room.tests import ny_clock
 from room.adapter import AdapterError, ClaudeAdapter
-from room.occupancy import Occupancy, OccupantRef, Refused, Stale
+from room.occupancy import Occupancy, OccupantRef, Principal, Refused, Stale
 from room.seating import Seating
 from room.server import make_server
 from room.store import Store
@@ -135,6 +135,35 @@ class Claude(Base):
         self.act.pass_()
         self.assertEqual(self.items(), [("text", "mine")])
         self.assertEqual(self.ended, [("oc", 4, 1, "mine")])
+
+    # P54-3c: every finished turn's elapsed time reaches on_turn_time, from the transcript's own turn_duration line.
+    def timed(self):
+        self.times = []
+        self.act = activity.Activity(self.store, {"oc": ClaudeRow(self.path)}, lambda *a: self.ended.append(a),
+                                     on_turn_time=lambda *a: self.times.append(a))
+
+    def test_a_live_turn_duration_reports_its_elapsed_time_text_or_not(self):
+        self.timed()
+        self.act.pass_()
+        self.write(user("go"), said(tool("Bash", command="ls")), result("a"),
+                   dict(END, durationMs=2500, timestamp="T1", uuid="u1"),                                          # no text
+                   user("again"), said(text("done")), dict(END, durationMs=100, timestamp="T2", uuid="u2"))
+        self.act.pass_()
+        # the line's own time and uuid, and the session it was read under, are the turn's identity
+        self.assertEqual(self.times, [("oc", 4, 1, 2500, "T1", "u1", "s"), ("oc", 4, 2, 100, "T2", "u2", "s")])
+        self.assertEqual(self.ended, [("oc", 4, 2, "done")], "the text path is as before")
+
+    def test_a_turn_already_in_the_file_when_it_looked_and_a_subagent_or_missing_duration_report_nothing(self):
+        self.timed()
+        self.write(user("old"), said(text("old answer")), dict(END, durationMs=999))
+        self.act.pass_()                                         # a restart or resume: read quietly, the red control for replay
+        self.assertEqual(self.times, [])
+        self.write(user("go"), dict(END, durationMs=7, isSidechain=True), said(text("mine")), END)     # a subagent's; no figure
+        self.act.pass_()
+        self.assertEqual(self.times, [])
+        self.write(user("next"), dict(END, durationMs=42, uuid="u3"))
+        self.act.pass_()
+        self.assertEqual(self.times, [("oc", 4, 3, 42, "t", "u3", "s")])
 
     def test_the_ring_is_bounded_and_since_pages_by_cursor_and_chair(self):
         self.act.ring = 3
@@ -364,6 +393,26 @@ class Turns(Base):
                 self.assertNotIn("turn", owner_msg, "an event with no turn has no key: null")
                 box = call("cc6", "inbox", {})["structuredContent"]["events"]
                 self.assertEqual(box[0]["turn"], 7)
+            finally:
+                log.close()
+
+    def test_a_message_carries_the_generation_of_the_principal_that_sent_it(self):
+        """P54-42: the cockpit header's Generation is the verified principal's own, never an occupancy lookup: a bare chair
+        name, which carries no generation, stamps none."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store, log = Store(), db.Log(pathlib.Path(tmp) / "room.db")
+            try:
+                chairs = mcp.Chairs(pathlib.Path(tmp) / "chair_tokens.json")
+                chairs.mint("oc")
+                chairs.mint("cc6")                        # as its sibling above: the bridge is off by default, a say or ask reaches only a held recipient
+                room = mcp.Room(store, log, ARC, chairs=chairs)
+                room.call(Principal("oc", 5), "say", {"to": "cc6", "body": "hi"})
+                ask = room.call(Principal("cc6", 2), "ask", {"to": "oc", "items": ["D1: ok?"]})["id"]
+                room.call(Principal("oc", 5), "answer", {"ref": ask, "disposition": "approve"})
+                room.call("oc", "say", {"to": "cc6", "body": "bare name"})
+                room.call(Principal("oc", True), "say", {"to": "cc6", "body": "not an integer generation"})
+                self.assertEqual([(e["from"], e["kind"], e["meta"].get("generation", "absent")) for e in log.since(0)],
+                                 [("oc", "say", 5), ("cc6", "ask", 2), ("oc", "answer", 5), ("oc", "say", "absent"), ("oc", "say", "absent")])
             finally:
                 log.close()
 

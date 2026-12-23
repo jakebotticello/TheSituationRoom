@@ -469,25 +469,41 @@ class BootStep(Base):
         self.assertIn("could not be read (RuntimeError)", step["reason"])
         self.assertNotEqual(create_flow.outcome(self.flow_.record()), "green")
 
-    def test_a_paired_link_over_a_missing_short_or_unequal_credential_pair_stays_waiting_and_names_the_pair(self):
+    def test_a_paired_link_over_a_short_or_unequal_credential_pair_stays_waiting_and_names_the_pair(self):
         self.links.paired.return_value = True                          # ensure_fleet can skip a pair and still pair the link
         mine, theirs = self.files["delivery"]
-        for damage in ("missing", "short", "unequal"):
+        for damage in ("short", "unequal"):
             with self.subTest(damage=damage):
                 mine.write_text("a" * 43, encoding="ascii")
-                theirs.write_text("a" * 43, encoding="ascii")
-                if damage == "missing":
-                    theirs.unlink()
-                elif damage == "short":
-                    theirs.write_text("a" * 5, encoding="ascii")
-                else:
-                    theirs.write_text("b" * 43, encoding="ascii")
+                theirs.write_text("a" * 5 if damage == "short" else "b" * 43, encoding="ascii")
                 step = self.boot()
                 self.assertEqual(step["state"], "waiting")
                 self.assertIn("credential pair is not valid and matching: delivery", step["reason"])
         mine.write_text("a" * 43, encoding="ascii")
         theirs.write_text("a" * 43, encoding="ascii")
         self.assertEqual(self.boot()["state"], "done")                 # both pairs valid and the link whole
+
+    def test_a_copy_that_is_not_there_yet_is_not_issued_yet_never_not_valid_and_is_not_done_even_over_a_paired_link(self):
+        self.links.paired.return_value = True                          # P54-5: a normal boot reads like a fault until the watcher issues the pairs
+        mine, theirs = self.files["delivery"]
+        for gone in (theirs, mine):
+            with self.subTest(gone=gone.name):
+                mine.write_text("a" * 43, encoding="ascii")
+                theirs.write_text("a" * 43, encoding="ascii")
+                gone.unlink()
+                step = self.boot()
+                self.assertEqual(step["state"], "waiting")
+                self.assertIn("not issued yet", step["reason"])
+                self.assertNotIn("not valid", step["reason"])
+        mine.write_text("a" * 43, encoding="ascii")
+        theirs.write_text("a" * 43, encoding="ascii")
+        self.assertEqual(self.boot()["state"], "done")
+
+    def test_a_pair_that_is_not_valid_wins_over_a_pair_that_is_missing(self):
+        self.links.paired.return_value = True
+        self.files["outbound"][1].unlink()
+        self.files["delivery"][1].write_text("b" * 43, encoding="ascii")
+        self.assertIn("not valid and matching: delivery", self.boot()["reason"])
 
 
 class OtherSteps(Base):

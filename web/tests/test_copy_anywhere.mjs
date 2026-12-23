@@ -3,7 +3,7 @@
 // The full cockpit on fixtures, a real CDP drag on six surfaces, then the update that repaints each one: the selection
 // must survive, Ctrl+C must put exactly it on the clipboard, and the held update must land afterwards.
 // Run against a STATIC server of the tree, never the live daemon:
-//   python -m http.server 8801 --bind 127.0.0.1   (in the repo or worktree root)
+//   python <worktree>/web/tests/serve.py 8801 --bind 127.0.0.1 --directory <worktree>
 //   node web/tests/test_copy_anywhere.mjs http://127.0.0.1:8801/web/index.html?fixtures=1 <cdp port>
 import {CDP_PORT} from "./cdp_port.mjs";
 const base = process.argv[2] || "http://127.0.0.1:8801/web/index.html?fixtures=1", port = process.argv[3] || CDP_PORT;

@@ -6,15 +6,16 @@ time, as the owner's user and outside any sandbox:
     decline   recorded at once; nothing runs
 
     f = Fable(room); f.restore(); f.start()
-    f.mark()                                              the poller: marks the code the newest move of main changed as due
+    f.mark()                                              the poller: marks what the newest move of main changed as due
+    f.publish_all(arcs)                                   the poller: each arc's Reviews card, f.card(arc), from one read
     f.listed(arc)                                         the arc's due paths, each with any open decision
     f.read(arc, path, sha)                                a credited review's whole text, bounded, for QCA to rule from
     f.decide(chair, arc, op, path, sha, reason, focus)    records the decision; an approval goes to the worker
     f.carry(ev)                                           one decision carried out; its outcome recorded and said
 
-The due set (oc#189, REV room:139612, oc room:139627) is the code each observed move of main changed: one "fable_due" event
-per move names its code paths at their disk sha. A path is due while disk still holds those bytes and no outcome at them
-discharges it.
+The due set (oc#189, REV room:139612, oc room:139627) is the code and canon each observed move of main changed (the owner
+room:1599324), less what the room writes itself (orch room:1600161): one "fable_due" event per move names its paths at
+their disk sha. A path is due while disk still holds those bytes and no outcome at them discharges it.
 
 Room events are the only review ledger. A decision, its outcome and the one-time import are events with meta.event
 "fable", so a sandboxed QCA can't lose one (note room:138005), and a decision the restart cut short is carried out again at
@@ -27,6 +28,9 @@ import queue
 import subprocess
 import threading
 import time
+from functools import cached_property
+from itertools import islice
+from types import SimpleNamespace
 
 from . import changelog, cli_path, config, db, ledger, registry, reviewer, reviews, roomconfig, shim
 from .jsonstore import file_sha256
@@ -37,8 +41,14 @@ DISCHARGES = ("reviewed", "declined")
 DUE = "fable_due"
 DUE_BASE = "a4d40f1bdc26d6f3fe6436c43c7795a3241aa26b"    # the due set starts here, forward only (oc room:139627)
 GENERATED = (".canon-manifest.json",)                    # tracked, but canon_filer writes it
+# Renders of the log and the phase DB (changelog.py, phases.py), lower-case path prefixes: nobody authors them.
+ROOM_WRITTEN = ("canon/changelog/", "canon/phases.json", "canon/build-specs/the_room_p6_ledger.md",
+                "canon/build-specs/the_room_p6_ledger/")
+CARD_MAX = 8                                             # the card's approved and declined lists
 SNIFF = 8192
 DORMANT_POLL_S = 5                                       # how often a held review looks for the room to leave Dormant
+QUEUE_MAX = 128                                          # decision ids the worker's queue holds; the decision events are the backlog
+REFILL_S = 30                                            # an idle worker looks this often for decisions a full queue turned away
 # orch#108 (REV room:584636, canary room:584588): the model call sees only these variables, matched case-insensitively and
 # copied only when present. No CLAUDE_ or ANTHROPIC_ variable and no room token reaches it.
 ENV_ALLOW = frozenset({"APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATH", "PATHEXT", "PROGRAMDATA",
@@ -63,11 +73,11 @@ def run_in_job(argv, timeout, data=b"", cwd=None):
     return shim.run_in_job(argv, timeout, env=model_env(), data=data, cwd=cwd, what="the model call")
 
 
-def _code(repo, rel):
-    """True when a path a move changed is code for QCA: not canon/, not markdown, not generated, on disk, and text (no NUL
-    in its first SNIFF bytes, so a tracked image or archive is left out without an extension list)."""
+def _reviewable(repo, rel):
+    """True when a path a move changed is for QCA to decide: not generated or room-written, on disk, and text (no NUL in
+    its first SNIFF bytes, so a tracked image or archive is left out without an extension list)."""
     low = rel.lower()
-    if low.startswith("canon/") or low.endswith(".md") or os.path.basename(low) in GENERATED:
+    if low.startswith(ROOM_WRITTEN) or os.path.basename(low) in GENERATED:
         return False
     try:
         with open(os.path.join(repo, rel), "rb") as fh:
@@ -82,22 +92,59 @@ def _names(file, rel):
     return file == rel or file.endswith("/" + rel)
 
 
+class Snapshot:
+    """One read of the Fable events and due marks, each walked once when first asked and filed by lower-cased arc, so a
+    card costs its arc's events, not the whole history once per question. publish_all() shares one across a pass; every
+    other caller makes its own, so nothing outlives a call or a tick."""
+
+    def __init__(self, store):
+        self.store = store
+
+    @cached_property
+    def fable(self):
+        """.by: {(arc, op): events in log order}; .open: every arc's decisions with no outcome, oldest first;
+        .reasons: {decline decision id: reason}, any arc."""
+        by, decisions, done, reasons = {}, [], set(), {}
+        for e in self.store.bucket(("event", EVENT)):
+            meta = e["meta"]
+            op = meta.get("op")
+            by.setdefault(((e.get("arc") or "").lower(), op), []).append(e)
+            if op == "outcome":
+                done.add(meta.get("decision"))
+            elif op in OPS:
+                decisions.append(e)
+                if op == "decline":
+                    reasons[e["id"]] = meta.get("reason")
+        return SimpleNamespace(by=by, open=[e for e in decisions if e["id"] not in done], reasons=reasons)
+
+    @cached_property
+    def marks(self):
+        """{arc: due events in log order}"""
+        marks = {}
+        for e in self.store.bucket(("event", DUE)):
+            marks.setdefault((e.get("arc") or "").lower(), []).append(e)
+        return marks
+
+
 class Fable:
     def __init__(self, room, run=run_in_job, reviews_dir=None, legacy_state=None, repo=None, arc=None):
         self.room, self.run = room, run
         self.reviews_dir = str(reviews_dir or config.FABLE_REVIEWS_DIR)
         self.legacy_state = str(legacy_state or os.path.join(config.REVIEWS_DIR, "_state.json")) if legacy_state or config.REVIEWS_DIR else None
         self.repo, self.arc = str(repo or config.PROJECT_DIR), arc or config.ROOM_ARC
-        self.work = queue.Queue()
+        self.work = queue.Queue(QUEUE_MAX)         # decision ids, not events: the log holds the decisions, read when the worker takes one
         self._stranded = []                        # decisions whose outcome could not be recorded this boot
         self._lock = threading.Lock()              # a path's due check and its decision are one step
+        self._qlock = threading.Lock()             # _held and _behind: an id is queued once, from the offer until its step is done
+        self._held = set()                         # ids queued or in the worker's hand
+        self._behind = False                       # a decision was turned away by a full queue: the worker refills after progress
 
     def _events(self, op):
         return [e for e in self.room.store.bucket(("event", EVENT)) if e["meta"].get("op") == op]
 
     # ---- the due set (oc#189) ----------------------------------------------------------------------------------------
-    def _marks(self, arc):
-        return [e for e in self.room.store.bucket(("event", DUE)) if (e.get("arc") or "").lower() == (arc or "").lower()]
+    def _marks(self, arc, shot=None):
+        return (shot or Snapshot(self.room.store)).marks.get((arc or "").lower(), [])
 
     def _is_commit(self, sha):
         """True when `sha` is a commit in this repo; False only for git's own "Not a valid object name". Any other git
@@ -111,7 +158,7 @@ class Fable:
             raise
 
     def mark(self):
-        """Record the code the newest rendered move of main changed, once per head. The changelog's rendered moves are the
+        """Record what the newest rendered move of main changed, once per head. The changelog's rendered moves are the
         source, so nothing else watches main. Every move since the last mark folds into ONE diff hashed from disk and keyed
         to the current head (REV room:139612). While main is past the newest rendered move, disk may hold later bytes than
         that move, so nothing is recorded until the changelog catches up. -> the event, or None."""
@@ -128,7 +175,7 @@ class Fable:
             # A repo that is not tsar's has no DUE_BASE: its first mark is a baseline at the rendered head, forward only
             # (oc#269, REV room:279808). Not "reviewed": no path is due until a later move changes some.
             return db.record(self.room.log, store, frm="room", to=["room"], kind="system", arc=self.arc,
-                             body=f"fable baseline, forward only, at main {head[:12]}: no code paths due",
+                             body=f"fable baseline, forward only, at main {head[:12]}: no paths due",
                              meta={"event": DUE, "old": head, "head": head, "paths": []})
         base = changelog.window_base(self.repo, old, head)           # main amended past the last mark: start at the merge-base
         rels = [p for p in changelog.git(self.repo, "diff", "--name-only", "-z", base, head).split("\0") if p]
@@ -136,45 +183,83 @@ class Fable:
         landed = [r for r in ledger.change_rows(store, self.arc) if r["sha"] and any(c.startswith(r["sha"]) for c in commits)]
         peer = registry.shared_role(self.repo, self.arc) == "peer"      # a peer queues only what its own landed rows name
         paths = []
-        for rel in filter(lambda r: _code(self.repo, r) and (not peer or any(_names(f, r) for row in landed for f in row["files"])), rels):
+        for rel in filter(lambda r: _reviewable(self.repo, r) and (not peer or any(_names(f, r) for row in landed for f in row["files"])), rels):
             full = os.path.normpath(os.path.join(self.repo, rel))
             author = next((r["chair"] for r in reversed(landed) if any(_names(f, rel) for f in r["files"])), None)
             paths.append({"path": full, "sha": file_sha256(full), "author": author})
         return db.record(self.room.log, store, frm="room", to=["room"], kind="system", arc=self.arc,
-                         body=f"fable due at main {head[:12]}: {len(paths)} code paths from {base[:12]}"
+                         body=f"fable due at main {head[:12]}: {len(paths)} paths from {base[:12]}"
                               + (f"; main was rewritten past the last mark {old[:12]}" if base != old else ""),
                          meta={"event": DUE, "old": old, "base": base, "head": head, "paths": paths})
 
-    def _discharged(self, arc):
+    def _discharged(self, arc, shot):
         """{(path key, sha)} that an outcome or the import discharges on this arc."""
         here = (arc or "").lower()
-        rows = [(e["meta"]["path"], e["meta"]["sha"], e["meta"]["status"]) for e in self._events("outcome")
-                if (e.get("arc") or "").lower() == here]
-        rows += [(p["path"], p["sha"], p["status"]) for e in self._events("import") if (e.get("arc") or "").lower() == here
-                 for p in e["meta"]["paths"]]
+        rows = [(e["meta"]["path"], e["meta"]["sha"], e["meta"]["status"]) for e in shot.fable.by.get((here, "outcome"), [])]
+        rows += [(p["path"], p["sha"], p["status"]) for e in shot.fable.by.get((here, "import"), []) for p in e["meta"]["paths"]]
         return {(reviews._key(path), sha) for path, sha, status in rows if status in DISCHARGES}
 
-    def _due(self, arc):
+    def _due(self, arc, shot=None):
         """Each path's newest mark on this arc, due while the file is still those bytes and nothing discharges them."""
+        shot = shot or Snapshot(self.room.store)
         newest = {}
-        for ev in self._marks(arc):
+        for ev in self._marks(arc, shot):
             for p in ev["meta"]["paths"]:
                 newest[reviews._key(p["path"])] = dict(p, at=ev.get("ts"))
-        done = self._discharged(arc) if newest else set()
+        done = self._discharged(arc, shot) if newest else set()
         rows = [{"path": p["path"], "file": os.path.basename(p["path"]), "seat": p["author"], "queued_at": p["at"],
                  "sha": p["sha"]} for key, p in newest.items()
                 if (key, p["sha"]) not in done and file_sha256(p["path"]) == p["sha"]]
         return sorted(rows, key=lambda d: d["queued_at"] or "")
 
     # ---- QCA's side --------------------------------------------------------------------------------------------------
-    def open_decisions(self):
+    def open_decisions(self, shot=None):
         """Decisions with no outcome yet, oldest first."""
-        done = {e["meta"].get("decision") for e in self._events("outcome")}
-        return [e for e in self.room.store.bucket(("event", EVENT)) if e["meta"].get("op") in OPS and e["id"] not in done]
+        return (shot or Snapshot(self.room.store)).fable.open
 
-    def listed(self, arc):
-        held = {reviews._key(e["meta"]["path"]): e["id"] for e in self.open_decisions()}
-        return [dict(d, decided=held.get(reviews._key(d["path"]))) for d in self._due(arc)]
+    def listed(self, arc, shot=None):
+        shot = shot or Snapshot(self.room.store)
+        held = {reviews._key(e["meta"]["path"]): e["id"] for e in self.open_decisions(shot)}
+        return [dict(d, decided=held.get(reviews._key(d["path"]))) for d in self._due(arc, shot)]
+
+    # ---- the cockpit's Reviews card (engi3#14, the owner room:1599557) -----------------------------------------------------
+    def card(self, arc, shot=None):
+        """{due, approved, declined} for the arc. due awaits QCA's decision (a failed or stale run shows there again).
+        approved is the open approvals (pending: queued or running), oldest first, then the reviews written, newest first;
+        declined is newest first. Each of the last two holds CARD_MAX at most."""
+        here = (arc or "").lower()
+
+        def row(ev, **extra):
+            path = ev["meta"]["path"]
+            return {"path": path, "file": os.path.basename(path), "sha": ev["meta"]["sha"], "at": ev.get("ts"), **extra}
+
+        def first(events, key, value):
+            """The first CARD_MAX of this arc's events whose meta[key] is value: the history grows, the card doesn't."""
+            return list(islice((e for e in events if e["meta"][key] == value and (e.get("arc") or "").lower() == here), CARD_MAX))
+
+        shot = shot or Snapshot(self.room.store)
+        outcomes = shot.fable.by.get((here, "outcome"), [])[::-1]
+        declines = first(outcomes, "status", "declined")
+        approved = [row(e, state="pending") for e in first(self.open_decisions(shot), "op", "approve")]
+        approved += [row(e, state="reviewed") for e in first(outcomes, "status", "reviewed")]
+        return {"due": [d for d in self.listed(arc, shot) if not d["decided"]], "approved": approved[:CARD_MAX],
+                "declined": [row(e, reason=shot.fable.reasons.get(e["meta"]["decision"])) for e in declines]}
+
+    def publish(self, arc, shot=None):
+        """One arc's card to the store. It is null (the cockpit's unavailable card) only when building it fails, which
+        RAISES so the poller names why in errors["reviews"] and the next good pass clears it (Fable F2 on oc#28)."""
+        try:
+            card = self.card(arc, shot)
+        except Exception:
+            self.room.store.set_reviews(None, arc=arc)
+            raise
+        self.room.store.set_reviews(card, arc=arc)
+
+    def publish_all(self, arcs):
+        """One reviews pass: every arc's card from one Snapshot, walked when the first card asks."""
+        shot = Snapshot(self.room.store)
+        for arc in arcs:
+            self.publish(arc, shot)
 
     def read(self, arc, path, sha):
         """The review of these bytes that an outcome or the import credited on this arc, whole up to READ_BYTES, so QCA
@@ -230,7 +315,7 @@ class Fable:
             if op == "decline":
                 self._step(ev)                     # nothing runs, so its outcome is recorded now
         if op == "approve":
-            self.work.put(ev)
+            self._offer(ev["id"])                  # a full queue leaves the recorded decision open for the worker's refill
         return {"id": ev["id"], "op": op, "path": row["path"], "sha": sha,
                 "state": "queued" if op == "approve" else "declined",
                 "note": "the room runs it and says the outcome to you" if op == "approve" else "recorded in the room"}
@@ -238,10 +323,45 @@ class Fable:
     # ---- the worker ----------------------------------------------------------------------------------------------------
     def restore(self):
         """At boot: the one-time import, then every decision with no outcome back to the worker. A review the restart
-        killed runs again, and one already written for those bytes is credited without a second model call."""
+        killed runs again, and one already written for those bytes is credited without a second model call. The queue takes
+        the first QUEUE_MAX; the worker refills the rest as it makes progress."""
         self.import_legacy()
-        for ev in self.open_decisions():
-            self.work.put(ev)
+        self._refill()
+
+    def _offer(self, did):
+        """Queue a decision id without blocking, once. A full queue is not an error: the decision stays open and the
+        worker's refill brings it back. -> whether it is queued."""
+        with self._qlock:
+            if did in self._held:
+                return True
+            try:
+                self.work.put_nowait(did)
+            except queue.Full:
+                self._behind = True
+                return False
+            self._held.add(did)
+            return True
+
+    def _refill(self):
+        """Offer open decisions, oldest first, until the queue is full. Skips what is already queued or in the worker's hand
+        (_held) and what stranded this boot (a failed outcome record is carried out by the next boot, never retried here)."""
+        with self._qlock:
+            self._behind = self.work.full()
+        if self._behind:
+            return
+        with self._lock:                           # decide() holds it from a decline's record to its outcome: never queue it between
+            for ev in self.open_decisions():
+                if ev["id"] not in self._stranded and not self._offer(ev["id"]):
+                    return
+
+    def _hydrate(self, did):
+        """The decision event a queued id names, read from the log when the worker takes it."""
+        rowid = did.partition(":")[2]
+        ev = self.room.log.get(rowid) if did.startswith("room:") and rowid.isdigit() else None
+        meta = (ev or {}).get("meta") or {}
+        if meta.get("event") != EVENT or meta.get("op") not in OPS:
+            raise FableError(f"{did} is not a recorded Fable decision")
+        return ev
 
     def import_legacy(self):
         """Once per arc, read-only (REV room:140370): the hook ledger's outcomes that already discharge a due row's bytes.
@@ -278,10 +398,31 @@ class Fable:
 
     def _loop(self):
         while True:
-            ev = self.work.get()
+            try:
+                did = self.work.get(timeout=REFILL_S)
+            except queue.Empty:
+                if self._behind:
+                    self._refill()
+                continue
+            self._run(did)
+            if self._behind:
+                self._refill()
+
+    def _run(self, did):
+        """One queued id: read its decision, wait out Dormant, carry it. The id stays held until its step is done, so a refill
+        never queues the decision in the worker's hand a second time."""
+        try:
+            try:
+                ev = self._hydrate(did)
+            except Exception as e:                 # noqa: BLE001 — a decision the log cannot give is named like a stranded one
+                self._strand(did, e)
+                return
             while ev["meta"]["op"] == "approve" and self._dormant():
                 time.sleep(DORMANT_POLL_S)         # Dormant (P11-5): a queued paid review waits for Live; a running one finished
             self._step(ev)
+        finally:
+            with self._qlock:
+                self._held.discard(did)
 
     def _dormant(self):
         mode = getattr(self.room, "mode", None)
@@ -294,9 +435,12 @@ class Fable:
         try:
             self.carry(ev)
         except Exception as e:                     # noqa: BLE001 — named in errors, never raised out of the worker
-            self._stranded.append(ev.get("id"))
-            self.room.store.set_error(EVENT, f"no outcome recorded for {', '.join(self._stranded)}; each stays open until "
-                                             f"a restart carries it out again. Last: {type(e).__name__}: {e}")
+            self._strand(ev.get("id"), e)
+
+    def _strand(self, did, e):
+        self._stranded.append(did)
+        self.room.store.set_error(EVENT, f"no outcome recorded for {', '.join(self._stranded)}; each stays open until "
+                                         f"a restart carries it out again. Last: {type(e).__name__}: {e}")
 
     def carry(self, ev):
         """Carry one decision out and record its outcome. A failed run is an outcome QCA reads; only recording the

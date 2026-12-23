@@ -1,26 +1,23 @@
-"""The cockpit's Reviews card (the owner via cxu room:7592, oc room:7596, board oc#28): `/api/state` `reviews`.
+"""The room's own review records: the `review` MCP tool's lifecycle, replayed from the room log. What is still due is
+read by `review op=due`, the handoff's pending list and the commit guard; the cockpit's Reviews card is QCA's Fable queue
+(fable.py).
 
-The card is projected from the ROOM's own review events (the `review` MCP tool; see "the room's own review lifecycle"
-below), because worktree builds and landings never pass the Fable hook. The old hook's ledger (claude-hooks) is no longer
-read: the card carries no `legacy` label (oc#210 step 6, REV room:198600).
-
-    reviews.pass_(store, arc)                           the poller: store.reviews, or None plus errors["reviews"]
-    reviews.project(events, arc) -> {source, last_activity, due, completed}   the card, replayed from the room log
+    reviews.project(events, arc) -> {due}               the open review members, replayed from the room log
     reviews.checked(args, lifecycle, chair)             the `review` tool's one rule owner
+    reviews.unreviewed(events, arc, tree, paths)        the due rows a commit would land (approve.py refuses it)
 """
 import os
 import re
+import stat
 
-from . import config
-
-COMPLETED_MAX = 8
+from .jsonstore import file_sha256
 
 # ---- the room's own review lifecycle -------------------------------------------------------------------------------
 # A review is two kinds of event in the room log, written by the room MCP tool `review` (mcp.py) and read back here:
 #   request  {review_id, subject?, paths:[{path, sha}], reviewer?, model?}   each path becomes DUE
 #   result   {review_id, status, paths:[{path, sha}], reviewer?, model?, ref?} clears only what it names
 # The tool adds the caller as `requester` / `reporter` after `checked`, so `checked`'s meta never carries them.
-# The card is a replay of those events, so a restart projects the same card; there is no second, mutable store. Due is
+# The due list is a replay of those events, so a restart projects the same list; there is no second, mutable store. Due is
 # per member (review_id, path, sha): a review's result clears only that review's members, so another review of the same
 # bytes stays due until its own result. A newer request for a path (new bytes) reopens it, and a result for older bytes
 # never clears newer ones.
@@ -70,7 +67,7 @@ def checked(args, life, chair):
     or a result from a chair other than the reviewer the request named (a named reviewer is authority, not display)."""
     op = args.get("op")
     if op not in FIELDS:
-        raise ReviewsError(f"op must be request or result, got {op!r}")
+        raise ReviewsError(f"op must be due, request or result, got {op!r}")
     need, may = FIELDS[op]
     missing, extra = sorted(need - set(args)), sorted(set(args) - need - may)
     if missing or extra:
@@ -109,53 +106,86 @@ def checked(args, life, chair):
 
 
 def project(events, arc):
-    """The Reviews card, replayed from the room's review events: {source, last_activity, due, completed}. Completion is
-    PER MEMBER: a result's status ends only the (path, sha) members it echoes; a request's other paths stay due until a
-    result names them too.
+    """{due: the open review members}, replayed from the room's review events. Completion is PER MEMBER: a result ends
+    only the (path, sha) members it echoes; a request's other paths stay due until a result names them too.
 
     Due is per MEMBER (review_id, path, sha): a newer request for the same bytes cannot erase another review's
     still-open obligation, so a named reviewer's work stays due until THAT review's result. A path shows every open
     member at its newest requested sha (in seq order); members for older bytes are no longer current and are not shown."""
-    life, members, newest, done, last = lifecycle(events, arc), {}, {}, [], None
+    life, members, newest = lifecycle(events, arc), {}, {}
     for rid, r in life.items():
         req = r["request"]
         for p in req["paths"]:
             members[(rid, p["path"], p["sha"])] = {
                 "path": p["path"], "file": os.path.basename(p["path"]), "seat": req.get("requester"),
-                "reviewer": req.get("reviewer"), "queued_at": req["ts"], "review_id": rid, "sha": p["sha"], "seq": req["seq"]}
+                "reviewer": req.get("reviewer"), "queued_at": req["ts"], "review_id": rid, "sha": p["sha"], "seq": req["seq"],
+                "subject": req.get("subject"), "request": req.get("id")}
             if req["seq"] >= newest.get(p["path"], (-1, None))[0]:
                 newest[p["path"]] = (req["seq"], p["sha"])
         for res in r["results"]:
             for p in res["paths"]:
                 members.pop((rid, p["path"], p["sha"]), None)          # a result clears only its own review's members
-                done.append({"path": p["path"], "file": os.path.basename(p["path"]), "reviewed_at": res["ts"],
-                             "status": res["status"], "review_id": rid, "seq": res["seq"]})
-        last = max(filter(None, [last, req["ts"], *(x["ts"] for x in r["results"])]), default=last)
     due = sorted((m for m in members.values() if newest[m["path"]][1] == m["sha"]), key=lambda m: m["seq"])
-    done.sort(key=lambda d: d["seq"], reverse=True)
-    strip = lambda rows: [{k: v for k, v in row.items() if k != "seq"} for row in rows]
-    return {"source": "room", "last_activity": last, "due": strip(due), "completed": strip(done[:COMPLETED_MAX])}
+    return {"due": [{k: v for k, v in row.items() if k != "seq"} for row in due]}
+
+
+def _no_link(path):
+    """Refuses a symlink or junction before anything reads or walks through it: its target can be outside the tree."""
+    if os.path.islink(path) or os.path.isjunction(path):
+        raise ReviewsError(f"{path} is a link or junction, which the review check does not follow")
+
+
+def _files(tree, operand, names):
+    """The files a commit's `operand` covers in `tree` whose casefolded name is in `names`; a missing operand (a deletion)
+    has none. Raises for a link on the way or among them, and for a folder that cannot be read."""
+    full = tree
+    for part in operand.split("/"):
+        full = os.path.join(full, part)
+        _no_link(full)
+    try:
+        is_dir = stat.S_ISDIR(os.stat(full).st_mode)
+    except FileNotFoundError:
+        return
+    if not is_dir:
+        if os.path.basename(full).casefold() in names:
+            yield full
+        return
+
+    def unreadable(e):
+        raise e
+
+    for folder, subfolders, found in os.walk(full, onerror=unreadable):
+        for sub in subfolders:                     # before os.walk descends: it walks into a junction
+            _no_link(os.path.join(folder, sub))
+        for name in found:
+            if name.casefold() in names:
+                _no_link(os.path.join(folder, name))
+                yield os.path.join(folder, name)
+
+
+def unreviewed(events, arc, tree, paths):
+    """P54-35: the due rows whose bytes a commit of `paths` in `tree` would take, matched on the file's sha256 and name, so
+    the request's spelling of the path does not matter. A directory operand is walked. A link, or a file or folder that
+    cannot be read, raises, and the caller refuses."""
+    due = {}
+    for row in project(events, arc)["due"]:
+        due.setdefault((row["file"].casefold(), row["sha"]), []).append(row)
+    if not due:
+        return []                                  # nothing is owed: the tree is not touched
+    names = {name for name, _ in due}
+    hits = []
+    for operand in paths:
+        for path in _files(tree, operand, names):
+            sha = file_sha256(path)
+            if sha is None:
+                raise ReviewsError(f"cannot read {path}")
+            hits += due.get((os.path.basename(path).casefold(), sha), [])
+    return hits
 
 
 class ReviewsError(Exception):
-    """A review could not be read or recorded: an unreadable ledger (/api/state carries `reviews: null` and this in errors),
-    or a malformed `review` tool call (its message names what is wrong)."""
+    """A malformed `review` tool call, or a tree unreviewed() cannot check; its message names what is wrong."""
 
 
 def _key(path):
     return os.path.normcase(os.path.abspath(str(path)))
-
-
-def pass_(store, arc=None):
-    """One poll: the card, projected from the room's own review events. The card is `null` (the cockpit's unavailable
-    card) only when the projection itself fails, which RAISES so the poller records why in errors["reviews"] and clears it
-    on the next good pass (Fable F2 on oc#28). A quiet room is not stale: the card shows its source and last activity."""
-    arc = arc or config.ROOM_ARC
-    events = store.bucket(("event", EVENT))           # the store's own index of review events (occ F1), not every event
-    try:
-        out = project(events, arc)
-    except Exception as e:                         # noqa: BLE001 — named in errors, and the card says unavailable
-        store.set_reviews(None, arc=arc)
-        raise ReviewsError(f"{type(e).__name__}: {e}") from e
-    store.set_reviews(out, arc=arc)
-    return out

@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 
+from room import store as store_module
 from room.server import make_server
 from room.store import Store
 
@@ -166,6 +167,128 @@ class Overflow(unittest.TestCase):
         r.fp.raw._sock.settimeout(1)                       # nothing follows (the next frame is a 15 s heartbeat): no append
         with self.assertRaises(OSError):
             r.fp.readline()
+
+
+class ByteBudget(unittest.TestCase):
+    """P55-16 O5: a subscriber also holds at most SSE_BYTES of UTF-8 JSON payload, weighed once at admission. A frame that does not
+    fit is the same overflow as the count cap: the store detaches the subscriber, never drains its queue, and the client resyncs."""
+    MIB = 1 << 20
+
+    def test_bytes_overflow_below_the_count_limit_detaches_the_subscriber_and_keeps_a_contiguous_prefix(self):
+        store = Store()
+        q = store.subscribe()
+        for n in range(20):                                  # 1 MiB each: far under 5000 items, over 8 MiB together
+            store.publish("append", {"seq": n, "pad": "x" * self.MIB})
+        self.assertTrue(q.dropped)
+        self.assertNotIn(q, store._subs)
+        self.assertLessEqual(q.queued_bytes, store_module.SSE_BYTES)
+        got = []
+        while True:
+            item = q.get_nowait()
+            if item is None:                                 # the wake, after the admitted frames
+                break
+            got.append(item[1]["seq"])
+        self.assertEqual((got, 0 < len(got) < 20), (list(range(len(got))), True))
+        self.assertEqual(q.queued_bytes, 0)
+
+    def test_a_byte_drop_on_the_wire_ends_the_stream_and_the_reconnect_walk_closes_the_gap(self):
+        # Only the byte budget can trip here: 100 events is far under SSE_MAX, but ~20 MB of payload is over SSE_BYTES.
+        store = Store()
+        srv = make_server(store, "t", port=0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.connect(("127.0.0.1", port))
+        s.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Room-Token: t\r\n\r\n".encode())
+        deadline = time.time() + 5
+        while not store._subs and time.time() < deadline:
+            time.sleep(0.01)
+        q = store._subs[0]
+        total = 100
+        self.assertLess(total, store_module.SSE_MAX)
+        for n in range(1, total + 1):                        # the client reads nothing while these publish
+            store.upsert_event({"id": f"room:{n}", "arc": "A", "from": "oc", "to": ["jake"], "kind": "say", "body": "x" * 200_000})
+        self.assertTrue(q.dropped)                           # dropped with the count cap out of reach: the bytes did it
+        self.assertLessEqual(q.queued_bytes, store_module.SSE_BYTES)
+        s.settimeout(30)
+        buf = b""
+        while True:                                          # returns only if the server ended the stream
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                break
+            buf += chunk
+        got = [int(l.split(b":")[-1]) for l in buf.split(b"\n") if l.startswith(b"id: ")]
+        self.assertEqual((got == list(range(1, len(got) + 1)), len(got) < total), (True, True))
+        last = got[-1] if got else 0
+        walked, since = [], last
+        while since < store.seq:                             # the reconnect's backfill through the real route
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            c.request("GET", f"/api/stream?since={since}&limit=500", headers={"X-Room-Token": "t"})
+            page = json.loads(c.getresponse().read())
+            c.close()
+            walked += [e["seq"] for e in page["events"]]
+            since = page["cursor"]
+        self.assertEqual(got + walked, list(range(1, total + 1)))
+
+    def test_the_weight_is_released_on_get_so_a_reader_that_keeps_up_is_never_dropped(self):
+        store = Store()
+        q = store.subscribe()
+        for n in range(40):
+            store.publish("append", {"seq": n, "pad": "x" * self.MIB})
+            self.assertEqual(q.get_nowait()[1]["seq"], n)
+        self.assertEqual((q.dropped, q.queued_bytes, q.qsize()), (False, 0, 0))
+
+    def test_the_weight_is_utf8_bytes_not_characters(self):
+        data = {"t": "é" * 1000}
+        self.assertEqual(store_module._weight(("a", data)), len(json.dumps(data, ensure_ascii=False).encode("utf-8")))
+        self.assertEqual(store_module._weight(None), 0)
+        store = Store()
+        q = store.subscribe()
+        for _ in range(2):                                   # 3 Mi characters, 6 MiB of UTF-8, each: 6 MiB of characters would fit
+            store.publish("append", {"t": "é" * (3 * self.MIB)})
+        self.assertTrue(q.dropped)
+
+    def test_one_frame_over_the_budget_takes_the_drop_path_and_leaves_a_wake(self):
+        store = Store()
+        q = store.subscribe()
+        store.publish("append", {"pad": "x" * (store_module.SSE_BYTES + 1)})
+        self.assertTrue(q.dropped)
+        self.assertEqual((q.get_nowait(), q.queued_bytes), (None, 0))
+
+    def test_a_direct_put_nowait_is_weighed_too_and_a_wake_always_fits(self):
+        q = Store().subscribe()
+        q.put_nowait(("append", {"seq": 1}))
+        with self.assertRaises(queue.Full):
+            q.put_nowait(("append", {"pad": "x" * (store_module.SSE_BYTES + 1)}))
+        self.assertEqual((q.qsize(), q.get_nowait(), q.queued_bytes), (1, ("append", {"seq": 1}), 0))
+        q.put_nowait(("append", {"pad": "x" * (store_module.SSE_BYTES - 100)}))
+        q.put_nowait(None)                                   # zero weight: it fits beside a nearly full budget
+        self.assertEqual(q.qsize(), 2)
+
+    def test_concurrent_publishers_and_a_reader_leave_the_weight_at_zero(self):
+        store = Store()
+        q = store.subscribe()
+        seen = []
+
+        def read():
+            while len(seen) < 800:
+                try:
+                    seen.append(q.get(timeout=5))
+                except queue.Empty:
+                    return
+        reader = threading.Thread(target=read)
+        reader.start()
+        writers = [threading.Thread(target=lambda k=k: [store.publish("append", {"k": k, "n": n, "pad": "y" * 500}) for n in range(200)])
+                   for k in range(4)]
+        for t in writers:
+            t.start()
+        for t in writers + [reader]:
+            t.join(timeout=30)
+        self.assertEqual((q.dropped, len(seen), q.queued_bytes, q.qsize()), (False, 800, 0, 0))
 
 
 if __name__ == "__main__":

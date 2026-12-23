@@ -46,13 +46,15 @@ try {
   const card = await ev(`[...document.querySelectorAll('#buildTelemetry [data-build-section]')].map((b) => ({tag: b.tagName, key: b.dataset.buildSection, n: b.querySelector('strong').textContent}))`);
   check("the card's three labels are buttons carrying their section", JSON.stringify(card.map((c) => [c.tag, c.key])) ===
     JSON.stringify([["BUTTON", "built"], ["BUTTON", "tobuild"], ["BUTTON", "deferred"]]), card);
-  const want = ["BUILT · 3", "TO BUILD · 2", "DEFERRED · 2", "SKIPPED · 1"];
+  const want = ["Built · 3", "To Build · 2", "Deferred · 2", "Skipped · 1"];
   check("the fixture counts on the card are the ones the modal must repeat", card.map((c) => c.n).join() === "3,2,2", card);
 
   for (const section of ["built", "tobuild", "deferred"]) {
     await ev(`document.querySelector('#buildTelemetry [data-build-section="${section}"]').click()`);
-    await sleep(200);
-    const m = await modal(section);
+    // The page focuses the heading in its next animation frame, and headless Chrome (no window focus) can take ~0.5 s to produce the
+    // first one after the first open. Wait up to 1.5 s for the focus, then read: a focus that never lands still fails the check below.
+    let m = await modal(section);
+    for (let i = 0; i < 30 && !(m.open && m.focused); i++) { await sleep(50); m = await modal(section); }
     check(`${section}: the modal opens titled Build Board`, m.open && m.title === "Build Board", m);
     check(`${section}: every section is listed, in order, with the card's counts`, JSON.stringify(m.heads) === JSON.stringify(want), m.heads);
     check(`${section}: its heading is at the top of the list and focused`, m.anchored && m.focused, m);
@@ -98,14 +100,14 @@ try {
   const d6 = await detail("eng_cc2#6");
   check("a deferred row's Detail opens with key, owner, provenance, home and trigger", d6.expanded === "true" && d6.focused && d6.facts?.Key === "eng_cc2#6"
     && d6.facts.Owner === "eng_cc2" && d6.facts.Provenance === "claimed by eng_cc2" && d6.facts.Home === "Phase 2" && /room:4250/.test(d6.facts.Trigger), d6);
-  check("its cited room ids are deduped chips under 'Cited in this row', not links", JSON.stringify(d6.cited?.map((c) => c.text)) === '["room:4242","room:4250"]'
-    && d6.cited.every((c) => c.tag === "SPAN" && !c.link) && d6.facts["Cited in this row"] === "room:4242 room:4250", d6);
-  check("its own add, claim and defer events are chips under 'Row events' (cc5#8)",
-    d6.facts["Row events"] === "add room:4200 claim room:4210 defer room:4250", d6.facts);
+  check("its cited room ids are deduped chips under 'Cited in This Row', not links", JSON.stringify(d6.cited?.map((c) => c.text)) === '["room:4242","room:4250"]'
+    && d6.cited.every((c) => c.tag === "SPAN" && !c.link) && d6.facts["Cited in This Row"] === "room:4242 room:4250", d6);
+  check("its own add, claim and defer events are chips under 'Row Events' (cc5#8)",
+    d6.facts["Row Events"] === "add room:4200 claim room:4210 defer room:4250", d6.facts);
   await ev(`document.querySelector('[data-build-detail="eng_cc2#8"]').click()`);
   await sleep(150);
   const d8 = await detail("eng_cc2#8");
-  check("a skipped row's Detail shows its reason and 'none' cited", /^p4 §5\.9/.test(d8.facts?.Reason || "") && d8.facts["Cited in this row"] === "none" && d8.facts["Row events"] === "none", d8);
+  check("a skipped row's Detail shows its reason and 'none' cited", /^p4 §5\.9/.test(d8.facts?.Reason || "") && d8.facts["Cited in This Row"] === "none" && d8.facts["Row Events"] === "none", d8);
   await ev(`import('/web/room.js').then(({room}) => room.emit('state', room.state))`);
   await sleep(200);
   check("a state tick keeps both details open", (await detail("eng_cc2#6")).expanded === "true" && (await detail("eng_cc2#8")).expanded === "true", null);

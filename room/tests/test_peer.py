@@ -34,6 +34,24 @@ class OwnerPid(unittest.TestCase):
         self.assertIsNone(peer.owner_pid(client_port, port))                        # a closed socket has no owner
 
 
+class ListeningPorts(unittest.TestCase):
+    def test_a_listening_loopback_socket_is_in_the_set_and_a_closed_one_is_not(self):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        self.assertIn(port, peer.listening_ports())
+        server.close()
+        self.assertNotIn(port, peer.listening_ports())
+
+    def test_a_table_that_cannot_say_is_none_so_the_caller_probes_everything(self):
+        for rows in ([], [(peer.ESTABLISHED, 8787, 51000, 1)]):               # unreadable or empty, and a table with no listener
+            with mock.patch.object(peer, "_tcp_rows", return_value=rows):
+                self.assertIsNone(peer.listening_ports())
+        with mock.patch.object(peer, "_tcp_rows", side_effect=OSError("iphlpapi")):
+            self.assertIsNone(peer.listening_ports())
+
+
 class FrameOwned(unittest.TestCase):
     def check(self, parents, info, pid=300, image=lambda: peer._normal(FRAME)):
         return peer.frame_owned(pid, parents=lambda: parents, process=lambda p: info.get(p), image=image)

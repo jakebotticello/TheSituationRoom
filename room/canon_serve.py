@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import machine_config, registry
+from . import machine_config, registry, tzcheck
 
 MACHINE = registry.machine_path().parent
 CONFIG, LOG, FLOOR = MACHINE / "canon_sources.json", MACHINE / "canon_serve.log", MACHINE / "canon_floor.json"
@@ -931,8 +931,9 @@ def now() -> str:
         zone = machine_config.load().get(machine_config.ZONE_KEY, zone)
         if zone == machine_config.DEFAULT_ZONE:
             return "\n".join([stamp, f"ISO: {utc.isoformat()}"])
-        label = "ET" if zone == "America/New_York" else zone
-        return "\n".join([f"{label}:  {utc.astimezone(ZoneInfo(zone)).strftime('%Y-%m-%d %H:%M:%S %Z')}", stamp, f"ISO: {utc.isoformat()}"])
+        label = "ET" if zone == tzcheck.ZONE else zone
+        tz = tzcheck.eastern() if zone == tzcheck.ZONE else ZoneInfo(zone)      # P56-10: Eastern resolves through the vendored tzdata fallback
+        return "\n".join([f"{label}:  {utc.astimezone(tz).strftime('%Y-%m-%d %H:%M:%S %Z')}", stamp, f"ISO: {utc.isoformat()}"])
     except Exception as e:
         return "\n".join([stamp, f"ISO: {utc.isoformat()}", f"NOTE: {zone} unavailable (zone lookup failed: {e}) — UTC only."])
 

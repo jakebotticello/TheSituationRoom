@@ -215,7 +215,7 @@ class Wired(Case):
     def test_the_first_render_ends_the_launch_with_the_marker_it_read(self):
         frame = host.Frame(types.SimpleNamespace(url=STAGED, smoke=False, hotkey="Ctrl+Alt+R", walk=True), self.state)
         window = mock.Mock()
-        window.evaluate_js.return_value = "steward"
+        window.run_js.return_value = "steward"          # the mark is read through run_js: evaluate_js reads None before the load event (P56-20)
         self.begin()
         with mock.patch.object(host, "RENDER_WAIT_S", 0):
             frame.watch_first_render(window)
@@ -226,7 +226,7 @@ class Wired(Case):
     def test_the_unrendered_marker_is_not_a_render(self):
         frame = host.Frame(types.SimpleNamespace(url=STAGED, smoke=False, hotkey="Ctrl+Alt+R", walk=True), self.state)
         window = mock.Mock()
-        window.evaluate_js.return_value = host.UNRENDERED
+        window.run_js.return_value = host.UNRENDERED
         self.begin()
         with mock.patch.object(host, "RENDER_WAIT_S", 0), mock.patch.object(host, "RENDER_TRIES", 1):
             frame.watch_first_render(window)

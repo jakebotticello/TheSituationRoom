@@ -125,6 +125,8 @@ class Launcher(unittest.TestCase):
                 else:
                     (self.root / "python.txt").write_text(text)
                 self.assertEqual(self.run_exe("run-room", "alpha", str(self.log)).returncode, 4)
+                self.assertRegex(self.lines()[-2], rf"^run_room {STAMP} alpha REFUSED INTERPRETER \[{re.escape((text or '').strip())}\]$")    # the path it refused
+                self.assertRegex(self.lines()[-1], rf"^run_room {STAMP} alpha EXIT 4$")
 
     def test_the_steward_runs_host_when_the_version_has_it_and_the_bare_switchboard_otherwise(self):
         (self.version / "room" / "host.py").write_text(STAND_IN)

@@ -128,7 +128,7 @@ WRONG_FORM = [
 SEAM_READS = [
     ("PowerShell", r"Get-Content tools\seam_run.py"),
     ("Bash", "sha256sum tools/seam_run.py"),
-    ("Bash", "python _scratch/lf_sha.py tools/seam_run.py"),
+    ("Bash", "python tools/lf_sha.py tools/seam_run.py"),
 ]
 
 

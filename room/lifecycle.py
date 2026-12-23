@@ -234,9 +234,14 @@ class Watch:
         cfg = self.cfg or roomconfig.current()
         oc = cfg.oc_of()[0]
         seated = {r.get("chair") for r in rows if r.get("origin") == "room" and r.get("presence") == "room"}
+        # P54-4: a room chair reading vacant (a restart's first passes, before its shim re-attaches) is still a room chair: the room starts its
+        # successor, so it never reads as a relay seat whose window only the owner can open. `_handoffs` keeps the strict `seated`: it needs the chair live.
+        homed = seated | {r.get("chair") for r in rows if r.get("origin") == "room" and r.get("presence") == "vacant"}
         now = self.clock()
         vendors = set(models.vendors())
         for r in rows:
+            if r.get("idle_suspended"):
+                continue
             role, sid = roomconfig.role_key(r.get("role")), r.get("session_id")
             if r.get("hidden") or r.get("vendor") not in vendors or r.get("arc") != config.ROOM_ARC or not sid:
                 continue
@@ -258,7 +263,7 @@ class Watch:
             lim = (cfg.limits_of(seat) if room_chair else None) or roomconfig.limits_for((role,), cfg.role_limits)
             lim, _ = context.limits_with_window(lim, r.get("vendor"), ctx, now)
             if not roles.has_behavior(held_roles, "warm_handoff"):
-                self._cc(seat, sid, lim, used, pct, comp, oc, seated)
+                self._cc(seat, sid, lim, used, pct, comp, oc, homed)
             else:
                 self._oc(seat, sid, role, lim, used, pct, comp, oc, seated,
                          ledger=roles.has_behavior(held_roles, "ledger_handoff"),
@@ -367,16 +372,18 @@ class Watch:
             ev = dict(ev, threshold="cc_compactions", doc=doc)
             then = ("When it exists and you are idle, the room starts your successor from it." if room_chair else
                     "The owner opens your successor's window; they have a line on their Desk.")
-            ready = False
+            ready, where = False, doc
             occ = getattr(self.room, "occupancy", None)
             if room_chair and occ is not None:
+                ws = occ.seating.workspace(seat)
+                where = os.path.normpath(os.path.join(str(ws), doc))     # the seat is told the absolute path: a relative one has no base, and a confined seat is denied any other (P54-12)
                 try:
-                    (pathlib.Path(occ.seating.workspace(seat)) / "_scratch" / "handoff").mkdir(parents=True, exist_ok=True)
+                    (pathlib.Path(ws) / "_scratch" / "handoff").mkdir(parents=True, exist_ok=True)
                     ready = True
                 except OSError:
                     pass                          # the order still lands; the chair gets the fallback instruction
             prep = "" if ready else "Create _scratch/handoff/ in your own workspace if needed, then "
-            self._tell(seat, f"{seat}: you have compacted {comp} time(s), the limit. {prep}write your handoff document NOW as {doc}: "
+            self._tell(seat, f"{seat}: you have compacted {comp} time(s), the limit. {prep}write your handoff document NOW as {where}: "
                              "what is done, what is open, and what a successor must not "
                              f"get wrong. Do not compact again. {then}", True, seated, ev)
             self._tell(oc, f"{seat} has compacted {comp} time(s): it is ordered to write {doc} and hand off"

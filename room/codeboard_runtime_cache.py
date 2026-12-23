@@ -33,6 +33,11 @@ error) is a FetchError, a CacheError that says the pinned bytes were never seen.
 absent or different, so the caller can resume; whether and how often to retry is the caller's to decide, and prepare never
 retries. The command line exits 2 for a FetchError and 1 for any other refusal, 0 for success. A malformed pin in the
 manifest raises as itself.
+
+One fetch failure has a second route (P56-3): when Python's own TLS refuses a server's certificate (ssl.SSLCertVerificationError,
+as in a fresh Windows box that has not yet loaded that issuer's root), that one URL is fetched again through the OS's TLS
+(PowerShell Invoke-WebRequest, normal verification). The bytes it writes meet the same archive and exe pins as any download,
+and a failure of that route is one FetchError that names both causes. Every other error is as before.
 """
 import argparse
 import base64
@@ -42,6 +47,8 @@ import http.client
 import json
 import os
 import shutil
+import ssl
+import subprocess
 import sys
 import tarfile
 import urllib.request
@@ -57,6 +64,9 @@ OWNED = ("node", "node_modules")                      # stage()'s folders under 
 RECORD = "staged.json"
 AGENT = "codeboard-runtime-prepare"
 TIMEOUT_S = 120
+OS_FETCH_LIMIT_S = 900                                 # the whole PowerShell download, a large archive on a slow line included
+OS_FETCH = ("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+            f"Invoke-WebRequest -Uri $env:TSAR_FETCH_URL -OutFile $env:TSAR_FETCH_OUT -UseBasicParsing -TimeoutSec {TIMEOUT_S}")
 
 
 class CacheError(Exception):
@@ -115,8 +125,22 @@ def verify(manifest, cache):
             raise CacheError(why)
 
 
-def prepare(manifest, cache, open_url=os_tls.urlopen):
-    """-> {artifact name: "kept" | "fetched"}."""
+def _cert_failure(err):
+    """Is this fetch error Python's TLS refusing the server's certificate (raised bare, or as a URLError's reason)?"""
+    return isinstance(getattr(err, "reason", err), ssl.SSLCertVerificationError)
+
+
+def _os_fetch(url, dest):
+    """Download `url` to `dest` through the OS's TLS (PowerShell Invoke-WebRequest, normal verification). The url and path travel in the
+    environment, never in the command text. OSError (also when PowerShell cannot start) or SubprocessError when it did not complete."""
+    done = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", OS_FETCH], capture_output=True, text=True,
+                          timeout=OS_FETCH_LIMIT_S, env={**os.environ, "TSAR_FETCH_URL": url, "TSAR_FETCH_OUT": str(dest)})
+    if done.returncode:
+        raise OSError(f"PowerShell exited {done.returncode}: {' '.join(done.stderr.split())[:300]}")
+
+
+def prepare(manifest, cache, open_url=os_tls.urlopen, os_fetch=_os_fetch):
+    """-> {artifact name: "kept" | "fetched"}. A certificate refusal from Python's TLS is retried once through `os_fetch` (see the module note)."""
     cache = Path(cache)
     cache.mkdir(parents=True, exist_ok=True)
     done = {}
@@ -128,8 +152,18 @@ def prepare(manifest, cache, open_url=os_tls.urlopen):
         part = cache / (artifact.name + ".part")
         try:
             request = urllib.request.Request(artifact.url, headers={"User-Agent": AGENT})
-            with open_url(request, timeout=TIMEOUT_S) as response, open(part, "wb") as handle:
-                shutil.copyfileobj(response, handle)
+            try:
+                with open_url(request, timeout=TIMEOUT_S) as response, open(part, "wb") as handle:
+                    shutil.copyfileobj(response, handle)
+            except OSError as err:
+                if not _cert_failure(err):
+                    raise
+                print(f"{AGENT}: {artifact.name}: Python's TLS refused the certificate ({err}); fetching it through the OS TLS", file=sys.stderr)
+                try:
+                    os_fetch(artifact.url, part)
+                except (OSError, subprocess.SubprocessError) as os_err:
+                    raise FetchError(f"{artifact.name}: could not be fetched from {artifact.url} "
+                                     f"(Python TLS refused the certificate: {err}; the OS TLS fallback failed: {os_err})") from None
             if why := _check(manifest, artifact, part):
                 raise CacheError(f"{why}; the download from {artifact.url} was not kept")
             os.replace(part, target)

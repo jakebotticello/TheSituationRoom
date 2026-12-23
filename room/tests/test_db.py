@@ -89,10 +89,30 @@ class AppendOnly(LogCase):
     def test_no_update_or_delete_in_the_module(self):
         public = {n for n in dir(db.Log) if not n.startswith("_")}
         readers = {"boot_rowids", "lifecycle_between", "receipt_keys", "conversation_has", "conversation_page",
-                   "jake_asks", "answers_of", "desk_counts", "by_kind", "max_ts_by_author", "spawn_events", "huddle_page",
-                   "switchboard_huddle_replies", "mirror_files", "mail_to", "mail_from", "approval_read", "phase_read", "checkpoints"}                    # SELECT-only readers
+                   "jake_asks", "jake_asks_all", "answers_of", "desk_counts", "by_kind", "max_ts_by_author", "spawn_events", "huddle_page",
+                   "switchboard_huddle_replies", "mirror_files", "mail_to", "mail_from", "approval_read", "phase_read", "checkpoints", "checkpoint_meta", "turn_events"}                 # SELECT-only readers
         self.assertEqual(public, {"append", "transact", "get", "since", "since_batches", "hour_events", "head", "span", "close", "get_many"}
                          | readers)
+
+
+class CheckpointMetadata(LogCase):
+    def test_returns_the_newest_fold_metadata_without_selecting_state_blobs(self):
+        rows = [("fold-a", 2, "2026-12-15T12:00:00Z"), ("fold-a", 7, "2026-12-15T13:00:00Z"),
+                ("fold-b", 4, "2026-12-15T12:30:00Z")]
+        def seed(tx):
+            for name, through, made in rows:
+                tx.run("INSERT INTO fold_checkpoints VALUES (?,?,?,?,?,?)",
+                       (name, through, 1, "opaque fixture state", "fixture", made))
+        self.log.transact(seed)
+        queries = []
+        self.log._conn.set_trace_callback(queries.append)
+        try:
+            self.assertEqual(self.log.checkpoint_meta(),
+                             {"fold-a": (7, rows[1][2]), "fold-b": (4, rows[2][2])})
+        finally:
+            self.log._conn.set_trace_callback(None)
+        self.assertTrue(queries)
+        self.assertTrue(all("state_json" not in sql.lower() for sql in queries))
 
 
 class Concurrency(LogCase):
@@ -199,6 +219,21 @@ class Concurrency(LogCase):
         self.assertEqual(self.log.span(board, "A", 0, 99, 20)[0], 3)         # once committed, the next scan counts it
         self.assertEqual(self.log.span(board, "A", 1, 2, 20)[0], 1)          # lo < rowid <= hi, unchanged
         self.assertEqual(self.log.span(board, "B", 0, 99, 20), (0, []))      # arc, unchanged
+
+    def test_span_timing_fills_a_given_dict_attributes_wait_and_query_and_changes_nothing_without_one(self):
+        """P54-13b: wait_ms is the wait for the cold-read lock, query_ms the two statements; a call with no dict is unchanged."""
+        self.log.append(frm="c1", to=["oc"], kind="say", body="x", arc="A", meta={"event": "board"})
+        timing = {}
+        plain = self.log.span("1 = 1", "A", 0, 99, 20)
+        self.assertEqual(self.log.span("1 = 1", "A", 0, 99, 20, timing), plain)
+        self.assertEqual(set(timing), {"wait_ms", "query_ms"})
+        self.assertTrue(all(type(v) is int and v >= 0 for v in timing.values()), timing)
+        # The attribution, on scripted clock readings (no sleep, no thread): asked at 1.00, lock got at 1.25, statements done at 1.30.
+        clock = unittest.mock.Mock(perf_counter=unittest.mock.Mock(side_effect=[1.0, 1.25, 1.30]))
+        scripted = {}
+        with unittest.mock.patch.object(db, "time", clock):
+            self.log.span("1 = 1", "A", 0, 99, 20, scripted)
+        self.assertEqual(scripted, {"wait_ms": 250, "query_ms": 50})
 
     def test_a_write_completes_while_span_is_paused_inside_its_select(self):
         """Writer progress is not tied to the scan finishing: a real span, paused by SQLite's progress callback, holds only

@@ -6,8 +6,8 @@ import re
 import threading
 import time
 
-from pushbroker import ipc, policy
-from . import db
+from pushbroker import fetch, ipc, policy
+from . import db, push_bundle
 
 # The only refusal texts the mirror error may name (oc#285). Any other Refused is "refused": a reply's error text is not
 # validated, so it is never echoed.
@@ -164,9 +164,10 @@ def unavailable(text):
 
 
 class Client:
-    def __init__(self, log, store, arc, room_id, config_path, transport=None):
+    def __init__(self, log, store, arc, room_id, config_path, transport=None, *, workspace=None):
         self.log, self.store, self.arc, self.room_id = log, store, arc, room_id
         self.path, self.transport = pathlib.Path(config_path), transport or self._pipe
+        self.workspace, self._bundles_swept = workspace, False
         self.desk_of = lambda: []           # the seated DESK chairs; the daemon sets it once the occupancy exists
         self.active = None                  # None until read; True once this room has pushed or been mirrored a push, and then for good
         self._control = {"data": None, "at": None, "reason": "no broker control read yet"}      # P36-26 C: the last safe snapshot and why it is not fresh
@@ -378,6 +379,40 @@ class Client:
             raise policy.Refused("invalid remote head answer")
         return {key: result[key] for key in ("status", "destination", "ref", "oid", "reason") if key in result}
 
+    def fetch(self, output, workspace_id, receipt_id, deadline):
+        """Receive one complete broker bundle into a fresh local file, never a returned service path."""
+        cfg = self.config()
+        message = {"room_id": self.room_id, "credential": cfg["credential"], "op": "fetch",
+                   "body": {"workspace_id": list(workspace_id)},
+                   "actor": {"chair": "steward", "generation": 0, "session": receipt_id}, "deadline": deadline}
+        try:
+            handle = ipc.connect(ipc.CLIENT_PIPE, ipc.sid("NT SERVICE\\TSaRPushClient"), deadline=deadline)
+            try:
+                ipc.send(handle, message, deadline=deadline)
+
+                def read():
+                    reply = ipc.receive(handle, deadline=deadline)
+                    if isinstance(reply, dict) and set(reply) == {"error"} and isinstance(reply["error"], str):
+                        raise policy.Refused(reply["error"])
+                    policy.fields(reply, ("fetch",))
+                    return reply["fetch"]
+
+                return fetch.receive(read, pathlib.Path(output), workspace_id)
+            finally:
+                handle.Close()
+        except policy.Refused:
+            raise
+        except Exception:
+            raise policy.Refused("fetch transport unavailable; no direct Git fallback") from None
+
+    def fetch_check(self, info, receipt_id, deadline):
+        body = {"workspace_id": info["workspace_id"], "scope": info["scope"]}
+        result = self.call("fetch_check", body, {"chair": "steward", "generation": 0, "session": receipt_id}, deadline=deadline)
+        policy.fields(result, ("destination", "workspace_id", "scope"))
+        if result != {key: info[key] for key in result}:
+            raise policy.Refused("fetch scope check echo mismatch")
+        fetch.remaining(deadline)
+
     def accounts(self, actor):
         """The broker's enrolled accounts as [{"label", "owner"}]: a read that changes nothing, so a retry is safe. Anything but exactly those
         two string keys per row is refused, so a key, path or fingerprint a broker sent by mistake never reaches a caller."""
@@ -408,6 +443,7 @@ class Client:
             except Exception as error:
                 raise unavailable(f"push broker registration failed ({type(error).__name__}); delivery status unknown") from None
         stage, unreachable = "poll", True
+        terminal_push = False
         try:
             began = self._poll_gen
             result = self.call("poll", {})
@@ -428,6 +464,8 @@ class Client:
                 echoed = self.call("ack", {"event_id": event["id"], "receipt": receipt})
                 if echoed.get("acked") != event["id"]:
                     raise policy.Refused("push mirror acknowledgment not echoed")
+                terminal_push = terminal_push or (body.get("completed") is True and _oid(body.get("commit_oid"))
+                                                  and body.get("status") in ("accepted", "up-to-date", "refused", "failed", "unknown"))
         except (policy.Refused, OSError, ValueError, KeyError) as error:
             if stage == "poll":             # quiet while idle only if the poll provably never reached the client service
                 unreachable = getattr(error, "unsent", False) is True
@@ -438,6 +476,20 @@ class Client:
             detail = getattr(error, "detail", None)
             text = f"push broker mirror unavailable ({stage}: {reason}{f' [{detail}]' if detail else ''}); delivery status unknown"
             raise (unavailable if unreachable else policy.Refused)(text) from None
+        if self.workspace is not None and (not self._bundles_swept or terminal_push):
+            cleanup_error = None
+            try:
+                reports = push_bundle.prune(self.workspace)
+                if reports:
+                    db.record(self.log, self.store, frm="room", to=["room"], kind="system", arc=self.arc,
+                              body="push bundle retention: " + json.dumps(reports, sort_keys=True),
+                              meta={"event": "push_bundle_retention", "reports": reports})
+                self._bundles_swept = True
+                if any(row["error"] or row["failed"] for row in reports):
+                    cleanup_error = "push bundle retention incomplete; see cleanup receipt"
+            except Exception:
+                cleanup_error = "push bundle retention failed; cleanup unverified"
+            self.store.set_error("push_bundle_retention", cleanup_error)
         if result.get("phone_error"):
             if result["phone_error"] == "approval message edit failed; the decision stands":
                 raise policy.Refused("push broker approval message edit failed; the decision stands") from None

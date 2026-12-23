@@ -508,7 +508,7 @@ class Changes(Base):
         self.assertEqual(rules.roles("engi9"), ("ENG", "DESK"))
         self.assertEqual(rules.evaluate("Read", read, str(ws), str(ws), chair="engi9")["disposition"], "allow")
         seen = set()
-        silence.Silence(Store(), None, config.ROOM_ARC, turn_at=lambda chair: seen.add(chair))._episode([], time.time())
+        silence.Silence(Store(), None, config.ROOM_ARC, turn_at=lambda chair: seen.add(chair))._episode([], time.time(), lambda: [])
         self.assertIn("engi8", seen, "the silence alarm counts the new seat as a chair")
         self.assertTrue(seating.configured("engi8"))
         self.assertIn("engi8", [r["chair"] for r in seating.merge([])])
@@ -1601,6 +1601,83 @@ class Limits(Base):
 
     def limits_file(self):
         return json.loads((self.path.parent / "role_limits.json").read_text(encoding="utf-8"))["roles"]
+
+    def test_idle_default_writer_and_role_limits_preserve_each_other_across_boot(self):
+        self.assertEqual(roomconfig.current().summary()["idle_stop_minutes"], 30)
+        echo = self.seats.set_idle_minutes("jake", {"minutes": 45})
+        self.assertEqual((echo["minutes"], echo["old"], echo["by"]), (45, 30, "jake"))
+        self.assertTrue(echo["event"].startswith("room:"))
+        self.set("ENG", 100_000, 200_000, 300_000)
+        cfg, _ = seatreg.boot(self.toml, self.path)
+        self.assertEqual(cfg.idle_stop_minutes, 45)
+        self.assertEqual(cfg.role_limits["ENG"]["hard"], 300_000)
+        roomconfig.freeze(cfg)
+        self.seats.set_idle_minutes("jake", {"minutes": 60})
+        self.assertEqual(self.limits_file()["ENG"]["hard"], 300_000)
+
+    def test_idle_writer_refuses_unknown_keys_bad_values_and_non_owner_without_mutation(self):
+        path = self.path.parent / "role_limits.json"
+        before = path.read_bytes()
+        for req in ({}, {"minutes": 0}, {"minutes": True}, {"minutes": "30"}, {"minutes": 1.5},
+                    {"minutes": 2**53}, {"minutes": 30, "permission": "all"}):
+            with self.subTest(req=req), self.assertRaises(seatreg.SeatError) as cm:
+                self.seats.set_idle_minutes("jake", req)
+            self.assertEqual(cm.exception.status, 400)
+        with self.assertRaises(seatreg.SeatError) as cm:
+            self.seats.set_idle_minutes("oc", {"minutes": 10})
+        self.assertEqual(cm.exception.status, 403)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_idle_legacy_seed_keeps_role_values_and_invalid_stored_value_stops_boot(self):
+        path = self.path.parent / "role_limits.json"
+        self.set("ENG", 100_000, 200_000, 300_000)
+        data = json.loads(path.read_text())
+        del data["idle_stop_minutes"]
+        path.write_text(json.dumps(data))
+        cfg, _ = seatreg.boot(self.toml, self.path)
+        self.assertEqual((cfg.idle_stop_minutes, cfg.role_limits["ENG"]["hard"]), (30, 300_000))
+        data["idle_stop_minutes"] = 0
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(roomconfig.RoomConfigError, "positive whole"):
+            seatreg.boot(self.toml, self.path)
+
+    def test_idle_disk_failure_does_not_publish_and_audit_failure_names_a_confirmed_save(self):
+        with mock.patch.object(jsonstore, "write_atomic", side_effect=OSError("disk full")):
+            with self.assertRaises(seatreg.SeatError):
+                self.seats.set_idle_minutes("jake", {"minutes": 60})
+        self.assertEqual(roomconfig.current().idle_stop_minutes, 30)
+        with mock.patch.object(self.seats, "record", side_effect=OSError("audit unavailable")):
+            echo = self.seats.set_idle_minutes("jake", {"minutes": 60})
+        self.assertEqual((echo["minutes"], roomconfig.current().idle_stop_minutes), (60, 60))
+        self.assertIn("audit_error", echo)
+
+    def test_idle_cockpit_writer_requires_origin_and_confirms_only_supported_keys(self):
+        store, log = Store(), db.Log(self.tmp / "idle_room.db")
+        self.addCleanup(log.close)
+        room = mcp.Room(store, log, "T_arc")
+        room.seats = self.seats
+        srv = make_server(store, "tok", port=0, room=room)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        srv.origin = url
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        def post(body, origin=True):
+            req = urllib.request.Request(url + "/api/roles/idle", method="POST", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json", "X-Room-Token": "tok",
+                                                  **({"Origin": url} if origin else {})})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        self.assertEqual(post({"minutes": 60}, False)[0], 403)
+        status, out = post({"minutes": 60, "other": True})
+        self.assertEqual(status, 400)
+        self.assertIn("other", out["detail"])
+        status, out = post({"minutes": 60})
+        self.assertEqual((status, out["minutes"], out["by"]), (200, 60, "jake"))
 
     def set(self, role, seam, handoff, hard, by=seatreg.JAKE):
         return self.seats.set_limits(by, role, {"seam": seam, "handoff": handoff, "hard": hard})

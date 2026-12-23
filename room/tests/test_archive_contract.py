@@ -23,6 +23,8 @@ NAMES_RAN = {
     "archive_cold.py": "the offline archiver: its EVENT constant names the rows it moves",
     "eviction.py": "CAPPED: hot cap, no fold",
     "mcp.py": "an outcome string of a git op answer, not an event name",
+    "seatedhours.py": "a READER: a `ran` row is one signal of Agent Hours (P54-3). seatedcard.py's saved totals keep what was read; "
+                      "a rebuild from the first row would not see moved rows",
     "steward_gitops.py": "RAN, an outcome constant, not an event name",
 }
 

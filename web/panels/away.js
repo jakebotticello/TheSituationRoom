@@ -5,9 +5,10 @@
 // when the owner opens this view and the answer has rendered, never on a timer or a tab hide; the badge only reads.
 import {room, store, esc, api, fmtDateTime, showError, clearError} from "/web/room.js";
 
-const KINDS = [["desk", "New Desk asks"], ["tests", "Red tests"], ["board", "Build board moves"], ["failures", "Chair failures"]];
+const KINDS = [["desk", "New Desk Asks"], ["tests", "Red Tests"], ["board", "Build Board Moves"], ["failures", "Chair Failures"]];
 const AUTO_SHOW_MS = 30 * 60 * 1000;   // back after this long with something new: the view opens itself
 const BADGE_MS = 60 * 1000;
+const STATE_MS = 15 * 1000;            // the room's `state` events refresh the badge at most this often (P54-13)
 
 const markKey = (arc) => `away.${arc}`;
 const total = (out) => out.kinds ? KINDS.reduce((n, [k]) => n + out.kinds[k].count, 0) : 0;
@@ -17,7 +18,7 @@ export function mount(body) {
   body.innerHTML = `<p class="note" data-away-note></p><div class="scroll away" data-away-list></div>`;
   const list = body.querySelector("[data-away-list]"), note = body.querySelector("[data-away-note]");
   const badge = document.getElementById("navAwayCount");
-  let opens = 0, reads = 0, count = 0, waiting = false, hiddenAt = document.hidden ? Date.now() : null;
+  let opens = 0, reads = 0, count = 0, waiting = false, hiddenAt = document.hidden ? Date.now() : null, chain = null, again = false, lastRead = 0;
 
   function get(arc) {
     const mark = store.get(markKey(arc), null);
@@ -27,7 +28,7 @@ export function mount(body) {
 
   // The badge. A device with no marker yet starts one here: nothing before its first look is "since it last checked".
   // An open() that starts meanwhile wins: its answer is newer and moved the marker.
-  async function refresh() {
+  async function readBadge() {
     const arc = room.arc, mine = ++reads, opened = opens;
     if (!arc) { paintBadge(0); return; }
     try {
@@ -36,6 +37,18 @@ export function mount(body) {
       if (!store.get(markKey(arc), null)) store.set(markKey(arc), out.watermark);
       paintBadge(total(out));
     } catch (_) { /* the badge stays; opening the view shows the error */ }
+  }
+  // P54-13: one badge read in flight, never a stack. The answer can take seconds (room/db.py span's scans), so a read asked for while one is
+  // out (the arc, the visibility, the 60 s timer) sets `again` and gets the same promise: exactly one follow-up read runs when the first lands,
+  // for whatever the arc is by then, so a stale old-arc answer is never the last word. The room's `state` events, about one per 2 s, read at
+  // most once per STATE_MS. open() is the owner's own look and stays outside this: it may overlap one background read.
+  function refresh() {
+    if (chain) { again = true; return chain; }
+    chain = (async () => {
+      try { do { again = false; lastRead = Date.now(); await readBadge(); } while (again); }
+      finally { chain = null; }
+    })();
+    return chain;
   }
 
   async function open() {
@@ -46,7 +59,7 @@ export function mount(body) {
     list.innerHTML = `<div class="empty">reading…</div>`;
     let out;
     try { out = await get(arc); } catch (e) { if (mine === opens) showError(body, e, "since-last-check unreadable"); return; }
-    if (mine !== opens || arc !== room.arc) return;
+    if (mine !== opens || arc !== room.arc || !active()) return;   // P54-13b: the owner left the view while it read: no render, no marker move
     clearError(body);
     render(out);
     store.set(markKey(arc), out.watermark);   // rendered, so only now does the marker move (cxs2 room:119515)
@@ -70,7 +83,7 @@ export function mount(body) {
     }).join("");
   }
 
-  room.on("state", () => { if (waiting && active()) open(); else refresh(); });
+  room.on("state", () => { if (waiting && active()) open(); else if (Date.now() - lastRead >= STATE_MS) refresh(); });
   room.on("arc", () => { if (active()) open(); else refresh(); });
   document.addEventListener("visibilitychange", async () => {
     if (document.hidden) { hiddenAt = Date.now(); return; }
@@ -80,5 +93,5 @@ export function mount(body) {
     if (gone && count && !active()) document.querySelector('.nav-item[data-go="away"]')?.click();
   });
   setInterval(refresh, BADGE_MS);
-  return {title: "Since last check", open};
+  return {title: "Updates", open};
 }

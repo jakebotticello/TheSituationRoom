@@ -122,6 +122,36 @@ class CurrentCodexManifest(unittest.TestCase):
                         self.assertEqual(echo["exe"]["path"], pinned["exe"])
 
 
+class IdleBridgeWiring(unittest.TestCase):
+    def test_idle_policy_runs_after_import_and_request_upkeep_and_does_not_cost_the_tailer_on_error(self):
+        tree = ast.parse(inspect.getsource(runtime._boot))
+        bridge_pass = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "bridge_pass")
+        order = []
+        occupancy = mock.Mock()
+        occupancy.pass_.side_effect = lambda *a: order.append("mail")
+        occupancy.bridge_pass_done.side_effect = lambda *a: order.append("done")
+        requests = mock.Mock()
+        requests.pass_.side_effect = lambda: order.append("requests")
+        idle = mock.Mock()
+        idle.pass_.side_effect = lambda: order.append("idle")
+        tailer = mock.Mock()
+        tailer.pass_.side_effect = lambda *a: order.append("tailer")
+        store = mock.Mock()
+        scope = {"time": time, "occ": {"o": occupancy}, "chairs": types.SimpleNamespace(names=lambda: ["eng"]),
+                 "store": store, "log": object(), "arc_of": lambda c: "T_arc", "relay_root": None,
+                 "waker": object(), "reqs": {"r": requests}, "idle_watch": {"w": idle}, "watch": {}, "lapses": {},
+                 "prompts": types.SimpleNamespace(oc_sessions=lambda o: []), "tailer": tailer}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[bridge_pass], type_ignores=[])), runtime.__file__, "exec"), scope)
+        scope["bridge_pass"]()
+        self.assertEqual(order, ["mail", "requests", "idle", "tailer", "done"])
+        store.set_error.assert_called_with("idle_seats", None)
+        order.clear()
+        idle.pass_.side_effect = ValueError("unreadable blockers")
+        scope["bridge_pass"]()
+        self.assertEqual(order, ["mail", "requests", "tailer", "done"])
+        store.set_error.assert_called_with("idle_seats", "ValueError: unreadable blockers")
+
+
 class StartUnwinds(unittest.TestCase):
     """A raise inside start, Stopped or not, releases what was acquired, in today's order, and serves nothing."""
 
@@ -350,6 +380,8 @@ class BootWiring(unittest.TestCase):
         hours = ast.unparse(timed["hours and changes"].args[2])
         self.assertIn("agenthours.Tracker(log)", hours)
         self.assertIn("changelog.Watch(log, store)", hours, "the hours span covers the optional Watch too")
+        self.assertRegex(hours, r"agenthours\.Tracker\(log\), boot_marker\('agenthours\.Tracker end'\) or ",
+                         "one marker splits the two, and the Watch is still the second result")
         self.assertLess(self.at('"db.replay end"'), self.at('"checkpoints.run_shadow"'))
         self.assertLess(self.at('"checkpoints.run_shadow"'), self.at('"hours and changes"'))
         self.assertLess(self.at('"hours and changes"'), self.at("db.record("))

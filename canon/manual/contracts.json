@@ -1,0 +1,11 @@
+{
+  "_about": "Snapshot of the contracts of tools the room does not serve (Claude in Chrome, the shell): a call entry for one of them is checked against this. A room tool (mcp__room__*) is checked against the live schema in room/mcp.py instead, never this file. Each tool: props (every accepted key), required, enums, via (where it was read). Source: the tool schemas served to a chair on 12-19-26.",
+  "checked": "2026-12-19",
+  "tools": {
+    "mcp__claude-in-chrome__navigate": {"props": ["url", "tabId", "force"], "required": ["url"], "enums": {}, "via": "tool schema 12-19"},
+    "mcp__claude-in-chrome__tabs_context_mcp": {"props": ["createIfEmpty"], "required": [], "enums": {}, "via": "tool schema 12-19"},
+    "mcp__claude-in-chrome__tabs_create_mcp": {"props": [], "required": [], "enums": {}, "via": "tool schema 12-19"},
+    "Bash": {"props": ["command"], "required": ["command"], "enums": {}, "via": "shell: the command string is free text, so the entry's contract.how must be rules or run"},
+    "PowerShell": {"props": ["command"], "required": ["command"], "enums": {}, "via": "shell: the command string is free text, so the entry's contract.how must be rules or run"}
+  }
+}

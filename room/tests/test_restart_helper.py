@@ -24,6 +24,10 @@ class Helper(unittest.TestCase):
         patch = mock.patch("room.room_tasks.receipt_path", return_value=self.path)
         patch.start()
         self.addCleanup(patch.stop)
+        # P55-9: launch_restart reads the room's registry row for its park marker before any side effect; room alpha's home here holds none
+        patch = mock.patch("room.room_tasks.registry.get", lambda room_id: {"id": room_id, "port": 8791, "room_home": folder.name})
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def put(self, **fields):
         self.path.write_text(json.dumps(dict({"op_id": "op1", "room_id": "alpha", "ts": time.time()}, **fields)))

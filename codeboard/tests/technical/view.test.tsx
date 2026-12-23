@@ -176,4 +176,25 @@ describe("technical views", () => {
     await held.click(held.all(".cbt-table-head")[0]);
     expect(operations()).toHaveLength(1);                  // looking at a table keeps the use case
   });
+
+  it("database: the arrow keys walk the operations and the tables, select as they go, and the selection's anchor opens", async () => {
+    const held = show<DatabaseLensBlock>("db1");
+    const operations = () => held.all<HTMLButtonElement>(".cbt-operations button");
+    const heads = () => held.all<HTMLButtonElement>(".cbt-table-head");
+    operations()[0].focus();
+    await held.key(operations()[0], "ArrowDown");
+    expect(document.activeElement).toBe(operations()[1]);
+    expect(held.selected.at(-1)).toEqual({blockId: "db1", subId: "o2"});
+    await held.click(held.button("src/store.py:30-38 (head)"));
+    expect(held.opened[0]).toBe(held.block().useCases[0].operations[1].ref);
+    await held.key(operations()[1], "ArrowUp");
+    expect(document.activeElement).toBe(operations()[0]);
+    expect(held.selected.at(-1)).toEqual({blockId: "db1", subId: "o1"});
+    heads()[1].focus();
+    await held.key(heads()[1], "ArrowUp");
+    expect(document.activeElement).toBe(heads()[0]);
+    expect(held.selected.at(-1)).toEqual({blockId: "db1", subId: "t1"});
+    await held.click(held.button("src/schema.py:1-4 (head)"));
+    expect(held.opened[1]).toBe(held.block().tables[0].schemaRefs![0]);
+  });
 });

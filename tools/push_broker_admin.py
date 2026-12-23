@@ -118,7 +118,8 @@ def install(runtime, git_path, ssh_path, room_user, registry):
 
 def reset_room(room_id):
     """Revoke a room's binding and grants first, then drop its credential so the room can register again.
-    Offline: both services must be stopped, so no live grant, ask or queued attempt survives the reset."""
+    Offline: both services must be stopped. This room's live grants end here; other rooms' live grants stay in the stopped broker's
+    audit.db and restore on start if they still re-prove themselves; no ask or queued attempt survives a restart."""
     elevated()
     policy.name(room_id)
     _stopped()
@@ -410,7 +411,31 @@ def revoke():
     if failed:
         raise policy.Refused("revocation incomplete for " + ", ".join(name for name in names if name in failed) +
                              "; explicit operator recovery required")
-    print("Push services stopped; every grant ended with them (authority is memory only), so none can authorize a future dispatch.")
+    ended = _end_live_grants("admin revoke")
+    print(f"Push services stopped; {ended} live grant(s) revoked in the broker audit.db and read back zero live, so none can "
+          "authorize a future dispatch. A plain service stop or reboot revokes nothing; other admin and scope changes can also end grants.")
+
+
+def _end_live_grants(reason):
+    """With both services stopped (the caller proved it), mark every live grant row revoked in the broker's audit.db and read back that none
+    is live. -> how many it ended. No audit.db or no grants table is zero. Any failure, or a row still live on readback, is one fixed refusal:
+    a stopped broker would restore a live row on its next start, so the operator must not go on."""
+    audit = service.ROOT / "broker" / "audit.db"
+    if not audit.exists():
+        return 0
+    try:
+        with contextlib.closing(sqlite3.connect(audit)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grants'").fetchone():
+                return 0
+            with db:
+                ended = db.execute("UPDATE grants SET state='revoked', reason=? WHERE state='live'", (reason,)).rowcount
+            live = db.execute("SELECT COUNT(*) FROM grants WHERE state='live'").fetchone()[0]
+    except Exception:
+        live, ended = None, 0
+    if live != 0:
+        raise policy.Refused("live grants were not confirmed ended in the broker audit.db; services stay stopped; "
+                             "explicit operator recovery required")
+    return ended
 
 
 SERVICES = (("TSaRPushBroker", "BrokerService"), ("TSaRPushClient", "ClientService"))
@@ -989,12 +1014,13 @@ def move_registry(from_registry, to_registry):
           f"Rooms carried ({len(ids)}): {', '.join(ids)}.")
     for note in notes:
         print("  " + note)
-    print("Services after: TSaRPushBroker RUNNING, TSaRPushClient RUNNING. Every grant ended with the stop and needs fresh authorization.")
+    print("Services after: TSaRPushBroker RUNNING, TSaRPushClient RUNNING. Every grant was revoked before the move and needs fresh authorization.")
 
 
 def set_room_user(room_user):
     """Replace only room_user_sid in the client config: the one account allowed on the client pipe, for every room on this box.
-    Offline, protected target, nothing else in the file changes, and no credential, binding or grant is touched. Equal: unchanged."""
+    Offline, protected target, nothing else in the file changes, and no credential or binding is touched. A changed user ends every live
+    grant first (the grant's scope does not name the room user, so a restart would restore it for the new one). Equal: unchanged."""
     elevated()
     try:
         wanted = ipc.sid(room_user)
@@ -1010,6 +1036,7 @@ def set_room_user(room_user):
     if current == wanted:
         print("Room user unchanged: the client config already names that account's SID. Nothing written.")
         return
+    ended = _end_live_grants("room user changed")
     updated = {**config, "room_user_sid": wanted}
     try:
         write(path, updated)
@@ -1018,12 +1045,14 @@ def set_room_user(room_user):
                              "explicit operator recovery is required; otherwise rerun can finish") from None
     if policy.load(path) != updated:
         raise policy.Refused("client config re-read does not show only the new room_user_sid; services stay stopped; explicit operator recovery required")
-    print(f"Room user set: room_user_sid now {wanted}. Every other field untouched. Start both services; grants end with the stop and need fresh authorization.")
+    print(f"Room user set: room_user_sid now {wanted}. Every other field untouched. {ended} live grant(s) ended and read back zero live; "
+          "start both services; each room needs fresh authorization.")
 
 
 def refs(room_id, ref, clear=False):
     """Replace one room's enrolled extra branches in the broker config (main is always allowed and is never listed), or clear them.
-    Offline, protected target, nothing else in the file changes. The next tap freezes the new set; no live grant survives the stop."""
+    Offline, protected target, nothing else in the file changes. A live grant of this room that froze another set ends at the next start
+    (its scope changed); an unchanged set and other rooms' grants restore. The next tap freezes the new set."""
     elevated()
     policy.name(room_id)
     if bool(ref) == bool(clear):
@@ -1059,7 +1088,8 @@ def refs(room_id, ref, clear=False):
     if policy.load(path) != updated:
         raise policy.Refused("broker config re-read does not show only the new refs; services stay stopped; explicit operator recovery required")
     print(f"Enrolled branches for {room_id}: {', '.join(table.get(room_id, [])) or 'none'}. Every other field untouched. "
-          "Start both services; the next tap freezes this set.")
+          "Start both services; a fresh tap is needed only if this room's live grant no longer validates (a changed set ends it at start), "
+          "and that tap freezes this set.")
 
 
 def _failure_site(error):

@@ -534,7 +534,7 @@ class ReviewSeats(Frozen):
                     self.assertEqual((v["disposition"], v["class"]), ("deny", "review seat"), v)
 
     def test_an_engineer_outside_its_tree_still_escalates_but_under_projects_is_free(self):
-        v = self.ev("cc2", "Write", pathlib.Path(self._tmp.name) / "product.py")
+        v = self.ev("cc2", "Write", s3.NOT_PROJECTS + "/product.py")      # a temp dir lies under C:\projects in a seam run (P23-265)
         self.assertEqual(v["disposition"], "escalate")
         v = self.ev("cc2", "Write", self.PROJECT_FILE)
         self.assertEqual((v["disposition"], v["class"]), ("allow", "default"), v)

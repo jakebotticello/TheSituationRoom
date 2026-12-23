@@ -3,6 +3,7 @@ seat, and survive a restart. A real log and store in a temp root; no relay, no l
 """
 import dataclasses
 import datetime
+import os
 import pathlib
 import tempfile
 import types
@@ -40,11 +41,11 @@ class Rig(unittest.TestCase):
         return lifecycle.Watch(self.room, path=self.dir / "lifecycle.json",
                                compactions=lambda p: self.comps.get(pathlib.Path(p).stem, 0), clock=NOW.timestamp, cfg=cfg)
 
-    def row(self, chair, role, sid, pct, room_chair=True, window=None):
+    def row(self, chair, role, sid, pct, room_chair=True, window=None, presence=None):
         """`pct` of the window, as context.py shapes it: used = pct of a 1M window (engineers back on 1M, oc g85 72825)."""
         window = window or 1_000_000
         return {"chair": chair, "role": role, "session_id": sid, "vendor": "claude", "arc": config.ROOM_ARC,
-                "cwd": str(self.dir), "origin": "room" if room_chair else None, "presence": "room" if room_chair else "relay",
+                "cwd": str(self.dir), "origin": "room" if room_chair else None, "presence": presence or ("room" if room_chair else "relay"),
                 "context": {"used": round(pct * window / 100), "window": window, "pct": pct,
                             "read_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")}}
 
@@ -60,6 +61,15 @@ class Rig(unittest.TestCase):
 
 
 class Watch(Rig):
+    def test_an_identified_idle_suspension_does_not_fire_on_its_saved_context(self):
+        row = dict(self.row("cc5", "ENG", "s-cc5", 91, presence="vacant"),
+                   idle_suspended={"how": "idle timeout", "resume": True})
+        self.watch.pass_([row])
+        self.assertEqual(self.said(), [])
+        del row["idle_suspended"]
+        self.watch.pass_([row])
+        self.assertIn(("cc5", "order", "cc_tcp"), self.said())
+
     def test_a_cc_seat_at_the_seam_is_told_once_with_oc_and_never_again_even_after_a_restart(self):
         rows = [self.row("cc5", "ENG", "s-cc5", 40)]                 # 400k used
         self.watch.pass_(rows)
@@ -483,13 +493,81 @@ class EnforcedHandoff(Rig):
         self.watch.pass_(rows)
         self.assertEqual(self.said(), [("cc5", "order", "cc_compactions"), ("oc", "say", "cc_compactions")])
         order = [e for e in self.room.store.events.values() if e.get("kind") == "order"][0]
-        self.assertIn("_scratch/handoff/cc5_s-cc5.md", order["body"])
+        self.assertIn(f"NOW as {os.path.normpath(str(self.doc))}:", order["body"], "the order names the absolute path (P54-12)")
         self.assertEqual(self.reqs.calls, [], "no document yet: nothing is filed")
         self.doc.write_text("done, open, watch out", encoding="utf-8")
         self.watch.pass_(rows)
         self.watch.pass_(rows)
         self.assertEqual(self.reqs.calls, [("cc5", "lifecycle", str(self.doc))], "filed once")
         self.assertEqual(self.said()[-1], ("oc", "say", "cc_handed_off"))
+
+    def _own_workspaces(self):
+        """An occupancy whose every chair has its OWN workspace, as a QCA or REV does (chairs/<id>/work, not the repo)."""
+        self.room.occupancy = types.SimpleNamespace(
+            seating=types.SimpleNamespace(workspace=lambda chair: str(self.dir / chair / "work")), ref=lambda *a, **k: None)
+
+    def test_the_order_names_the_absolute_path_in_the_seats_own_workspace_for_every_role(self):
+        """P54-12 (orch#541): a relative name left the seat to pick the base, and a QCA or REV is denied any write outside its own
+        workspace. The path is built from the same seating.workspace as the order's mkdir, the later look-up and the fence."""
+        self._own_workspaces()
+        cfg = roomconfig.parse('''
+[chairs.oc]
+vendor = "claude"
+roles = ["OC"]
+walk = false
+
+[chairs.engi]
+vendor = "claude"
+roles = ["ENG"]
+
+[chairs.desk]
+vendor = "claude"
+roles = ["DESK"]
+
+[chairs.qc_a]
+vendor = "claude"
+roles = ["QCA"]
+
+[chairs.revw]
+vendor = "claude"
+roles = ["REV"]
+
+[chairs.lead]
+vendor = "claude"
+roles = ["LEAD"]
+''')
+        seats = (("engi", "ENG"), ("desk", "DESK"), ("qc_a", "QCA"), ("revw", "REV"), ("lead", "LEAD"))
+        for chair, _ in seats:
+            self.comps[f"s-{chair}"] = 1
+        watch = self.new_watch(cfg)
+        watch.pass_([self.row(chair, role, f"s-{chair}", 20) for chair, role in seats])
+        for chair, role in seats:
+            with self.subTest(role=role):
+                doc = lifecycle.handoff_doc(chair, f"s-{chair}")
+                absolute = os.path.normpath(str(self.dir / chair / "work" / doc))
+                body = self.bodies(chair)[0]
+                self.assertIn(f"NOW as {absolute}:", body)
+                self.assertNotIn(f"NOW as {doc}", body)
+                self.assertTrue(pathlib.Path(absolute).parent.is_dir(), "the order's own mkdir made the folder it names")
+                self.assertEqual(watch._pending()[chair]["doc"], doc, "the stored order keeps the relative name")
+                with self.room.store.lock:
+                    metas = [e["meta"] for e in self.room.store.events.values()
+                             if e["to"] == [chair] and (e.get("meta") or {}).get("threshold") == "cc_compactions"]
+                self.assertEqual([m["doc"] for m in metas], [doc], "the event keeps the relative name")
+
+    def test_a_folder_that_cannot_be_made_still_gets_the_absolute_path_and_the_fallback_line(self):
+        self._own_workspaces()
+        work = self.dir / "cc5" / "work"
+        work.mkdir(parents=True)
+        (work / "_scratch").write_text("a file where the folder should be", encoding="utf-8")
+        self.watch.pass_([self.row("cc5", "ENG", "s-cc5", 20)])
+        body = self.bodies("cc5")[0]
+        self.assertIn("Create _scratch/handoff/ in your own workspace if needed, then ", body)
+        self.assertIn(f"NOW as {os.path.normpath(str(work / lifecycle.handoff_doc('cc5', 's-cc5')))}:", body)
+
+    def test_a_relay_seat_is_still_given_the_relative_name(self):
+        self.watch.pass_([self.row("cc5", "ENG", "s-cc5", 20, room_chair=False)])
+        self.assertIn("NOW as _scratch/handoff/cc5_s-cc5.md:", self.bodies("cc5")[0])
 
     def test_a_document_older_than_the_order_is_not_the_handoff(self):
         self.doc.write_text("stale", encoding="utf-8")
@@ -522,6 +600,30 @@ class EnforcedHandoff(Rig):
         self.assertEqual(self.said(), [("cc5", "say", "cc_compactions"), ("oc", "say", "cc_compactions"),
                                        ("jake", "ask", "cc_compactions")])
         self.assertEqual(self.reqs.calls, [])
+
+    def test_a_room_chair_reading_vacant_at_its_compaction_is_ordered_for_the_room_to_start_its_successor_and_nothing_goes_on_the_desk(self):
+        """P54-4 (the owner 1482507): the first passes after a restart read a room chair vacant until its shim re-attaches. The room starts that
+        chair's successor, so the owner gets no line, and the OC is told even though no OC row is in the pass."""
+        self.watch.pass_([self.row("cc5", "ENG", "s-cc5", 20, presence="vacant")])
+        self.assertEqual(self.said(), [("cc5", "order", "cc_compactions"), ("oc", "say", "cc_compactions")])
+        self.assertIn("the room starts your successor", self.bodies("cc5")[0])
+        self.assertNotIn("The owner opens", self.bodies("cc5")[0])
+        self.assertEqual(list(self.watch._pending()), ["cc5"], "the order is pending, so the room files the request when the chair is back")
+        self.assertEqual([e for e in self.room.store.events.values() if e.get("kind") == "ask"], [])
+
+    def test_the_request_waits_out_the_vacancy_and_is_filed_once_the_chair_is_seated_with_its_document(self):
+        vacant = [self.row("cc5", "ENG", "s-cc5", 20, presence="vacant")]
+        self.watch.pass_(vacant)
+        self.doc.write_text("done, open, watch out", encoding="utf-8")
+        self.watch.pass_(vacant)
+        self.assertEqual(self.reqs.calls, [], "still vacant: the strict seated set files nothing")
+        self.watch.pass_([self.row("cc5", "ENG", "s-cc5", 20)])
+        self.assertEqual(self.reqs.calls, [("cc5", "lifecycle", str(self.doc))])
+
+    def test_a_room_chair_working_on_the_relay_keeps_its_desk_line_since_only_jake_opens_its_window(self):
+        self.watch.pass_([self.row("cc5", "ENG", "s-cc5", 20, presence="relay")])      # origin room, presence relay: cxw's shape
+        self.assertEqual(self.said()[-1], ("jake", "ask", "cc_compactions"))
+        self.assertEqual(list(self.watch._pending()), [])
 
     def test_oc_past_the_hard_limit_is_one_notice_and_one_desk_line(self):
         self.watch.pass_([self.row("oc", "OC", "s-oc", 55, room_chair=False)])   # past the seam and the handoff

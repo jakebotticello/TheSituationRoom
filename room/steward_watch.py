@@ -15,18 +15,20 @@ good pass. The daemon being down means no watch.
 PROBE: `probe()` sends one real alert from the first reading, tagged PROBE, at threshold 0. Only the Steward-gated tool's
 explicit probe argument calls it; `pass_` and `readings` never do, and neither touches the episode state.
 
-Memory check (D2): one Win32_Process snapshot. TSaR's working set is the sum of the processes whose command line carries a
-MARKER below. Measure only: a command-line match is fine here and is never a kill rule (Project Canon 0.5). Marker classes, each
-read off the live process list on 10-30: the room daemons and the switchboard host (`-m room`, which also matches `-m room.host`
-and `-m room.testrun`), the frame (`-m frame`), chair claude.exe (`-n <NAME>-cc.gNN.<room>`; the owner's own claude carries no such
-name), Codex chairs' app-servers (`codex-room`), and anything under this repo, the room home or a worktree (shims, the push
-broker, test Chromes with their profile under _scratch). The owner's own Chrome, Brave and apps match none of them. A marker is a
-convention, not a proof: a process the markers miss is counted in the top-5 of ALL processes but not in the TSaR total.
+Memory check (D2): one Win32_Process snapshot. TSaR's working set is the sum of the processes it owns (`owned`): each process
+whose command line carries a MARKER below, plus every descendant of one (conhost, MCP helpers, chair shells). Measure only: a
+command-line match is fine here and is never a kill rule (Project Canon 0.5). Marker classes, each read off the live process list
+on 10-30: the room daemons and the switchboard host (`-m room`, which also matches `-m room.host` and `-m room.testrun`), the
+frame (`-m frame`), chair claude.exe (`-n <NAME>-cc.gNN.<room>`; the owner's own claude carries no such name), Codex chairs'
+app-servers (`codex-room`), and anything under this repo, the room home or a worktree (shims, the push broker, test Chromes with
+their profile under _scratch). The owner's own Chrome, Brave and apps match none of them. A marker is a convention, not a proof. Not
+counted: a browser with no marker of its own, even under a chair; the launch.pyw launchers; the Codex desktop
+app; an unmarked process whose parent has exited. Those still appear in the top-5 of ALL processes.
 """
 import json
 import re
 import time
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 
 from . import chrome_sweep, config, db, shim, telegram
 
@@ -38,10 +40,12 @@ SAMPLE_MAX = 40                 # readings one check's cached sample keeps (a di
 MARKERS = ("-m room", "-m frame", "codex-room", "\\tsar\\rooms\\", "harness\\tsar\\", "\\_scratch\\",
            "\\tsar\\frame\\webview")      # the last is the frame's WebView2 profile (LOCALAPPDATA\tsar\frame); matched on the lowered command line
 CHAIR = re.compile(r"\s-n \S+-cc\.g\d+\.", re.I)
+BROWSERS = ("chrome.exe", "brave.exe", "firefox.exe", "msedge.exe")     # never inherit: the owner's browser stays out even if a chair opens it
 PHONE_SAID = {"sent": "the phone line was sent", "failed": "the phone line send failed ({why}); delivery is not confirmed either way",
               "unpaired": "no phone is paired, so no phone line was sent",
               "unconfirmed": "the phone line is UNCONFIRMED: it may have been sent"}
-_CIM = ("Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine,WorkingSetSize | ConvertTo-Json -Compress")
+_CIM = ("Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,WorkingSetSize,"
+        "@{n='Created';e={$_.CreationDate.ToFileTimeUtc()}} | ConvertTo-Json -Compress")
 
 Reading = namedtuple("Reading", "key value threshold text below", defaults=(False,))
 Check = namedtuple("Check", "name run every_s pick", defaults=(None,))      # pick(readings) -> the one a probe is built from
@@ -56,11 +60,31 @@ def is_tsar(cmd):
     return any(m in low for m in MARKERS) or bool(CHAIR.search(cmd or ""))
 
 
+def owned(rows):
+    """-> the pids TSaR owns: every marked process (`is_tsar`) and every descendant of one. A child inherits only if both creation
+    times are known and it is not older than its parent: Windows keeps a dead parent's pid on the child, and reuses pids."""
+    kids = defaultdict(list)
+    for r in rows:
+        kids[r["ppid"]].append(r)
+    todo = [r for r in rows if is_tsar(r["cmd"])]
+    mine = {r["pid"] for r in todo}
+    while todo:
+        top = todo.pop()
+        for kid in kids[top["pid"]]:
+            if (kid["pid"] not in mine and kid["name"].lower() not in BROWSERS
+                    and None not in (top["created"], kid["created"]) and kid["created"] >= top["created"]):
+                mine.add(kid["pid"])
+                todo.append(kid)
+    return mine
+
+
 def processes():
-    """-> [{"pid", "name", "cmd", "ws"}] from one CIM read; a row without a readable working set is dropped."""
+    """-> [{"pid", "ppid", "name", "cmd", "ws", "created"}] from one CIM read; `created` is a FILETIME or None; a row without a
+    readable working set is dropped."""
     out = chrome_sweep._ps(_CIM)
     rows = json.loads(out) if out else []
-    return [{"pid": r["ProcessId"], "name": r.get("Name") or "?", "cmd": r.get("CommandLine"), "ws": int(r["WorkingSetSize"])}
+    return [{"pid": r["ProcessId"], "ppid": r.get("ParentProcessId"), "name": r.get("Name") or "?", "cmd": r.get("CommandLine"),
+             "ws": int(r["WorkingSetSize"]), "created": r.get("Created")}
             for r in ([rows] if isinstance(rows, dict) else rows) if isinstance(r.get("WorkingSetSize"), int)]
 
 
@@ -68,8 +92,9 @@ def memory_check(procs=processes, free=shim.free_ram, limits=lambda: (config.WAT
     """The Check body for D2: [TSaR working set, machine free RAM], each naming the top 5 consumers across ALL processes."""
     def run():
         rows, ceiling, floor = procs(), *limits()
-        total = sum(r["ws"] for r in rows if is_tsar(r["cmd"]))
-        top = ", ".join(f"{r['name']} {gb(r['ws'])} (pid {r['pid']}{'' if is_tsar(r['cmd']) else ', not TSaR'})"
+        mine = owned(rows)
+        total = sum(r["ws"] for r in rows if r["pid"] in mine)
+        top = ", ".join(f"{r['name']} {gb(r['ws'])} (pid {r['pid']}{'' if r['pid'] in mine else ', not TSaR'})"
                         for r in sorted(rows, key=lambda r: -r["ws"])[:TOP])
         left = free()
         return [Reading("tsar_ws", total, ceiling, f"TSaR working set {gb(total)} (limit {gb(ceiling)}). Top {TOP}: {top}"),
